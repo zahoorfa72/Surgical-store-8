@@ -6,7 +6,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
-import { dehydrate, hydrate } from "@tanstack/react-query";
+import { hydrate } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { queryClient } from "@/src/query-client";
@@ -17,7 +17,7 @@ import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
 import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
 import { setConnectionMode } from "@/src/api";
-import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, AutoBackupStatus } from "@/src/auto-backup";
+import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
 
 
 WebBrowser.maybeCompleteAuthSession();
@@ -39,14 +39,36 @@ type BackupPayload = {
   storage: Record<string, string>;
 };
 
+function countBackupRows(value: unknown, depth = 0): number {
+  if (depth > 12 || value == null) return 0;
+  if (Array.isArray(value)) return value.length + value.reduce((sum, item) => sum + countBackupRows(item, depth + 1), 0);
+  if (typeof value === "object") return Object.values(value as Record<string, unknown>).reduce((sum, item) => sum + countBackupRows(item, depth + 1), 0);
+  return 0;
+}
+
+function hasRecoverableBusinessData(payload: BackupPayload): boolean {
+  let count = 0;
+  try {
+    const cache = JSON.parse(payload.storage["ssm.qcache.v1"] || "{}");
+    for (const query of Array.isArray(cache?.queries) ? cache.queries : []) {
+      if (query?.state?.status === "success") count += countBackupRows(query.state.data);
+    }
+  } catch {}
+  for (const key of ["ssm.outbox.v1", "ssm.writequeue.v1"]) {
+    try {
+      const queued = JSON.parse(payload.storage[key] || "[]");
+      if (Array.isArray(queued)) count += queued.length;
+    } catch {}
+  }
+  return count > 0;
+}
+
 async function makeBackup(): Promise<string> {
-  // Capture the live React Query cache immediately so a very recent offline
-  // change is included even if the normal 800 ms cache-persistence debounce
-  // has not fired yet.
-  const liveCache = dehydrate(queryClient, {
-    shouldDehydrateQuery: (q) => q.state.status === "success",
-  });
-  await AsyncStorage.setItem("ssm.qcache.v1", JSON.stringify(liveCache));
+  // Refuse to create a snapshot from an empty live cache when a populated
+  // local recovery cache exists.
+  if (!(await persistLiveQueryCacheSafely())) {
+    throw new Error("Backup blocked: the live cache is empty while saved business data still exists locally.");
+  }
 
   const keys = (await AsyncStorage.getAllKeys()).filter((key) => (key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY);
   const pairs = await AsyncStorage.multiGet(keys);
@@ -278,16 +300,37 @@ export default function BackupRestore() {
       if (!(await hasGoogleDriveConnection())) throw new Error("Google Drive is not connected.");
       const files = await listGoogleDriveBackups();
       if (!files.length) throw new Error("No Surgical Store backup was found in Google Drive.");
-      const latest = files[0];
-      const raw = await downloadGoogleDriveBackup(latest.id);
-      const payload = JSON.parse(raw) as BackupPayload;
-      if (payload?.app !== "surgical-store" || Number(payload?.backup_version) < MIN_SUPPORTED_BACKUP_VERSION || Number(payload?.backup_version) > BACKUP_VERSION || !payload?.storage || typeof payload?.storage !== "object") {
-        throw new Error("The Google Drive file is not a valid Surgical Store backup.");
+
+      // Newest files may be incomplete snapshots from a damaged/empty phone.
+      // Walk backward until we find a valid backup containing actual business
+      // records or queued offline transactions.
+      let latest: (typeof files)[number] | null = null;
+      let payload: BackupPayload | null = null;
+      for (const file of files) {
+        try {
+          const raw = await downloadGoogleDriveBackup(file.id);
+          const candidate = JSON.parse(raw) as BackupPayload;
+          const valid = candidate?.app === "surgical-store"
+            && Number(candidate?.backup_version) >= MIN_SUPPORTED_BACKUP_VERSION
+            && Number(candidate?.backup_version) <= BACKUP_VERSION
+            && !!candidate?.storage
+            && typeof candidate.storage === "object";
+          if (valid && hasRecoverableBusinessData(candidate)) {
+            latest = file;
+            payload = candidate;
+            break;
+          }
+        } catch {
+          // Ignore a corrupt or incomplete snapshot and inspect the next older one.
+        }
+      }
+      if (!latest || !payload) {
+        throw new Error("No recoverable backup with business records was found. Existing Drive files were not changed.");
       }
 
       Alert.alert(
         "Restore Google Drive backup?",
-        `Restore the latest backup from ${latest.name}? A safety copy will be created first.`,
+        `Restore the newest recoverable backup from ${latest.name}? A safety copy will be created first.`,
         [
           { text: "Cancel", style: "cancel" },
           {
@@ -488,7 +531,7 @@ export default function BackupRestore() {
           <>
             <Pressable style={[styles.action, styles.restore, busy && styles.disabled]} onPress={uploadCurrentBackupToDrive} disabled={busy}>
               <MaterialDesignIcons name="cloud-upload-outline" size={24} color={colors.brandPrimary} />
-              <View style={{ flex: 1 }}><Text style={[styles.actionTitle, { color: colors.onSurface }]}>Backup now to Google Drive</Text><Text style={styles.actionSub}>Updates the single SurgicalStore-Auto-Backup.json file</Text></View>
+              <View style={{ flex: 1 }}><Text style={[styles.actionTitle, { color: colors.onSurface }]}>Backup now to Google Drive</Text><Text style={styles.actionSub}>Creates a new dated backup and preserves all previous Drive backups</Text></View>
             </Pressable>
             <Pressable style={[styles.action, styles.restore, busy && styles.disabled]} onPress={restoreLatestDriveBackup} disabled={busy}>
               <MaterialDesignIcons name="cloud-download-outline" size={24} color={colors.brandPrimary} />
@@ -500,7 +543,7 @@ export default function BackupRestore() {
           </>
         )}
 
-        <Text style={styles.note}>Automatic backup uploads the latest changed local data to one Google Drive file. The app shows “Backed up” after a successful upload and “Changes waiting to be backed up” if Drive is unavailable. The 6:00 AM check remains as an additional safety backup. On Android, select the backup folder once above so automatic backups can be written there.
+        <Text style={styles.note}>Automatic backup creates a new dated Google Drive snapshot and preserves previous backups. The app shows “Backed up” after a successful upload and “Changes waiting to be backed up” if Drive is unavailable. The 6:00 AM check remains as an additional safety backup. On Android, select the backup folder once above so automatic backups can be written there.
           Offline changes remain on this phone until the server is available again. Restoring a backup does not delete
           anything from the online server.
         </Text>
