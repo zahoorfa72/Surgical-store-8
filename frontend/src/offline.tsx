@@ -24,6 +24,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 
 import { ApiError, apiRequest, rawRequest, flushWriteQueue, flushOfflineLogo, getConnectionMode, getWriteQueueCount } from "@/src/api";
 import { queryClient } from "@/src/query-client";
+import { readPersistedQueryCache } from "@/src/cache-persistence";
 import { qk } from "@/src/data";
 import { Product, Purchase, Sale, StockMovement } from "@/src/models";
 import { storage } from "@/src/utils/storage";
@@ -32,7 +33,6 @@ import { money, todayIsoDate } from "@/src/format";
 import { makeStyles, useTheme } from "@/src/theme";
 import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
 
-const CACHE_KEY = "ssm.qcache.v1";
 const OUTBOX_KEY = "ssm.outbox.v1";
 const LOCAL_SEQ_KEY = "ssm.localseq.v1";
 
@@ -43,14 +43,14 @@ type OutboxItem = { local_id: string; kind: OutboxKind; body: any; created_at: s
 // Cache persistence (read offline)
 // ---------------------------------------------------------------------------
 async function restoreCache() {
-  const dumped = await storage.getItem<any>(CACHE_KEY, null);
-  if (dumped) {
-    try {
-      hydrate(queryClient, dumped);
-    } catch {
-      /* ignore malformed cache */
-    }
+  try {
+    const raw = await readPersistedQueryCache();
+    if (raw) hydrate(queryClient, JSON.parse(raw));
+  } catch (error) {
+    // A legacy oversized SQLite row is not allowed to block app startup.
+    console.warn("[offline] Could not restore the persisted cache", error);
   }
+
 }
 
 function cacheDataSignature(): string {
@@ -313,6 +313,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   const toast = useToast();
   const [online, setOnline] = useState(true);
   const [pending, setPending] = useState(0);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [syncSummary, setSyncSummary] = useState<SyncSummary | null>(null);
   const flushing = useRef(false);
@@ -329,6 +330,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     const state = await NetInfo.fetch();
     if (!(state.isConnected && state.isInternetReachable !== false)) return;
     flushing.current = true;
+    setSyncError(null);
     try {
       // Sales/purchases are synced first because returns can reference them.
       // We then pass the local->server ID map to the generic write queue so
@@ -368,10 +370,12 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
             if (e instanceof ApiError) {
               // Keep failed operations instead of silently deleting them.
               await setOutbox(box.slice(i));
+              setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
               await refreshPending();
               return;
             }
             await setOutbox(box.slice(i));
+            setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
             await refreshPending();
             return;
           }
@@ -384,7 +388,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       // Settings logo uploads use multipart/form-data and therefore have their
       // own small offline queue. Flush it after normal JSON writes.
       await flushOfflineLogo();
-      if (!box.length && writeRes.synced === 0 && writeRes.dropped === 0) {
+      if (!box.length && writeRes.synced === 0 && writeRes.dropped === 0 && preWriteRes.dropped === 0) {
         await refreshPending();
         return;
       }
@@ -393,6 +397,9 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         if (preWriteRes.synced > 0 || writeRes.synced > 0 || dropped > 0) {
           setSyncSummary({ sales: [], purchases: [], others: preWriteRes.synced + writeRes.synced, dropped });
         }
+        if (dropped > 0) setSyncError(dropped + " queued change(s) could not be applied and need review.");
+        const remaining = (await getOutbox()).length + await getWriteQueueCount();
+        if (remaining === 0 && dropped === 0) setSyncError(null);
         return;
       }
 
@@ -402,6 +409,13 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       if (synced > 0 || dropped > 0) {
         setSyncSummary({ sales: syncedSales, purchases: syncedPurchases, others: writeRes.synced, dropped });
       }
+      if (dropped > 0) setSyncError(dropped + " queued change(s) could not be applied and need review.");
+      const remainingBox = await getOutbox();
+      const remainingWrites = await getWriteQueueCount();
+      if (remainingBox.length + remainingWrites === 0 && dropped === 0) setSyncError(null);
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "Sync failed. Pending changes remain saved on this phone.");
+      await refreshPending();
     } finally {
       flushing.current = false;
     }
@@ -435,13 +449,19 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       if (isUp && !wasOnline.current) {
         // Refresh complete online lists after offline mode, then sync pending writes.
         void queryClient.invalidateQueries();
-        flush();
+        void flush();
         retryAutomaticGoogleDriveBackup();
       }
       wasOnline.current = isUp;
     });
-    return () => unsubscribe();
-  }, [flush]);
+    const appStateSubscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && hydrated) void flush();
+    });
+    return () => {
+      unsubscribe();
+      appStateSubscription.remove();
+    };
+  }, [flush, hydrated]);
 
   const createSale = useCallback<OfflineState["createSale"]>(async (body, cashierName) => {
     const state = await NetInfo.fetch();
@@ -516,7 +536,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   return (
     <OfflineContext.Provider value={value}>
       {children}
-      <OfflineBanner online={online} pending={pending} />
+      <OfflineBanner online={online} pending={pending} error={syncError} />
       <DriveBackupBanner />
       <SyncSummaryModal summary={syncSummary} onClose={() => setSyncSummary(null)} />
     </OfflineContext.Provider>
@@ -580,14 +600,16 @@ function DraggableStatusPill({ storageKey, icon, label, backgroundColor, testID 
   );
 }
 
-function OfflineBanner({ online, pending }: { online: boolean; pending: number }) {
+function OfflineBanner({ online, pending, error }: { online: boolean; pending: number; error: string | null }) {
   const { colors } = useTheme();
-  if (online && pending === 0) return null;
+  if (online && pending === 0 && !error) return null;
   const offlineMode = !online;
-  const label = offlineMode
-    ? pending > 0 ? `Offline · ${pending} change${pending > 1 ? "s" : ""} will sync` : "Offline · data may be out of date"
-    : `Syncing ${pending} change${pending > 1 ? "s" : ""}…`;
-  return <DraggableStatusPill storageKey="ssm.indicator.online-position.v1" icon={offlineMode ? "cloud-off-outline" : "cloud-sync-outline"} label={label} backgroundColor={offlineMode ? colors.surfaceInverse : colors.brandPrimary} testID="offline-banner" />;
+  const label = error
+    ? `Sync problem · ${error}`
+    : offlineMode
+      ? pending > 0 ? `Offline · ${pending} change${pending > 1 ? "s" : ""} will sync` : "Offline · data may be out of date"
+      : `Syncing ${pending} change${pending > 1 ? "s" : ""}…`;
+  return <DraggableStatusPill storageKey="ssm.indicator.online-position.v1" icon={error ? "cloud-alert-outline" : offlineMode ? "cloud-off-outline" : "cloud-sync-outline"} label={label} backgroundColor={error ? colors.error : offlineMode ? colors.surfaceInverse : colors.brandPrimary} testID="offline-banner" />;
 }
 
 function DriveBackupBanner() {
@@ -595,11 +617,17 @@ function DriveBackupBanner() {
   const [status, setStatus] = useState<AutoBackupStatus>("idle");
   const [lastAt, setLastAt] = useState<string | null>(null);
   const [pendingChanges, setPendingChanges] = useState(0);
+  const [backupError, setBackupError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     const refresh = async () => {
       const v = await getAutomaticBackupStatus();
-      if (active) { setStatus(v.status); setPendingChanges(v.pendingChanges); if (v.status === "backed_up") setLastAt(v.at); }
+      if (active) {
+        setStatus(v.status);
+        setPendingChanges(v.pendingChanges);
+        setBackupError(v.error);
+        if (v.status === "backed_up") setLastAt(v.at);
+      }
     };
     const unsubscribe = subscribeAutomaticBackupStatus((s) => { if (active) setStatus(s); });
     void refresh();
@@ -609,8 +637,9 @@ function DriveBackupBanner() {
   if (status === "idle") return null;
   const label = status === "uploading" ? "Drive backup uploading…"
      : status === "pending" ? `Drive backup pending · ${pendingChanges} change${pendingChanges === 1 ? "" : "s"}`
+     : status === "error" ? `Drive backup failed · ${backupError || "will retry when online"}`
     : `Drive backed up · ${lastAt ? new Date(lastAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "saved"}`;
-  return <DraggableStatusPill storageKey="ssm.indicator.drive-position.v1" icon={status === "backed_up" ? "cloud-check-outline" : "cloud-upload-outline"} label={label} backgroundColor={status === "backed_up" ? colors.success : colors.brandSecondary} testID="drive-backup-banner" />;
+  return <DraggableStatusPill storageKey="ssm.indicator.drive-position.v1" icon={status === "backed_up" ? "cloud-check-outline" : status === "error" ? "cloud-alert-outline" : "cloud-upload-outline"} label={label} backgroundColor={status === "backed_up" ? colors.success : status === "error" ? colors.error : colors.brandSecondary} testID="drive-backup-banner" />;
 }
 
 // ---------------------------------------------------------------------------
