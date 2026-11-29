@@ -224,7 +224,11 @@ export default function BackupRestore() {
     try {
       const json = await makeBackup();
       await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
-      await storage.setItem("ssm.last-drive-backup-at", new Date().toISOString());
+      const completedAt = new Date().toISOString();
+      await storage.setItem("ssm.last-drive-backup-at", completedAt);
+      setAutoBackupStatus("backed_up");
+      setLastAutoBackupAt(completedAt);
+      setAutoBackupError(null);
       toast("Backup uploaded to Google Drive", "success");
     } catch (e: any) { toast(e?.message || "Google Drive upload failed", "error"); }
     finally { setBusy(false); }
