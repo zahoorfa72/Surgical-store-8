@@ -31,7 +31,7 @@ import { fuzzyFilter } from "@/src/utils/fuzzy-search";
 import { ExpoSpeechRecognitionModule } from "expo-speech-recognition";
 import { normalizeSellSearch, parseSellSearchEntry, parseVoiceProductCommand, rankVoiceProductMatches } from "@/src/utils/sell-voice";
 
-type CartLine = { id: string; name: string; stock: number; quantity: number; unit_price: number; threshold: number; kitNames?: string[] };
+type CartLine = { id: string; name: string; stock: number; quantity: number; unit_price: number; unit_cost?: number; threshold: number; kitNames?: string[] };
 type HeldSale = { id: string; createdAt: string; cart: CartLine[]; customerId: string | null; discount: string; credit: boolean; description?: string; transactionDate?: string };
 type ProductKit = { id: string; name: string; components: { product_id: string; quantity: number }[] };
 type VoiceDraftItem = {
@@ -62,6 +62,7 @@ export default function Sell() {
 
   useFocusEffect(useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: qk.settings });
+    void storage.getItem<boolean>("ssm.showSellProfitDiscount", true).then((value) => setShowSellProfitDiscount(value !== false));
   }, [queryClient]));
   const productsRef = useRef<Product[]>(products ?? []);
   productsRef.current = products ?? [];
@@ -115,7 +116,7 @@ export default function Sell() {
   const [addProductOpen, setAddProductOpen] = useState(false);
   const [addProductSearch, setAddProductSearch] = useState("");
   const [orderImageScanOpen, setOrderImageScanOpen] = useState(false);
-  const showSellProfitDiscount = true;
+  const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
   const [allowNegativeStock, setAllowNegativeStock] = useState(false);
   const [sellProductCreateOpen, setSellProductCreateOpen] = useState(false);
   const [newSellProductName, setNewSellProductName] = useState("");
@@ -145,6 +146,7 @@ export default function Sell() {
               ...line,
               quantity: Number(line.quantity),
               unit_price: Number(line.unit_price),
+              unit_cost: Number(line.unit_cost ?? productsRef.current.find((p) => p.id === line.id)?.purchase_price ?? 0),
               stock: Number(line.stock ?? 0),
               threshold: Number(line.threshold ?? 0),
             }));
@@ -221,6 +223,8 @@ export default function Sell() {
   const subtotal = cart.reduce((s, c) => s + c.quantity * c.unit_price, 0);
   const discountNum = Math.max(0, parseFloat(discount) || 0);
   const total = Math.max(0, subtotal - discountNum);
+  const estimatedCost = cart.reduce((sum, line) => sum + Math.max(0, Number(line.quantity) || 0) * Math.max(0, Number(line.unit_cost ?? 0) || 0), 0);
+  const estimatedProfit = total - estimatedCost;
   const cartCount = cart.reduce((s, c) => s + c.quantity, 0);
 
   const reviewedCart = useMemo(() => fuzzyFilter(
@@ -407,7 +411,7 @@ export default function Sell() {
         if (found) {
           next = next.map((line) => line.id === p.id ? { ...line, quantity: line.quantity + qty, stock: Number(p.quantity ?? 0), kitNames: Array.from(new Set([...(line.kitNames ?? []), kit.name])) } : line);
         } else {
-          next.push({ id: p.id, name: p.name, stock: Number(p.quantity ?? 0), quantity: qty, unit_price: p.sale_price, threshold: p.low_stock_threshold, kitNames: [kit.name] });
+          next.push({ id: p.id, name: p.name, stock: Number(p.quantity ?? 0), quantity: qty, unit_price: p.sale_price, unit_cost: Number(p.purchase_price ?? 0), threshold: p.low_stock_threshold, kitNames: [kit.name] });
         }
       }
       return next;
@@ -433,6 +437,7 @@ export default function Sell() {
         stock: Number(p.quantity ?? 0),
         quantity: addQuantity,
         unit_price: Number(p.sale_price ?? 0),
+        unit_cost: Number(p.purchase_price ?? 0),
         threshold: p.low_stock_threshold,
       }];
     });
@@ -810,6 +815,7 @@ export default function Sell() {
               stock: Number(product.quantity ?? 0),
               quantity: entry.quantity,
               unit_price: Number(product.sale_price ?? 0),
+              unit_cost: Number(product.purchase_price ?? 0),
               threshold: product.low_stock_threshold,
             });
           }
@@ -970,6 +976,7 @@ export default function Sell() {
             stock: product.quantity,
             quantity: addQty,
             unit_price: product.sale_price,
+            unit_cost: Number(product.purchase_price ?? 0),
             threshold: product.low_stock_threshold,
           });
         }
@@ -1010,7 +1017,7 @@ export default function Sell() {
         body: { name, barcode, purchase_price: 0, sale_price: salePrice, low_stock_threshold: 5, expiry_date: null },
       });
       const product: Product = { ...created, quantity: Number(created.quantity ?? 0) };
-      setCart((prev) => [...prev, { id: product.id, name: product.name, stock: 0, quantity: 1, unit_price: product.sale_price, threshold: product.low_stock_threshold }]);
+      setCart((prev) => [...prev, { id: product.id, name: product.name, stock: 0, quantity: 1, unit_price: product.sale_price, unit_cost: Number(product.purchase_price ?? 0), threshold: product.low_stock_threshold }]);
       await queryClient.invalidateQueries({ queryKey: qk.products });
       setSellProductCreateOpen(false);
       setNewSellProductName(""); setNewSellProductBarcode(""); setNewSellProductSalePrice("");
@@ -1526,7 +1533,10 @@ export default function Sell() {
 
             <View style={styles.totalsCard}>
               <Row label="Subtotal" value={money(subtotal)} />
-              {showSellProfitDiscount && <Row label="Discount" value={"- " + money(discountNum)} />}
+              {showSellProfitDiscount && <>
+                <Row label="Discount" value={"- " + money(discountNum)} />
+                <Row label="Estimated profit" value={money(estimatedProfit)} />
+              </>}
               <View style={styles.totalDivider} />
               <Row label={credit ? "New sale (on credit)" : "New sale total"} value={money(total)} bold />
               {customerCreditApplied > 0 && (
