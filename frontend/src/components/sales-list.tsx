@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import { useCallback, useMemo, useState } from "react";
 import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useRouter, useFocusEffect } from "expo-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { apiRequest } from "@/src/api";
+import { storage } from "@/src/utils/storage";
 import { useSales, useReturns, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { Sale } from "@/src/models";
@@ -33,14 +33,14 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
 
   const { data: sales, isLoading } = useSales();
   const { data: returns } = useReturns();
-  const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(false);
-  useEffect(() => {
+  const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
+  useFocusEffect(useCallback(() => {
     let active = true;
-    AsyncStorage.getItem("ssm.showSellProfitDiscount").then((value) => {
-      if (active) setShowSellProfitDiscount(value !== "0" && value !== "false");
-    }).catch(() => { if (active) setShowSellProfitDiscount(false); });
+    void storage.getItem<boolean>("ssm.showSellProfitDiscount", true).then((value) => {
+      if (active) setShowSellProfitDiscount(value !== false);
+    });
     return () => { active = false; };
-  }, []);
+  }, []));
 
   const [search, setSearch] = useState("");
   const [date, setDate] = useState("");
@@ -158,7 +158,19 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
             const refunded = refundBySale[item.id] ?? 0;
             const refundedProfit = refundProfitBySale[item.id] ?? 0;
             const net = Math.max(0, Number(item.total ?? 0) - refunded);
-            const saleProfit = Number(item.profit ?? 0) - refundedProfit;
+            const storedProfit = Number(item.profit);
+            const itemCost = (item.items ?? []).reduce((sum: number, line: any) => {
+              const quantity = Math.max(0, Number(line.quantity ?? 0));
+              const unitCost = Math.max(0, Number(line.purchase_price ?? 0));
+              const lineCost = Number.isFinite(Number(line.line_cogs))
+                ? Math.max(0, Number(line.line_cogs))
+                : quantity * unitCost;
+              return sum + lineCost;
+            }, 0);
+            const originalProfit = item.profit !== null && item.profit !== undefined && Number.isFinite(storedProfit)
+              ? storedProfit
+              : Number(item.total ?? 0) - Number(item.cogs ?? itemCost);
+            const saleProfit = originalProfit - refundedProfit;
             return (
               <Pressable
                 testID={`receipt-row-${item.id}`}
