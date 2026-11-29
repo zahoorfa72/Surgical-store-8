@@ -102,14 +102,20 @@ export async function setProfitHidden(kind: "gross" | "net", hidden: boolean): P
 }
 
 export function useProfitVisibility(): ProfitVisibility {
-  const { data } = useQuery({
+  const { data, isFetching } = useQuery({
     queryKey: PROFIT_VISIBILITY_QUERY_KEY,
     queryFn: getProfitVisibility,
-    staleTime: Infinity,
-    gcTime: Infinity,
+    // Visibility is security state, not ordinary offline business data. The
+    // app persists its query cache, so Infinity here could preserve an old
+    // "hidden" value forever after SecureStore changes or a restore.
+    staleTime: 0,
+    gcTime: 1000 * 60 * 60 * 24,
+    refetchOnMount: "always",
+    refetchOnReconnect: true,
   });
-  // Fail closed while SecureStore reads; never briefly render protected profit values.
-  return data ?? { grossHidden: true, netHidden: true };
+  // Do not reveal a cached value until the device's secure setting has been
+  // checked again. This keeps the privacy rule fail-closed during refresh.
+  return isFetching || !data ? { grossHidden: true, netHidden: true } : data;
 }
 
 export async function updateProfitVisibilityCache(

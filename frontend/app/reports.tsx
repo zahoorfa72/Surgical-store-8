@@ -162,7 +162,7 @@ export default function Reports() {
           </Card>
 
           {/* Profit */}
-          {(!grossHidden || !netHidden) && <Card>
+          <Card>
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
               <SectionHead icon="chart-line" title="Profit" tone={colors.success} />
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -184,7 +184,7 @@ export default function Reports() {
               <Divider />
               <Row label={fakeFinanceDisplay ? "Net profit" : "Net profit"} value={money(displayNetProfit)} bold tone={data.net_profit >= 0 ? "success" : "error"} />
             </>}
-          </Card>}
+          </Card>
 
           {lostStockRows.length > 0 && <Card>
             <SectionHead icon="package-variant-closed" title="Lost stock accounting transfer" tone={colors.warning} />
