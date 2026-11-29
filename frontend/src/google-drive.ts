@@ -354,7 +354,7 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   // Every upload is an immutable, uniquely named snapshot. Never PATCH an
   // older backup and never delete prior backups: a partial/empty phone cache
   // must not destroy the last known-good recovery point.
-  const cleanName = filename.replace(/\\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
+  const cleanName = filename.replace(/\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
   const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Date.now()}.json`;
   const metadata = {
     name: uniqueName,
@@ -363,13 +363,13 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   };
   const boundary = `surgical_store_${Date.now()}`;
   const body =
-    `--${boundary}\\r\\n` +
-    "Content-Type: application/json; charset=UTF-8\\r\\n\\r\\n" +
+    `--${boundary}\r\n` +
+    "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
     JSON.stringify(metadata) +
-    `\\r\\n--${boundary}\\r\\n` +
-    "Content-Type: application/json\\r\\n\\r\\n" +
+    `\r\n--${boundary}\r\n` +
+    "Content-Type: application/json\r\n\r\n" +
     json +
-    `\\r\\n--${boundary}--`;
+    `\r\n--${boundary}--`;
 
   const res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink", {
     method: "POST",
