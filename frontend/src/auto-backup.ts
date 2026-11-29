@@ -19,6 +19,7 @@ export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up" | 
 const CHANGE_COUNT_KEY = "ssm.auto-drive-backup-change-count.v1";
 let pendingChangeCount = 0;
 let driveDirty = false;
+let driveRevision = 0;
 
 function countCachedRows(value: unknown, depth = 0): number {
   if (depth > 12 || value == null) return 0;
@@ -149,7 +150,17 @@ function publishStatus(status: AutoBackupStatus, error?: string) {
 }
 
 export function markAutomaticBackupCompleted() {
-  driveDirty = false;
+  // Do not mark the backup healthy if another edit arrived during the upload.
+  if (driveDirty) {
+    publishStatus("pending");
+    if (!driveTimer && !driveUploading) {
+      driveTimer = setTimeout(() => {
+        driveTimer = null;
+        void uploadLatestToDrive();
+      }, 1200);
+    }
+    return;
+  }
   pendingChangeCount = 0;
   if (driveTimer) clearTimeout(driveTimer);
   driveTimer = null;
@@ -186,12 +197,24 @@ async function uploadLatestToDrive() {
   }
   if (driveUploading) return;
   driveUploading = true;
+  const revisionAtStart = driveRevision;
   publishStatus("uploading");
   try {
-    if (!(await hasGoogleDriveConnection())) { publishStatus("pending"); return; }
+    if (!(await hasGoogleDriveConnection())) { driveDirty = true; publishStatus("pending"); return; }
     const json = await buildBackupJson();
     await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
-    markAutomaticBackupCompleted();
+    if (driveRevision !== revisionAtStart) {
+      driveDirty = true;
+      publishStatus("pending");
+      if (driveTimer) clearTimeout(driveTimer);
+      driveTimer = setTimeout(() => {
+        driveTimer = null;
+        void uploadLatestToDrive();
+      }, 1200);
+    } else {
+      driveDirty = false;
+      markAutomaticBackupCompleted();
+    }
   } catch (error) {
     driveDirty = true;
     publishStatus("error", error instanceof Error ? error.message : String(error));
@@ -202,6 +225,7 @@ async function uploadLatestToDrive() {
 
 export function scheduleAutomaticGoogleDriveBackup(delayMs = 7000) {
   driveDirty = true;
+  driveRevision += 1;
   pendingChangeCount += 1;
   void AsyncStorage.setItem(CHANGE_COUNT_KEY, String(pendingChangeCount));
   publishStatus("pending");
