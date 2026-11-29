@@ -160,8 +160,33 @@ jobs:
         run: |
           chmod +x android/gradlew
           cd android
-          ./gradlew clean --no-daemon --max-workers=2
-          ./gradlew assembleRelease --no-daemon --max-workers=2 -PreactNativeArchitectures=arm64-v8a,armeabi-v7a
+
+          # The React Native Gradle plugin resolves the Foojay settings plugin
+          # from the Gradle Plugin Portal. Transient portal/CDN failures are
+          # reported by Gradle as "plugin not found", even when version 1.0.0
+          # is published and compatible with Gradle 9 + JDK 17. Refresh metadata
+          # and retry the complete configuration/build rather than failing on
+          # the first temporary resolution error.
+          PLUGIN_POM="https://plugins.gradle.org/m2/org/gradle/toolchains/foojay-resolver-convention/org.gradle.toolchains.foojay-resolver-convention.gradle.plugin/1.0.0/org.gradle.toolchains.foojay-resolver-convention.gradle.plugin-1.0.0.pom"
+          curl --fail --location --retry 4 --retry-all-errors --retry-delay 5 "$PLUGIN_POM" --output /tmp/foojay-plugin-marker.pom
+
+          build_ok=0
+          for attempt in 1 2 3; do
+            echo "Android Gradle build attempt $attempt/3"
+            if ./gradlew clean --no-daemon --max-workers=2 --refresh-dependencies &&
+               ./gradlew assembleRelease --no-daemon --max-workers=2 --refresh-dependencies -PreactNativeArchitectures=arm64-v8a,armeabi-v7a; then
+              build_ok=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              echo "Gradle dependency/plugin resolution or build failed; retrying after 15 seconds."
+              sleep 15
+            fi
+          done
+          if [ "$build_ok" -ne 1 ]; then
+            echo "ERROR: Android release build failed after 3 attempts."
+            exit 1
+          fi
 
       - name: Print APK SHA-1 fingerprint
         run: |
