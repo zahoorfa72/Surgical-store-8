@@ -38,7 +38,7 @@ function estimateProductUnitCost(product: Product): number {
   const layers = Array.isArray(product.cost_layers) ? product.cost_layers : [];
   const quantity = layers.reduce((sum, layer) => sum + Math.max(0, Number(layer.quantity ?? 0)), 0);
   const cost = layers.reduce((sum, layer) => sum + Math.max(0, Number(layer.quantity ?? 0)) * Math.max(0, Number(layer.unit_cost ?? 0)), 0);
-  return quantity > 0 ? cost / quantity : Math.max(0, estimateProductUnitCost(product));
+  return quantity > 0 ? cost / quantity : Math.max(0, Number(product.purchase_price ?? 0));
 }
 
 type VoiceDraftItem = {
