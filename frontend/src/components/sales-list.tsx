@@ -34,10 +34,17 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
   const { data: sales, isLoading } = useSales();
   const { data: returns } = useReturns();
   const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
+  const [showSaleProfit, setShowSaleProfit] = useState(true);
   useFocusEffect(useCallback(() => {
     let active = true;
-    void storage.getItem<boolean>("ssm.showSellProfitDiscount", true).then((value) => {
-      if (active) setShowSellProfitDiscount(value !== false);
+    void Promise.all([
+      storage.getItem<boolean>("ssm.showSellProfitDiscount", true),
+      storage.getItem<boolean>("ssm.showSaleProfit", true),
+    ]).then(([discountValue, profitValue]) => {
+      if (active) {
+        setShowSellProfitDiscount(discountValue !== false);
+        setShowSaleProfit(profitValue !== false);
+      }
     });
     return () => { active = false; };
   }, []));
@@ -201,14 +208,14 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                   <Text style={styles.sub}>
                     {item.items.length} item(s) · by {item.cashier_name}
                   </Text>
-                  {showSellProfitDiscount && (
+                  {(showSellProfitDiscount || (showSaleProfit && !grossHidden)) && (
                     <View style={styles.financeDetails} testID={`sale-profit-discount-${item.id}`}>
                       {showSellProfitDiscount && (
                         <Text style={styles.finance}>
                           Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}
                         </Text>
                       )}
-                      {!grossHidden && showSellProfitDiscount && (
+                      {showSaleProfit && !grossHidden && (
                         <Text style={styles.saleProfit} testID={`sale-profit-${item.id}`}>
                           Profit {money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit)}
                         </Text>
