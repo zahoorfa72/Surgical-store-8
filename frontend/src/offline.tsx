@@ -573,7 +573,7 @@ function StatusIndicators({
   const position = useRef(new Animated.ValueXY()).current;
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => false,
-    onMoveShouldSetPanResponderCapture: (_event, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 6,
+    onMoveShouldSetPanResponderCapture: (_event, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 2,
     onPanResponderGrant: () => {
       position.setOffset({ x: (position.x as any).__getValue(), y: (position.y as any).__getValue() });
       position.setValue({ x: 0, y: 0 });
@@ -583,8 +583,8 @@ function StatusIndicators({
     onPanResponderTerminate: () => position.flattenOffset(),
   }), [position]);
   return (
-    <View pointerEvents="box-none" style={[styles.statusDock, { bottom: insets.bottom + 78 }]}>
-      <Animated.View {...panResponder.panHandlers} style={{ flexDirection: "row", alignItems: "center", gap: 9, transform: position.getTranslateTransform() }}>
+    <View pointerEvents="box-none" style={[styles.statusDock, { top: insets.top + 4 }]}>
+      <Animated.View {...panResponder.panHandlers} style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 12, transform: position.getTranslateTransform() }}>
         <SyncStatusDot online={online} pending={pending} syncing={syncing} error={error} onSyncNow={onSyncNow} />
         <DriveBackupDot online={online} />
       </Animated.View>
@@ -872,9 +872,9 @@ const useStyles = makeStyles((colors) => ({
     gap: 8,
   },
   statusDotButton: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
+    width: 28,
+    height: 28,
+    borderRadius: 14,
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: "transparent",
