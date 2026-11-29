@@ -45,7 +45,6 @@ function cacheBusinessRecordCount(raw: string | null): number {
 function stripHeavyFields(value: unknown, depth = 0): unknown {
   if (depth > 14 || value == null) return value;
   if (typeof value === "string") {
-    // Drop data-URI / huge base64 strings (receipt photos, attachments).
     if (value.length > 50_000 && (/^data:|^[A-Za-z0-9+/\n\r]{200,}=*$/.test(value.slice(0, 300)))) {
       return "[omitted-large-payload]";
     }
@@ -80,6 +79,8 @@ export async function persistLiveQueryCacheSafely(): Promise<boolean> {
     previousRaw = await readPersistedQueryCache();
   } catch (error) {
     previousUnreadable = true;
+    // Never block backup or app flow on an unreadable legacy SQLite row.
+    // File-based cache (or an empty live cache) is preferred over crashing.
     console.warn("[backup] Previous cache unreadable (likely CursorWindow); continuing with live cache.", error);
     previousRaw = null;
   }
@@ -96,6 +97,8 @@ async function readBackupStorage(): Promise<Record<string, string>> {
     (k) => k !== "ssm.qcache.v1" && ((k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY),
   );
   const saved: Record<string, string> = {};
+  // Read values individually. Oversized single rows still throw CursorWindow;
+  // skip those keys so automatic Drive/phone backups can still succeed.
   for (const key of keys) {
     try {
       const value = await safeGetItem(key);
@@ -106,17 +109,38 @@ async function readBackupStorage(): Promise<Record<string, string>> {
   }
   try {
     const cache = await readPersistedQueryCache();
-    // Avoid embedding a 10–50MB cache in the Drive JSON (upload + CursorWindow risk).
-    // File-based cache on device remains the source of truth for offline restore.
+    // Never put 10–50MB cache into the Drive/phone JSON (upload fails + CursorWindow risk).
+    // The file-based cache on device remains the offline source of truth.
     if (cache !== null && cache.length <= 8_000_000) saved["ssm.qcache.v1"] = cache;
-    else if (cache !== null) console.warn("[backup] Omitting oversized query cache from Drive/phone JSON (" + cache.length + " bytes); file cache retained on device");
+    else if (cache !== null) console.warn("[backup] Omitting oversized query cache from backup JSON (" + cache.length + " bytes); file cache kept on device");
   } catch (error) {
     console.warn("[backup] Query cache could not be included in automatic backup", error);
   }
   return saved;
 }
 
-async function makeBackupJson(): Promise<string> {
+async function writeAutoBackup() {
+  if (!AUTO_DIR) return;
+  try {
+    await FileSystem.makeDirectoryAsync(AUTO_DIR, { intermediates: true });
+  } catch {}
+  const json = await buildBackupJson();
+  const name = `auto-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+  await FileSystem.writeAsStringAsync(AUTO_DIR + name, json, { encoding: FileSystem.EncodingType.UTF8 });
+  await storage.setItem(LAST_AUTO, new Date().toISOString());
+  // Keep only the newest few local auto-backups
+  try {
+    const files = await FileSystem.readDirectoryAsync(AUTO_DIR);
+    const autos = files.filter((f) => f.startsWith("auto-") && f.endsWith(".json")).sort();
+    for (const old of autos.slice(0, Math.max(0, autos.length - 5))) {
+      try { await FileSystem.deleteAsync(AUTO_DIR + old, { idempotent: true }); } catch {}
+    }
+  } catch {}
+}
+
+async function buildBackupJson(): Promise<string> {
+  // If the live cache is temporarily empty, persistLiveQueryCacheSafely keeps
+  // the previous populated snapshot on disk.
   await persistLiveQueryCacheSafely();
   const storageMap = await readBackupStorage();
   return JSON.stringify(
@@ -131,71 +155,109 @@ async function makeBackupJson(): Promise<string> {
   );
 }
 
-export async function scheduleAutomaticGoogleDriveBackup(delayMs = 2500) {
-  driveDirty = true;
-  driveRevision += 1;
-  const rev = driveRevision;
-  pendingChangeCount += 1;
-  try {
-    await storage.setItem(CHANGE_COUNT_KEY, pendingChangeCount);
-    await storage.setItem(AUTO_STATUS_KEY, { status: "pending", at: new Date().toISOString(), error: null });
-  } catch {}
-  setTimeout(() => {
-    if (rev !== driveRevision) return;
-    void runAutomaticGoogleDriveBackup();
-  }, delayMs);
-}
-
-export async function runAutomaticGoogleDriveBackup() {
-  if (!(await hasGoogleDriveConnection())) return;
-  const net = await NetInfo.fetch();
-  if (!(net.isConnected && net.isInternetReachable !== false)) return;
-  try {
-    await storage.setItem(AUTO_STATUS_KEY, { status: "uploading", at: new Date().toISOString(), error: null });
-    const json = await makeBackupJson();
-    await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
-    markAutomaticBackupCompleted();
-    await storage.setItem("ssm.last-drive-backup-at", new Date().toISOString());
-    await storage.setItem(AUTO_STATUS_KEY, { status: "backed_up", at: new Date().toISOString(), error: null });
-    driveDirty = false;
-    pendingChangeCount = 0;
-    await storage.setItem(CHANGE_COUNT_KEY, 0);
-  } catch (e: any) {
-    const msg = e?.message || String(e);
-    console.warn("[auto-backup] Drive backup failed", msg);
-    try {
-      await storage.setItem(AUTO_STATUS_KEY, { status: "error", at: new Date().toISOString(), error: msg });
-    } catch {}
-  }
+function publishStatus(status: AutoBackupStatus, error?: string) {
+  void storage.setItem(AUTO_STATUS_KEY, {
+    status,
+    at: new Date().toISOString(),
+    error: error ?? null,
+  });
 }
 
 export function markAutomaticBackupCompleted() {
   driveDirty = false;
+  pendingChangeCount = 0;
+  void storage.setItem(CHANGE_COUNT_KEY, 0);
+  publishStatus("backed_up");
 }
 
-export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupStatus; at: string | null; error: string | null }> {
-  const value = await storage.getItem<{ status: AutoBackupStatus; at: string; error: string | null }>(AUTO_STATUS_KEY, null as any);
-  if (!value) return { status: "idle", at: null, error: null };
-  return { status: value.status, at: value.at ?? null, error: value.error ?? null };
+const statusListeners = new Set<(status: AutoBackupStatus) => void>();
+
+export function subscribeAutomaticBackupStatus(listener: (status: AutoBackupStatus) => void) {
+  statusListeners.add(listener);
+  return () => { statusListeners.delete(listener); };
 }
 
-export function subscribeAutomaticBackupStatus(cb: (status: AutoBackupStatus) => void): () => void {
-  let active = true;
-  const timer = setInterval(() => {
-    void getAutomaticBackupStatus().then((v) => {
-      if (active) cb(v.status);
-    });
-  }, 2000);
-  return () => {
-    active = false;
-    clearInterval(timer);
-  };
-}
-
-export async function persistLiveQueryCacheOnBackground() {
-  AppState.addEventListener("change", (state) => {
-    if (state === "background" || state === "inactive") {
-      void persistLiveQueryCacheSafely();
-    }
+function notifyStatus(status: AutoBackupStatus) {
+  statusListeners.forEach((l) => {
+    try { l(status); } catch {}
   });
+}
+
+export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupStatus; at: string | null; pendingChanges: number; error: string | null }> {
+  const value = await storage.getItem<{ status: AutoBackupStatus; at: string; error: string | null }>(AUTO_STATUS_KEY, null as any);
+  const pending = (await storage.getItem<number>(CHANGE_COUNT_KEY, 0)) ?? 0;
+  if (!value) return { status: "idle", at: null, pendingChanges: pending, error: null };
+  return { status: value.status, at: value.at ?? null, pendingChanges: pending, error: value.error ?? null };
+}
+
+async function uploadLatestToDrive() {
+  if (!(await hasGoogleDriveConnection())) return;
+  const net = await NetInfo.fetch();
+  if (!(net.isConnected && net.isInternetReachable !== false)) return;
+  try {
+    publishStatus("uploading");
+    notifyStatus("uploading");
+    const json = await buildBackupJson();
+    await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
+    markAutomaticBackupCompleted();
+    await storage.setItem("ssm.last-drive-backup-at", new Date().toISOString());
+    notifyStatus("backed_up");
+  } catch (e: any) {
+    const msg = e?.message || String(e);
+    console.warn("[auto-backup] Drive backup failed", msg);
+    publishStatus("error", msg);
+    notifyStatus("error");
+  }
+}
+
+export function scheduleAutomaticGoogleDriveBackup(delayMs = 7000) {
+  driveDirty = true;
+  driveRevision += 1;
+  const rev = driveRevision;
+  pendingChangeCount += 1;
+  void storage.setItem(CHANGE_COUNT_KEY, pendingChangeCount);
+  publishStatus("pending");
+  notifyStatus("pending");
+  setTimeout(() => {
+    if (rev !== driveRevision) return;
+    void uploadLatestToDrive();
+  }, delayMs);
+}
+
+export function retryAutomaticGoogleDriveBackup() {
+  void uploadLatestToDrive();
+}
+
+export async function runDailyAutoBackup() {
+  try {
+    await writeAutoBackup();
+  } catch (e) {
+    console.warn("[auto-backup] daily local backup failed", e);
+  }
+  try {
+    await uploadLatestToDrive();
+  } catch (e) {
+    console.warn("[auto-backup] daily drive backup failed", e);
+  }
+}
+
+export function startDailyAutoBackup() {
+  const retryIfReady = () => {
+    if (driveDirty) void uploadLatestToDrive();
+  };
+  const timer = setInterval(() => {
+    void runDailyAutoBackup();
+  }, 1000 * 60 * 60 * 12);
+  const appStateSubscription = AppState.addEventListener("change", (state) => {
+    if (state === "active") retryIfReady();
+    if (state === "background" || state === "inactive") void persistLiveQueryCacheSafely();
+  });
+  const networkSubscription = NetInfo.addEventListener((state) => {
+    if (state.isConnected && state.isInternetReachable !== false) retryIfReady();
+  });
+  return () => {
+    clearInterval(timer);
+    appStateSubscription.remove();
+    networkSubscription();
+  };
 }
