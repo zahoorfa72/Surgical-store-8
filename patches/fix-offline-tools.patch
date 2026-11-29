@@ -1,0 +1,44 @@
+diff --git a/frontend/app/offline-tools.tsx b/frontend/app/offline-tools.tsx
+index 4af75b3..518a1e1 100644
+--- a/frontend/app/offline-tools.tsx
++++ b/frontend/app/offline-tools.tsx
+@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
+ import { Image, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+ import * as ImagePicker from "expo-image-picker";
+ import * as FileSystem from "expo-file-system";
++import { saveAttachmentPhoto } from "@/src/photo-storage";
+ import { useSafeAreaInsets } from "react-native-safe-area-context";
+ import { useRouter } from "expo-router";
+ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
+@@ -191,11 +192,16 @@ export default function OfflineTools() {
+     if (r.canceled || !r.assets[0]) return;
+     const asset = r.assets[0];
+     const mime = asset.mimeType || "image/jpeg";
++    const id = "att-" + Date.now();
++    // Read once for optional server upload; store file on disk for local use.
+     const base64 = await FileSystem.readAsStringAsync(asset.uri, { encoding: FileSystem.EncodingType.Base64 });
++    const data_url = "data:" + mime + ";base64," + base64;
++    const fileUri = (await saveAttachmentPhoto(id, data_url)) || asset.uri;
++    // Keep metadata only in the list — never the multi-MB data_url in AsyncStorage.
+     const a = {
+-      id: "att-" + Date.now(),
+-      uri: asset.uri,
+-      data_url: "data:" + mime + ";base64," + base64,
++      id,
++      client_id: id,
++      uri: fileUri,
+       name: asset.fileName || "Store photo",
+       created_at: new Date().toISOString(),
+       user: user?.name || "",
+@@ -206,9 +212,9 @@ export default function OfflineTools() {
+     try {
+       const saved = await apiRequest<any>("/attachments", {
+         method: "POST",
+-        body: { client_id: a.client_id, name: a.name, data_url: a.data_url, created_at: a.created_at, user: a.user },
++        body: { client_id: a.client_id, name: a.name, data_url, created_at: a.created_at, user: a.user },
+       });
+-      const synced = { ...a, ...saved, pending: false, uri: saved?.data_url || a.uri };
++      const synced = { ...a, ...saved, pending: false, uri: fileUri, data_url: undefined };
+       const finalList = [synced, ...next.filter((x) => x.id !== a.id)];
+       await storage.setItem(ATTACH_KEY, finalList);
+       setAttachments(finalList);
