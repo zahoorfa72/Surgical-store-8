@@ -614,7 +614,7 @@ export function OrderImageScannerModal({
                                     key: `suggestion-${suggestion.product.id}-${Date.now()}`,
                                     product: suggestion.product,
                                     rawText: suggestion.line,
-                                    quantity: Math.min(suggestion.quantity, suggestion.product.quantity),
+                                    quantity: Math.max(1, Math.floor(suggestion.quantity)),
                                     maxStock: suggestion.product.quantity,
                                     selected: true,
                                     confidence: suggestion.score,
