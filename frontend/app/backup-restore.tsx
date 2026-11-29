@@ -18,7 +18,7 @@ import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
 import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
 import { setConnectionMode } from "@/src/api";
-import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
+import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, AutoBackupStatus } from "@/src/auto-backup";
 
 
 WebBrowser.maybeCompleteAuthSession();
@@ -224,6 +224,7 @@ export default function BackupRestore() {
     try {
       const json = await makeBackup();
       await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
+      markAutomaticBackupCompleted();
       const completedAt = new Date().toISOString();
       await storage.setItem("ssm.last-drive-backup-at", completedAt);
       setAutoBackupStatus("backed_up");
