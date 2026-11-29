@@ -177,7 +177,7 @@ async function readToken(): Promise<GoogleDriveToken | null> {
   }
 }
 
-async function getAccessToken(): Promise<string | null> {
+async function getAccessToken(forceRefresh = false): Promise<string | null> {
   const token = await readToken();
   if (!token) return null;
 
@@ -186,7 +186,7 @@ async function getAccessToken(): Promise<string | null> {
   const now = Math.floor(Date.now() / 1000);
   const freshUntil = issuedAt + Math.max(0, expiresIn - 300);
 
-  if (token.accessToken && (!expiresIn || now < freshUntil)) return token.accessToken;
+  if (!forceRefresh && token.accessToken && (!expiresIn || now < freshUntil)) return token.accessToken;
 
   // Android uses Google's native SDK to refresh the access token. This avoids
   // the browser OAuth custom-URI redirect that can be rejected by Google.
@@ -238,11 +238,46 @@ async function getAccessToken(): Promise<string | null> {
 }
 
 async function driveFetch(url: string, init: RequestInit = {}): Promise<Response> {
-  const accessToken = await getAccessToken();
-  if (!accessToken) throw new Error("Google Drive is not connected or the login has expired.");
-  const headers = new Headers(init.headers);
-  headers.set("Authorization", `Bearer ${accessToken}`);
-  return fetch(url, { ...init, headers });
+  let accessToken = await getAccessToken();
+  if (!accessToken) {
+    throw new Error("Google Drive login has expired. Reconnect Google Drive and try again.");
+  }
+
+  const request = (token: string) => {
+    const headers = new Headers(init.headers);
+    headers.set("Authorization", `Bearer ${token}`);
+    return fetch(url, { ...init, headers });
+  };
+
+  let response = await request(accessToken);
+  if (response.status !== 401) return response;
+
+  // Google may revoke/expire an access token before the locally stored
+  // expiry time. Force the native SDK / OAuth refresh once, then retry the
+  // exact Drive request. Never continue folder creation with a rejected token.
+  if (Platform.OS === "android") {
+    try {
+      const webClientId = googleDriveWebClientId() ?? (await getStoredGoogleDriveClientId());
+      if (webClientId) {
+        const { GoogleSignin } = await getNativeGoogleSignIn();
+        GoogleSignin.configure({ webClientId, scopes: [GOOGLE_DRIVE_SCOPE] });
+        await GoogleSignin.clearCachedAccessToken(accessToken);
+      }
+    } catch {
+      // getAccessToken below will provide the final authentication error.
+    }
+  }
+
+  accessToken = await getAccessToken(true);
+  if (!accessToken) {
+    throw new Error("Google Drive rejected the saved login (401). Reconnect Google Drive to grant Drive access again.");
+  }
+
+  response = await request(accessToken);
+  if (response.status === 401) {
+    throw new Error("Google Drive still rejects the refreshed login (401). Disconnect and reconnect Google Drive, then retry. Existing Drive backups have not been changed.");
+  }
+  return response;
 }
 
 const BACKUP_FOLDER_NAME = "Surgical Store Backups";
