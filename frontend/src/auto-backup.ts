@@ -91,8 +91,9 @@ void AsyncStorage.getItem(CHANGE_COUNT_KEY).then((raw) => { const n = Number(raw
 async function writeAutoBackup() {
   if (!AUTO_DIR) return;
   await FileSystem.makeDirectoryAsync(AUTO_DIR, { intermediates: true });
-  // Never let an empty startup/server response erase the last populated cache.
-  if (!(await persistLiveQueryCacheSafely())) return;
+  // If the live cache is temporarily empty, persistLiveQueryCacheSafely keeps
+  // the previous populated snapshot. Back up that preserved snapshot instead.
+  await persistLiveQueryCacheSafely();
   const saved = await readBackupStorage();
   const d = new Date();
   const pad=(n:number)=>String(n).padStart(2,"0");
@@ -127,9 +128,9 @@ async function writeAutoBackup() {
 }
 
 async function buildBackupJson(): Promise<string> {
-  if (!(await persistLiveQueryCacheSafely())) {
-    throw new Error("Automatic Drive backup blocked because the live cache is empty while a populated local recovery cache exists.");
-  }
+  // A false result means the old populated cache was preserved; it is still
+  // the correct recovery source to include in this snapshot.
+  await persistLiveQueryCacheSafely();
   const saved = await readBackupStorage();
   return JSON.stringify({
     app: "surgical-store",
