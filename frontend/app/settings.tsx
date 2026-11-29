@@ -355,8 +355,6 @@ export default function Settings() {
                 <View style={[styles.visibilityThumb, showSaleProfit && styles.visibilityThumbOn]} />
               </Pressable>
             </View>
-              <ProfitVisibilityToggle kind="gross" />
-            </View>
             <View style={styles.visibilityRow}>
               <View style={styles.visibilityText}>
                 <Text style={styles.visibilityLabel}>Show inventory profit margin</Text>
