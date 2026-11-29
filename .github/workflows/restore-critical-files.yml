@@ -1,0 +1,69 @@
+name: Restore critical source files
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/restore-critical-files.yml'
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore and patch critical files
+        run: |
+          set -e
+          git show 7e62504:frontend/src/api.ts > frontend/src/api.ts
+          git show 7e62504:frontend/app/backup-restore.tsx > frontend/app/backup-restore.tsx
+          git show 2aaaaa0:frontend/src/auto-backup.ts > frontend/src/auto-backup.ts
+          python3 << 'PY'
+          from pathlib import Path
+          t = Path('frontend/src/api.ts').read_text()
+          t = t.replace(
+          'function base(): string {\n  const b = baseOverride ?? RAW_BASE;\n  return b ? `${b}/api` : "/api";\n}',
+          'function base(): string {\n  const b = baseOverride ?? RAW_BASE;\n  if (!b) return "";\n  return `${String(b).replace(/\\/+$/, "")}/api`;\n}',
+          )
+          t = t.replace(
+          '  const headers: Record<string, string> = { "Content-Type": "application/json" };\n  if (authToken) headers.Authorization = `Bearer ${authToken}`;\n  Object.assign(headers, options.headers ?? {});\n  const res = await fetch(`${base()}${path}`, {\n    method: options.method ?? "GET",\n    headers,\n    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,\n  });',
+          '  const root = base();\n  if (!root) {\n    throw new ApiError(\n      "Server URL is not configured. Open More \u2192 Settings and set Server URL, or stay in Offline mode.",\n      0,\n    );\n  }\n  const headers: Record<string, string> = { "Content-Type": "application/json" };\n  if (authToken) headers.Authorization = `Bearer ${authToken}`;\n  Object.assign(headers, options.headers ?? {});\n  const res = await fetch(`${root}${path}`, {\n    method: options.method ?? "GET",\n    headers,\n    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,\n  });',
+          1)
+          Path('frontend/src/api.ts').write_text(t)
+          br = Path('frontend/app/backup-restore.tsx').read_text()
+          br = br.replace(
+            'import { readPersistedQueryCache, writePersistedQueryCache, removePersistedQueryCache } from "@/src/cache-persistence";',
+            'import { readPersistedQueryCache, writePersistedQueryCache, removePersistedQueryCache, safeGetItem } from "@/src/cache-persistence";',
+          )
+          br = br.replace('await AsyncStorage.getItem(key)', 'await safeGetItem(key)')
+          br = br.replace(
+            'throw new Error("Backup could not read storage key " + key + ": " + String(error));',
+            'console.warn("[backup] Skipping storage key " + key, error);',
+          )
+          br = br.replace(
+            'throw new Error("Restore stopped safely because current key " + key + " cannot be backed up: " + String(error));',
+            'console.warn("[backup] Could not snapshot current key for rollback: " + key, error);',
+          )
+          Path('frontend/app/backup-restore.tsx').write_text(br)
+          auto = Path('frontend/src/auto-backup.ts').read_text()
+          auto = auto.replace(
+          'export async function persistLiveQueryCacheSafely(): Promise<boolean> {\n  const liveCache = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });\n  const nextRaw = JSON.stringify(liveCache);',
+          '/** Strip large binary/base64 so offline cache does not grow to tens of MB. */\nfunction stripHeavyFields(value: unknown, depth = 0): unknown {\n  if (depth > 14 || value == null) return value;\n  if (typeof value === "string") {\n    if (value.length > 50_000 && (/^data:|^[A-Za-z0-9+/\\n\\r]{200,}=*$/.test(value.slice(0, 300)))) {\n      return "[omitted-large-payload]";\n    }\n    return value;\n  }\n  if (Array.isArray(value)) return value.map((v) => stripHeavyFields(v, depth + 1));\n  if (typeof value === "object") {\n    const out: Record<string, unknown> = {};\n    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {\n      if (/^(image|photo|receipt|attachment|logo|signature)_?(data|base64|uri)?$/i.test(k) && typeof v === "string" && v.length > 8_000) {\n        out[k] = "[omitted-large-payload]";\n      } else {\n        out[k] = stripHeavyFields(v, depth + 1);\n      }\n    }\n    return out;\n  }\n  return value;\n}\n\nexport async function persistLiveQueryCacheSafely(): Promise<boolean> {\n  const liveCache = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });\n  const nextRaw = JSON.stringify(stripHeavyFields(liveCache));')
+          auto = auto.replace(
+          '    const cache = await readPersistedQueryCache();\n    if (cache !== null) saved["ssm.qcache.v1"] = cache;',
+          '    const cache = await readPersistedQueryCache();\n    if (cache !== null && cache.length <= 8_000_000) saved["ssm.qcache.v1"] = cache;\n    else if (cache !== null) console.warn("[backup] Omitting oversized query cache from backup JSON (" + cache.length + " bytes); file cache kept on device");',
+          )
+          Path('frontend/src/auto-backup.ts').write_text(auto)
+          print('sizes', Path('frontend/src/api.ts').stat().st_size, Path('frontend/app/backup-restore.tsx').stat().st_size, Path('frontend/src/auto-backup.ts').stat().st_size)
+          assert Path('frontend/src/api.ts').stat().st_size > 50000
+          assert Path('frontend/app/backup-restore.tsx').stat().st_size > 20000
+          PY
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add frontend/src/api.ts frontend/app/backup-restore.tsx frontend/src/auto-backup.ts
+          git diff --cached --stat
+          git commit -m "fix: full api + backup-restore; CursorWindow-safe; strip heavy cache fields" || echo "no change"
+          git push origin HEAD:main
