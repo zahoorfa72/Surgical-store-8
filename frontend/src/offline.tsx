@@ -313,6 +313,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   const toast = useToast();
   const [online, setOnline] = useState(true);
   const [pending, setPending] = useState(0);
+  const [syncError, setSyncError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [syncSummary, setSyncSummary] = useState<SyncSummary | null>(null);
   const flushing = useRef(false);
@@ -329,6 +330,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     const state = await NetInfo.fetch();
     if (!(state.isConnected && state.isInternetReachable !== false)) return;
     flushing.current = true;
+    setSyncError(null);
     try {
       // Sales/purchases are synced first because returns can reference them.
       // We then pass the local->server ID map to the generic write queue so
@@ -368,10 +370,12 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
             if (e instanceof ApiError) {
               // Keep failed operations instead of silently deleting them.
               await setOutbox(box.slice(i));
+              setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
               await refreshPending();
               return;
             }
             await setOutbox(box.slice(i));
+            setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
             await refreshPending();
             return;
           }
@@ -402,6 +406,13 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       if (synced > 0 || dropped > 0) {
         setSyncSummary({ sales: syncedSales, purchases: syncedPurchases, others: writeRes.synced, dropped });
       }
+      if (dropped > 0) setSyncError(dropped + " queued change(s) could not be applied and need review.");
+      const remainingBox = await getOutbox();
+      const remainingWrites = await getWriteQueueCount();
+      if (remainingBox.length + remainingWrites === 0 && dropped === 0) setSyncError(null);
+    } catch (error) {
+      setSyncError(error instanceof Error ? error.message : "Sync failed. Pending changes remain saved on this phone.");
+      await refreshPending();
     } finally {
       flushing.current = false;
     }
@@ -435,13 +446,19 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       if (isUp && !wasOnline.current) {
         // Refresh complete online lists after offline mode, then sync pending writes.
         void queryClient.invalidateQueries();
-        flush();
+        void flush();
         retryAutomaticGoogleDriveBackup();
       }
       wasOnline.current = isUp;
     });
-    return () => unsubscribe();
-  }, [flush]);
+    const appStateSubscription = AppState.addEventListener("change", (state) => {
+      if (state === "active" && hydrated) void flush();
+    });
+    return () => {
+      unsubscribe();
+      appStateSubscription.remove();
+    };
+  }, [flush, hydrated]);
 
   const createSale = useCallback<OfflineState["createSale"]>(async (body, cashierName) => {
     const state = await NetInfo.fetch();
@@ -516,7 +533,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   return (
     <OfflineContext.Provider value={value}>
       {children}
-      <OfflineBanner online={online} pending={pending} />
+      <OfflineBanner online={online} pending={pending} error={syncError} />
       <DriveBackupBanner />
       <SyncSummaryModal summary={syncSummary} onClose={() => setSyncSummary(null)} />
     </OfflineContext.Provider>
@@ -580,14 +597,16 @@ function DraggableStatusPill({ storageKey, icon, label, backgroundColor, testID 
   );
 }
 
-function OfflineBanner({ online, pending }: { online: boolean; pending: number }) {
+function OfflineBanner({ online, pending, error }: { online: boolean; pending: number; error: string | null }) {
   const { colors } = useTheme();
-  if (online && pending === 0) return null;
+  if (online && pending === 0 && !error) return null;
   const offlineMode = !online;
-  const label = offlineMode
-    ? pending > 0 ? `Offline · ${pending} change${pending > 1 ? "s" : ""} will sync` : "Offline · data may be out of date"
-    : `Syncing ${pending} change${pending > 1 ? "s" : ""}…`;
-  return <DraggableStatusPill storageKey="ssm.indicator.online-position.v1" icon={offlineMode ? "cloud-off-outline" : "cloud-sync-outline"} label={label} backgroundColor={offlineMode ? colors.surfaceInverse : colors.brandPrimary} testID="offline-banner" />;
+  const label = error
+    ? `Sync problem · ${error}`
+    : offlineMode
+      ? pending > 0 ? `Offline · ${pending} change${pending > 1 ? "s" : ""} will sync` : "Offline · data may be out of date"
+      : `Syncing ${pending} change${pending > 1 ? "s" : ""}…`;
+  return <DraggableStatusPill storageKey="ssm.indicator.online-position.v1" icon={error ? "cloud-alert-outline" : offlineMode ? "cloud-off-outline" : "cloud-sync-outline"} label={label} backgroundColor={error ? colors.error : offlineMode ? colors.surfaceInverse : colors.brandPrimary} testID="offline-banner" />;
 }
 
 function DriveBackupBanner() {
