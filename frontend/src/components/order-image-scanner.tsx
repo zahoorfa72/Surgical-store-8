@@ -85,7 +85,7 @@ function recognitionLines(result: any): string[] {
     })
     .map((line: any) => String(line?.text ?? "").trim())
     .filter(Boolean);
-  const textLines = String(result?.text ?? "").split(/\r?\n/);
+  const textLines = positioned.length ? [] : String(result?.text ?? "").split(/\r?\n/);
   return [...blockLines, ...unpositionedLines, ...textLines]
     .map((line) => line.trim())
     .filter(Boolean)
