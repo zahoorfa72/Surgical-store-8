@@ -353,7 +353,7 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   const folderId = await getOrCreateBackupFolder();
   // Resumable upload avoids the small multipart-upload ceiling and is the
   // supported Drive API path for large backup snapshots.
-  const cleanName = filename.replace(/\\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
+  const cleanName = filename.replace(/\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
   const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Date.now()}.json`;
   const metadata = {
     name: uniqueName,
