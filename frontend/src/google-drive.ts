@@ -7,8 +7,6 @@ const TOKEN_KEY = "ssm.google-drive.token.v2";
 const FOLDER_KEY = "ssm.google-drive.folder.v2";
 const BACKUP_NAME_PREFIX = "SurgicalStore-";
 const CLIENT_ID_KEY = "ssm.google-drive.client-id.v1";
-const AUTO_BACKUP_FILE_KEY = "ssm.google-drive.auto-backup-file.v1";
-const AUTO_BACKUP_FILE_NAME = "SurgicalStore-Auto-Backup.json";
 
 const discovery = {
   authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
@@ -312,62 +310,69 @@ async function getOrCreateBackupFolder(): Promise<string> {
   return folder.id;
 }
 
-async function findAutoBackupFile(folderId: string): Promise<string | null> {
-  const cached = await SecureStore.getItemAsync(AUTO_BACKUP_FILE_KEY);
-  if (cached) {
-    try {
-      const check = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cached)}?fields=id,name,mimeType,trashed,parents`);
-      if (check.ok) {
-        const data = await check.json();
-        if (data?.id && data?.name === AUTO_BACKUP_FILE_NAME && data?.mimeType === "application/json" && !data?.trashed) return String(data.id);
-      }
-    } catch {}
-    await SecureStore.deleteItemAsync(AUTO_BACKUP_FILE_KEY);
+function countBackupRows(value: unknown, depth = 0): number {
+  if (depth > 12 || value == null) return 0;
+  if (Array.isArray(value)) {
+    return value.length + value.reduce((sum, item) => sum + countBackupRows(item, depth + 1), 0);
   }
-
-  const q = encodeURIComponent(`name = '${AUTO_BACKUP_FILE_NAME}' and mimeType = 'application/json' and trashed = false and '${folderId}' in parents`);
-  const res = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,modifiedTime)&pageSize=10`);
-  if (!res.ok) return null;
-  const data = await res.json();
-  const id = Array.isArray(data?.files) && data.files.length ? String(data.files[0]?.id ?? "") || null : null;
-  if (id) await SecureStore.setItemAsync(AUTO_BACKUP_FILE_KEY, id);
-  return id;
+  if (typeof value === "object") {
+    return Object.values(value as Record<string, unknown>).reduce((sum, item) => sum + countBackupRows(item, depth + 1), 0);
+  }
+  return 0;
 }
 
-async function deleteOldBackupFiles(keepId: string): Promise<void> {
+function getBackupBusinessRecordCount(json: string): number {
+  const payload = JSON.parse(json) as { app?: string; storage?: Record<string, string> };
+  if (payload?.app !== "surgical-store" || !payload.storage || typeof payload.storage !== "object") {
+    throw new Error("Refusing to upload an invalid Surgical Store backup.");
+  }
+  let count = 0;
   try {
-    const q = encodeURIComponent(`trashed = false and mimeType = 'application/json' and name contains '${BACKUP_NAME_PREFIX}'`);
-    const res = await driveFetch(`https://www.googleapis.com/drive/v3/files?q=${q}&fields=files(id,name)&pageSize=100`);
-    if (!res.ok) return;
-    const data = await res.json();
-    for (const file of Array.isArray(data?.files) ? data.files : []) {
-      const id = String(file?.id ?? "");
-      if (!id || id === keepId) continue;
-      try {
-        await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}`, { method: "DELETE" });
-      } catch {}
+    const cache = JSON.parse(payload.storage["ssm.qcache.v1"] || "{}");
+    for (const query of Array.isArray(cache?.queries) ? cache.queries : []) {
+      if (query?.state?.status === "success") count += countBackupRows(query.state.data);
     }
-  } catch {}
+  } catch {
+    // A backup without a readable business cache is not safe to publish.
+  }
+  for (const key of ["ssm.outbox.v1", "ssm.writequeue.v1"]) {
+    try {
+      const queued = JSON.parse(payload.storage[key] || "[]");
+      if (Array.isArray(queued)) count += queued.length;
+    } catch {}
+  }
+  return count;
 }
 
 export async function uploadBackupToGoogleDrive(json: string, filename: string): Promise<string> {
+  const recordCount = getBackupBusinessRecordCount(json);
+  if (recordCount <= 0) {
+    throw new Error("Google Drive backup blocked: this phone currently has no readable business records or pending transactions. Your existing Drive backups were left untouched.");
+  }
+
   const folderId = await getOrCreateBackupFolder();
-  const existingId = await findAutoBackupFile(folderId);
+  // Every upload is an immutable, uniquely named snapshot. Never PATCH an
+  // older backup and never delete prior backups: a partial/empty phone cache
+  // must not destroy the last known-good recovery point.
+  const cleanName = filename.replace(/\\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
+  const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.floor(Math.random() * 1_000_000)}.json`;
+  const metadata = {
+    name: uniqueName,
+    mimeType: "application/json",
+    parents: [folderId],
+  };
   const boundary = `surgical_store_${Date.now()}`;
   const body =
-    `--${boundary}\r\n` +
-    "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
-    JSON.stringify({ name: AUTO_BACKUP_FILE_NAME, mimeType: "application/json" }) +
-    `\r\n--${boundary}\r\n` +
-    "Content-Type: application/json\r\n\r\n" +
+    `--${boundary}\\r\\n` +
+    "Content-Type: application/json; charset=UTF-8\\r\\n\\r\\n" +
+    JSON.stringify(metadata) +
+    `\\r\\n--${boundary}\\r\\n` +
+    "Content-Type: application/json\\r\\n\\r\\n" +
     json +
-    `\r\n--${boundary}--`;
+    `\\r\\n--${boundary}--`;
 
-  const url = existingId
-    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingId)}?uploadType=multipart&fields=id,name,webViewLink`
-    : "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink";
-  const res = await driveFetch(url, {
-    method: existingId ? "PATCH" : "POST",
+  const res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink", {
+    method: "POST",
     headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
     body,
   });
@@ -377,8 +382,6 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   }
   const result = await res.json();
   if (!result?.id) throw new Error("Google Drive did not confirm the backup upload.");
-  await SecureStore.setItemAsync(AUTO_BACKUP_FILE_KEY, String(result.id));
-  await deleteOldBackupFiles(String(result.id));
   return result.id as string;
 }
 
