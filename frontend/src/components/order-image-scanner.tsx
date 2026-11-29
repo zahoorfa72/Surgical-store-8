@@ -13,8 +13,11 @@ import {
   View,
 } from "react-native";
 import * as ImagePicker from "expo-image-picker";
+import * as DocumentPicker from "expo-document-picker";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { recognizeText, isSupported } from "expo-mlkit-ocr";
+import { extractText, getPageCount, isAvailable as isPdfTextExtractAvailable } from "expo-pdf-text-extract";
+import PdfThumbnail from "react-native-pdf-thumbnail";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { Product } from "@/src/models";
@@ -30,6 +33,85 @@ type ParsedItem = {
   selected: boolean;
   confidence: number;
 };
+
+type ParsedOrderLine = { itemText: string; quantity: number };
+
+function recognitionLines(result: any): string[] {
+  const positioned = (result?.blocks ?? [])
+    .flatMap((block: any) => block?.lines ?? [])
+    .map((line: any) => {
+      const box = line?.boundingBox;
+      return {
+        text: String(line?.text ?? "").trim(),
+        x: Number(box?.x ?? 0),
+        centerY: Number(box?.y ?? 0) + Number(box?.height ?? 0) / 2,
+        height: Math.max(1, Number(box?.height ?? 1)),
+        hasBox: Number.isFinite(Number(box?.y)) && Number.isFinite(Number(box?.height)),
+      };
+    })
+    .filter((line: any) => line.text && line.hasBox);
+
+  let blockLines: string[];
+  if (positioned.length) {
+    // ML Kit may emit separate OCR lines for each table cell. Join boxes whose
+    // vertical centers align, then read each row from left to right.
+    positioned.sort((a: any, b: any) => a.centerY - b.centerY || a.x - b.x);
+    const rows: { centerY: number; height: number; parts: typeof positioned }[] = [];
+    for (const line of positioned) {
+      const row = rows.find((candidate) =>
+        Math.abs(candidate.centerY - line.centerY) <= Math.max(8, Math.min(candidate.height, line.height) * 0.7)
+      );
+      if (row) {
+        row.parts.push(line);
+        row.centerY = row.parts.reduce((sum, part) => sum + part.centerY, 0) / row.parts.length;
+        row.height = Math.max(row.height, line.height);
+      } else {
+        rows.push({ centerY: line.centerY, height: line.height, parts: [line] });
+      }
+    }
+    blockLines = rows
+      .sort((a, b) => a.centerY - b.centerY)
+      .map((row) => row.parts.sort((a, b) => a.x - b.x).map((part) => part.text).join(" "));
+  } else {
+    blockLines = (result?.blocks ?? [])
+      .flatMap((block: any) => (block?.lines ?? []).map((line: any) => String(line?.text ?? "")));
+  }
+
+  const textLines = positioned.length ? [] : String(result?.text ?? "").split(/\r?\n/);
+  return [...blockLines, ...textLines]
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .filter((line, index, all) => {
+      const key = normalize(line);
+      return key && all.findIndex((other) => normalize(other) === key) === index;
+    });
+}
+
+function parseOrderLine(line: string): ParsedOrderLine | null {
+  const normalized = normalize(line);
+  if (!normalized) return null;
+  if (/^(?:no\.?\s*)?item\b.*\b(?:qty|quantity|price|total)\b/i.test(normalized)) return null;
+  if (/^(?:no\.?\s+)?item\s+(?:qty|quantity)/i.test(normalized)) return null;
+
+  // Supplier-receipt rows commonly look like: "1 gloves 2 80 160".
+  // Remove the serial number only when three trailing numeric columns are present.
+  const withoutSerial = line.trim().replace(/^\s*\d+\s*[.)]?\s+/, "");
+  const columns = Array.from(withoutSerial.matchAll(/(?:^|\s)(\d+(?:[.,]\d+)?)(?=\s|$)/g));
+  if (columns.length >= 3) {
+    const lastThree = columns.slice(-3);
+    const first = lastThree[0];
+    const itemText = withoutSerial.slice(0, first.index ?? 0).trim();
+    const quantity = Number(String(first[1]).replace(",", "."));
+    if (itemText && Number.isFinite(quantity) && quantity > 0) {
+      return { itemText, quantity: Math.floor(quantity) || 1 };
+    }
+  }
+
+  const itemText = cleanItemText(line);
+  if (!itemText) return null;
+  const quantity = extractQuantity(line);
+  return { itemText, quantity: Math.max(1, Math.floor(Number(quantity) || 1)) };
+}
 
 function normalize(value: string) {
   return value
@@ -175,6 +257,8 @@ export function OrderImageScannerModal({
   const cameraRef = useRef<CameraView>(null);
   const [cameraOpen, setCameraOpen] = useState(false);
   const [imageUri, setImageUri] = useState<string | null>(null);
+  const [sourceLabel, setSourceLabel] = useState("Order image");
+  const [processingText, setProcessingText] = useState("Reading order with on-device OCR…");
   const [items, setItems] = useState<ParsedItem[]>([]);
   const [unmatched, setUnmatched] = useState<string[]>([]);
   const [suggestions, setSuggestions] = useState<{ line: string; product: Product; score: number; quantity: number }[]>([]);
@@ -186,10 +270,108 @@ export function OrderImageScannerModal({
 
   const reset = () => {
     setImageUri(null);
+    setSourceLabel("Order image");
     setItems([]);
     setUnmatched([]);
     setSuggestions([]);
     setRawText("");
+    setAiUsed(false);
+  };
+
+  const processOcrLines = async (sourceLines: string[], previewUri: string, label: string) => {
+    setImageUri(previewUri);
+    setSourceLabel(label);
+    setRawText(sourceLines.join("\n"));
+    setAiUsed(false);
+
+    const grouped = new Map<string, ParsedItem>();
+    const misses: string[] = [];
+    const suggested: { line: string; product: Product; score: number; quantity: number }[] = [];
+    const uncertain: { line: string; parsed: ParsedOrderLine; ocrMatch: { product: Product; score: number } | null }[] = [];
+
+    // First pass: use on-device OCR text and inventory fuzzy matching only.
+    for (const line of sourceLines) {
+      const parsed = parseOrderLine(line);
+      if (!parsed) continue;
+      const ocrMatch = matchProduct(parsed.itemText, products, 0.45);
+      if (ocrMatch && ocrMatch.score >= 0.72) {
+        const existing = grouped.get(ocrMatch.product.id);
+        if (existing) {
+          existing.quantity += parsed.quantity;
+          existing.rawText += " | " + line;
+          existing.confidence = Math.max(existing.confidence, ocrMatch.score);
+        } else {
+          grouped.set(ocrMatch.product.id, {
+            key: ocrMatch.product.id,
+            product: ocrMatch.product,
+            rawText: line,
+            quantity: parsed.quantity,
+            maxStock: Math.max(0, Number(ocrMatch.product.quantity) || 0),
+            selected: true,
+            confidence: ocrMatch.score,
+          });
+        }
+      } else {
+        uncertain.push({ line, parsed, ocrMatch });
+      }
+    }
+
+    // Second pass: local AI is only used for OCR lines that were unclear.
+    // The quantity is preserved from the OCR row; the model is asked to correct
+    // the product name against the real inventory list only.
+    let aiApplied = false;
+    if (uncertain.length) {
+      const aiInputs = uncertain.map(({ parsed }) => `${parsed.quantity} x ${parsed.itemText}`);
+      const aiLines = await enhanceOrderLinesWithAI(aiInputs, products);
+      for (let index = 0; index < uncertain.length; index++) {
+        const candidate = uncertain[index];
+        const aiLine = aiLines[index] ?? aiInputs[index];
+        const changed = aiLine !== aiInputs[index];
+        const aiMatch = changed ? matchProduct(aiLine, products, 0.55) : null;
+        const fallbackMatch = candidate.ocrMatch && candidate.ocrMatch.score >= 0.60
+          ? candidate.ocrMatch
+          : aiMatch;
+        const finalMatch = aiMatch && aiMatch.score >= 0.70 ? aiMatch : fallbackMatch;
+
+        if (finalMatch) {
+          if (changed && aiMatch) aiApplied = true;
+          const product = finalMatch.product;
+          const existing = grouped.get(product.id);
+          if (existing) {
+            existing.quantity += candidate.parsed.quantity;
+            existing.rawText += " | " + candidate.line;
+            existing.confidence = Math.max(existing.confidence, changed ? Math.max(finalMatch.score, 0.95) : finalMatch.score);
+          } else {
+            grouped.set(product.id, {
+              key: product.id,
+              product,
+              rawText: candidate.line,
+              quantity: candidate.parsed.quantity,
+              maxStock: Math.max(0, Number(product.quantity) || 0),
+              selected: true,
+              confidence: changed && aiMatch ? Math.max(finalMatch.score, 0.95) : finalMatch.score,
+            });
+          }
+          continue;
+        }
+
+        const suggestion = candidate.ocrMatch ?? matchProduct(candidate.parsed.itemText, products, 0.3);
+        misses.push(candidate.line);
+        if (suggestion) {
+          suggested.push({
+            line: candidate.line,
+            product: suggestion.product,
+            score: suggestion.score,
+            quantity: candidate.parsed.quantity,
+          });
+        }
+      }
+    }
+
+    setAiUsed(aiApplied);
+    setItems(Array.from(grouped.values()));
+    setUnmatched(misses);
+    setSuggestions(suggested);
   };
 
   const processImage = async (uri: string) => {
@@ -198,70 +380,87 @@ export function OrderImageScannerModal({
       return;
     }
     setImageUri(uri);
+    setSourceLabel("Order image");
+    setProcessingText("Reading order with on-device OCR…");
     setProcessing(true);
-    setAiUsed(false);
     try {
       const result = await recognizeText(uri);
+      await processOcrLines(recognitionLines(result), uri, "Order image");
+    } catch (error: any) {
+      Alert.alert("Could not read order", error?.message || "Please use a clearer image and try again.");
+      reset();
+    } finally {
+      setProcessing(false);
+    }
+  };
 
-      // Build the OCR input from BOTH ML Kit line blocks and the full OCR text.
-      // This recovers lines that are occasionally missing from one representation.
-      const blockLines = (result.blocks ?? [])
-        .flatMap((b: any) => (b.lines ?? []).map((l: any) => String(l.text ?? "")));
-      const fullTextLines = String(result.text ?? "").split(/\r?\n/);
-      const sourceLines = [...blockLines, ...fullTextLines]
-        .map((x: string) => x.trim())
-        .filter(Boolean)
-        .filter((line, index, all) => {
-          const key = normalize(line);
-          return key && all.findIndex((other) => normalize(other) === key) === index;
+  const pickPdf = async () => {
+    try {
+      if (!isSupported()) {
+        Alert.alert("OCR unavailable", "On-device OCR is not supported on this device.");
+        return;
+      }
+      if (!isPdfTextExtractAvailable()) {
+        Alert.alert("PDF scan requires an app update", "PDF scanning needs the updated Android app build. Install the new APK after it is built.");
+        return;
+      }
+      const picked = await DocumentPicker.getDocumentAsync({
+        type: "application/pdf",
+        copyToCacheDirectory: true,
+        multiple: false,
+      });
+      if (picked.canceled) return;
+      const asset = picked.assets?.[0];
+      if (!asset?.uri) throw new Error("The selected PDF file could not be opened.");
+
+      setItems([]);
+      setUnmatched([]);
+      setSuggestions([]);
+      setRawText("");
+      setImageUri(null);
+      setSourceLabel(asset.name || "PDF order");
+      setProcessing(true);
+
+      const pageCount = await getPageCount(asset.uri);
+      if (!Number.isInteger(pageCount) || pageCount < 1) {
+        throw new Error("The PDF does not contain readable pages.");
+      }
+
+      const allLines: string[] = [];
+      let firstPageUri = "";
+      for (let page = 0; page < pageCount; page++) {
+        setProcessingText(`Reading PDF page ${page + 1} of ${pageCount} with OCR…`);
+        const thumbnail = await PdfThumbnail.generate(asset.uri, page, {
+          maxWidth: 2200,
+          maxHeight: 3200,
+          quality: 90,
         });
-      // AI is intentionally the PRIMARY recognizer. OCR remains the fallback.
-      // The AI helper itself is inventory-constrained, so it can only return real products.
-      const aiLines = await enhanceOrderLinesWithAI(sourceLines, products);
-      const aiChanged = aiLines.some((line, index) => line !== sourceLines[index]);
-      setAiUsed(aiChanged);
-      setRawText(sourceLines.join("\n"));
-
-      const grouped = new Map<string, ParsedItem>();
-      const misses: string[] = [];
-      const suggested: { line: string; product: Product; score: number; quantity: number }[] = [];
-
-      // Prefer AI output whenever it identifies a real inventory product. Only use
-      // OCR/fuzzy matching for lines AI could not confidently correct.
-      const primaryLines = aiChanged ? aiLines : sourceLines;
-      for (let index = 0; index < primaryLines.length; index++) {
-        const line = primaryLines[index];
-        const aiWasDifferent = aiChanged && line !== sourceLines[index];
-        const match = matchProduct(line, products, aiWasDifferent ? 0.42 : 0.5);
-        const quantity = extractQuantity(line);
-        if (!match) {
-          const suggestion = matchProduct(line, products, 0.3);
-          misses.push(line);
-          if (suggestion) suggested.push({ line, product: suggestion.product, score: suggestion.score, quantity });
-          continue;
+        if (page === 0) {
+          firstPageUri = thumbnail.uri;
+          setImageUri(thumbnail.uri);
         }
-        const existing = grouped.get(match.product.id);
-        if (existing) {
-          existing.quantity = Math.min(existing.maxStock, existing.quantity + quantity);
-          existing.rawText = existing.rawText + " | " + line;
-        } else {
-          grouped.set(match.product.id, {
-            key: match.product.id,
-            product: match.product,
-            rawText: line,
-            quantity: Math.min(match.product.quantity, quantity),
-            maxStock: match.product.quantity,
-            selected: match.product.quantity > 0,
-            confidence: match.score,
-          });
+        const pageResult = await recognizeText(thumbnail.uri);
+        allLines.push(...recognitionLines(pageResult));
+      }
+
+      // Some supplier PDFs contain embedded selectable text rather than a scanned
+      // page image. Keep OCR first, and use native PDF text only when OCR found no text.
+      if (allLines.length === 0) {
+        try {
+          const embeddedText = await extractText(asset.uri);
+          allLines.push(...embeddedText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+        } catch {
+          // A scanned/image-only PDF legitimately has no embedded text.
         }
       }
 
-      setItems(Array.from(grouped.values()));
-      setUnmatched(misses);
-      setSuggestions(suggested.filter((x) => x.product.quantity > 0));
+      setProcessingText("Matching OCR rows with inventory…");
+      await processOcrLines(allLines, firstPageUri, asset.name || "PDF order");
     } catch (error: any) {
-      Alert.alert("Could not read order", error?.message || "Please use a clearer image and try again.");
+      Alert.alert(
+        "Could not read PDF",
+        error?.message || "The PDF could not be opened. Try a normal, unprotected PDF file.",
+      );
       reset();
     } finally {
       setProcessing(false);
@@ -308,7 +507,7 @@ export function OrderImageScannerModal({
       .filter((x) => x.selected && x.product && x.quantity > 0)
       .map((x) => ({
         product: x.product as Product,
-        quantity: Math.min(Math.max(1, Math.floor(x.quantity)), x.maxStock),
+        quantity: Math.max(1, Math.floor(x.quantity)),
       }));
     if (!confirmed.length) {
       Alert.alert("Nothing selected", "Select at least one recognized product.");
@@ -333,13 +532,18 @@ export function OrderImageScannerModal({
             </Pressable>
           </View>
 
-          {!imageUri ? (
+          {!imageUri && processing ? (
+            <View style={styles.processing}>
+              <ActivityIndicator size="small" color={colors.brandPrimary} />
+              <Text style={styles.processingText}>{processingText}</Text>
+            </View>
+          ) : !imageUri ? (
             <View style={styles.startArea}>
               <View style={styles.heroIcon}>
                 <MaterialDesignIcons name="text-box-search-outline" size={48} color={colors.brandPrimary} />
               </View>
               <Text style={styles.heroTitle}>Scan an order</Text>
-              <Text style={styles.heroText}>AI analyzes the order first on the device. OCR remains available as the fallback; no order image is sent to an online OCR service.</Text>
+              <Text style={styles.heroText}>On-device OCR reads each row first. Local AI helps correct unclear product names only; no order is sent online. PDF item names and quantities are imported, while sale prices come from your inventory.</Text>
               <View style={styles.actionRow}>
                 <Pressable style={styles.primaryBtn} onPress={openCamera}>
                   <MaterialDesignIcons name="camera-outline" size={22} color={colors.onBrandPrimary} />
@@ -349,15 +553,20 @@ export function OrderImageScannerModal({
                   <MaterialDesignIcons name="image-outline" size={22} color={colors.brandPrimary} />
                   <Text style={styles.secondaryBtnText}>Choose image</Text>
                 </Pressable>
+                <Pressable testID="scan-order-pdf-button" style={styles.pdfBtn} onPress={() => void pickPdf()}>
+                  <MaterialDesignIcons name="file-pdf-box" size={22} color={colors.brandPrimary} />
+                  <Text style={styles.secondaryBtnText}>Upload PDF order</Text>
+                </Pressable>
               </View>
             </View>
           ) : (
             <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
               <Image source={{ uri: imageUri }} style={styles.preview} resizeMode="contain" />
+              <Text style={styles.sourceLabel}>Source: {sourceLabel}</Text>
               {processing ? (
                 <View style={styles.processing}>
                   <ActivityIndicator size="small" color={colors.brandPrimary} />
-                  <Text style={styles.processingText}>AI is analyzing the order on this device…</Text>
+                  <Text style={styles.processingText}>{processingText}</Text>
                 </View>
               ) : (
                 <>
@@ -443,9 +652,9 @@ export function OrderImageScannerModal({
                                     key: `suggestion-${suggestion.product.id}-${Date.now()}`,
                                     product: suggestion.product,
                                     rawText: suggestion.line,
-                                    quantity: Math.min(suggestion.quantity, suggestion.product.quantity),
+                                    quantity: Math.max(1, Math.floor(suggestion.quantity)),
                                     maxStock: suggestion.product.quantity,
-                                    selected: suggestion.product.quantity > 0,
+                                    selected: true,
                                     confidence: suggestion.score,
                                   }]);
                                   setSuggestions((prev) => prev.filter((x) => x.line !== line));
@@ -520,6 +729,8 @@ const useStyles = makeStyles((colors) => ({
   primaryBtnText: { color: colors.onBrandPrimary, fontWeight: "900", fontSize: 14 },
   secondaryBtn: { minHeight: 50, borderRadius: 13, paddingHorizontal: 16, borderWidth: 1, borderColor: colors.brandPrimary, backgroundColor: colors.surface, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 },
   secondaryBtnText: { color: colors.brandPrimary, fontWeight: "900", fontSize: 14 },
+  pdfBtn: { minHeight: 50, borderRadius: 13, paddingHorizontal: 16, borderWidth: 1, borderColor: colors.warning, backgroundColor: colors.warning + "12", flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8 },
+  sourceLabel: { fontSize: 11, color: colors.muted, fontWeight: "700" },
   content: { padding: 16, paddingBottom: 28, gap: 12 },
   preview: { width: "100%", height: 190, borderRadius: 14, backgroundColor: colors.surfaceTertiary },
   processing: { minHeight: 120, alignItems: "center", justifyContent: "center", gap: 10 },

@@ -209,10 +209,19 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                   <Text style={styles.sub}>
                     {item.items.length} item(s) · by {item.cashier_name}
                   </Text>
-                  {showSellProfitDiscount && (
-                    <Text style={styles.finance} testID={`sale-profit-discount-${item.id}`}>
-                      Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}{!grossHidden ? " · Profit " + money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit) : ""}
-                    </Text>
+                  {(showSellProfitDiscount || !grossHidden) && (
+                    <View style={styles.financeDetails} testID={`sale-profit-discount-${item.id}`}>
+                      {showSellProfitDiscount && (
+                        <Text style={styles.finance}>
+                          Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}
+                        </Text>
+                      )}
+                      {!grossHidden && (
+                        <Text style={styles.saleProfit} testID={`sale-profit-${item.id}`}>
+                          Profit {money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit)}
+                        </Text>
+                      )}
+                    </View>
                   )}
                 </View>
                 <View style={styles.rowRight}>
@@ -325,6 +334,8 @@ const useStyles = makeStyles((colors) => ({
   meta: { fontSize: 13, color: colors.onSurfaceSecondary, marginTop: 2 },
   sub: { fontSize: 12, color: colors.muted, marginTop: 1 },
   finance: { fontSize: 12, color: colors.onSurfaceSecondary, marginTop: 3, fontWeight: "600" },
+  financeDetails: { flexDirection: "row", alignItems: "center", flexWrap: "wrap", columnGap: 10, rowGap: 2, marginTop: 3 },
+  saleProfit: { fontSize: 12, color: colors.success, fontWeight: "800" },
   rowRight: { alignItems: "flex-end", gap: 6 },
   total: { fontSize: 16, fontWeight: "800", color: colors.brandPrimary },
   refundLine: { flexDirection: "row", alignItems: "center", gap: 6 },
