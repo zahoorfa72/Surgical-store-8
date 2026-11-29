@@ -55,10 +55,11 @@ export async function persistLiveQueryCacheSafely(): Promise<boolean> {
     previousRaw = await readPersistedQueryCache();
   } catch (error) {
     previousUnreadable = true;
-    if (cacheBusinessRecordCount(nextRaw) === 0) {
-      console.warn("[backup] Preserving unreadable legacy cache because the live cache is empty.", error);
-      throw error;
-    }
+    // An unreadable legacy SQLite row is the only remaining copy on some
+    // installations. Never replace or delete it with a partial live cache,
+    // even if the live cache contains a few records.
+    console.warn("[backup] Refusing to overwrite an unreadable legacy cache.", error);
+    throw error;
   }
   if (!previousUnreadable && cacheBusinessRecordCount(previousRaw) > 0 && cacheBusinessRecordCount(nextRaw) === 0) {
     console.warn("[backup] Preserving populated local cache because the live query cache is empty.");
