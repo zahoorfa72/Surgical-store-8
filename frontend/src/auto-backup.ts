@@ -13,6 +13,7 @@ const WHOLESALE_KEY = "surgical-store.wholesale.v1";
 const LAST_AUTO = "ssm.autoBackup.last";
 const AUTO_DIR_KEY = "ssm.auto-backup-dir";
 const AUTO_DIR = FileSystem.documentDirectory ? FileSystem.documentDirectory + "auto-backups/" : null;
+const RECOVERY_DIR = FileSystem.documentDirectory ? FileSystem.documentDirectory + "recovery-backups/" : null;
 const SESSION_KEYS = new Set(["ssm.token", "ssm.user", "ssm.vault", "ssm.connectionmode.v2"]);
 const AUTO_STATUS_KEY = "ssm.auto-drive-backup-status.v1";
 export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up" | "error";
@@ -55,10 +56,11 @@ export async function persistLiveQueryCacheSafely(): Promise<boolean> {
     previousRaw = await readPersistedQueryCache();
   } catch (error) {
     previousUnreadable = true;
-    if (cacheBusinessRecordCount(nextRaw) === 0) {
-      console.warn("[backup] Preserving unreadable legacy cache because the live cache is empty.", error);
-      throw error;
-    }
+    // An unreadable legacy SQLite row is the only remaining copy on some
+    // installations. Never replace or delete it with a partial live cache,
+    // even if the live cache contains a few records.
+    console.warn("[backup] Refusing to overwrite an unreadable legacy cache.", error);
+    throw error;
   }
   if (!previousUnreadable && cacheBusinessRecordCount(previousRaw) > 0 && cacheBusinessRecordCount(nextRaw) === 0) {
     console.warn("[backup] Preserving populated local cache because the live query cache is empty.");
@@ -140,6 +142,29 @@ async function buildBackupJson(): Promise<string> {
   });
 }
 
+async function writeLocalRecoverySnapshot(json: string): Promise<void> {
+  if (!RECOVERY_DIR) throw new Error("Private local recovery storage is unavailable.");
+  await FileSystem.makeDirectoryAsync(RECOVERY_DIR, { intermediates: true });
+  const latest = RECOVERY_DIR + "SurgicalStore-Recovery-Latest.json";
+  const previous = RECOVERY_DIR + "SurgicalStore-Recovery-Previous.json";
+  const temp = RECOVERY_DIR + "SurgicalStore-Recovery-Writing.tmp";
+
+  const latestInfo = await FileSystem.getInfoAsync(latest);
+  if (latestInfo.exists) {
+    const previousInfo = await FileSystem.getInfoAsync(previous);
+    if (previousInfo.exists) await FileSystem.deleteAsync(previous, { idempotent: true });
+    await FileSystem.copyAsync({ from: latest, to: previous });
+  }
+
+  await FileSystem.writeAsStringAsync(temp, json, { encoding: FileSystem.EncodingType.UTF8 });
+  const verified = await FileSystem.readAsStringAsync(temp, { encoding: FileSystem.EncodingType.UTF8 });
+  if (verified !== json) {
+    throw new Error("Local recovery snapshot verification failed; the previous snapshot was retained.");
+  }
+  if (latestInfo.exists) await FileSystem.deleteAsync(latest, { idempotent: true });
+  await FileSystem.moveAsync({ from: temp, to: latest });
+}
+
 let driveTimer: ReturnType<typeof setTimeout> | null = null;
 let driveUploading = false;
 const statusListeners = new Set<(status: AutoBackupStatus) => void>();
@@ -201,8 +226,11 @@ async function uploadLatestToDrive() {
   const revisionAtStart = driveRevision;
   publishStatus("uploading");
   try {
-    if (!(await hasGoogleDriveConnection())) { driveDirty = true; publishStatus("pending"); return; }
+    // Write a verified private recovery copy before attempting any cloud upload.
+    // This protects locally queued/offline data even when Drive is disconnected.
     const json = await buildBackupJson();
+    await writeLocalRecoverySnapshot(json);
+    if (!(await hasGoogleDriveConnection())) { driveDirty = true; publishStatus("pending"); return; }
     await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
     if (driveRevision !== revisionAtStart) {
       driveDirty = true;
