@@ -572,11 +572,16 @@ function StatusIndicators({
   const insets = useSafeAreaInsets();
   const position = useRef(new Animated.ValueXY()).current;
   const panResponder = useMemo(() => PanResponder.create({
+    // A normal tap is left to the dot button. When the finger moves, capture
+    // the gesture here so the complete two-dot dock can be dragged.
     onStartShouldSetPanResponder: () => false,
-    onMoveShouldSetPanResponderCapture: (_event, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 2,
+    onMoveShouldSetPanResponderCapture: (_event, gesture) =>
+      Math.abs(gesture.dx) + Math.abs(gesture.dy) > 3,
+    onPanResponderTerminationRequest: () => false,
     onPanResponderGrant: () => {
-      position.setOffset({ x: (position.x as any).__getValue(), y: (position.y as any).__getValue() });
-      position.setValue({ x: 0, y: 0 });
+      // Move the current translation into the offset; avoid private
+      // Animated.Value internals that can fail on newer React Native builds.
+      position.extractOffset();
     },
     onPanResponderMove: Animated.event([null, { dx: position.x, dy: position.y }], { useNativeDriver: false }),
     onPanResponderRelease: () => position.flattenOffset(),
@@ -584,7 +589,7 @@ function StatusIndicators({
   }), [position]);
   return (
     <View pointerEvents="box-none" style={[styles.statusDock, { top: insets.top + 4 }]}>
-      <Animated.View {...panResponder.panHandlers} style={{ flexDirection: "row", alignItems: "center", gap: 10, padding: 12, transform: position.getTranslateTransform() }}>
+      <Animated.View {...panResponder.panHandlers} style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 4, transform: position.getTranslateTransform() }}>
         <SyncStatusDot online={online} pending={pending} syncing={syncing} error={error} onSyncNow={onSyncNow} />
         <DriveBackupDot online={online} />
       </Animated.View>
@@ -872,17 +877,17 @@ const useStyles = makeStyles((colors) => ({
     gap: 8,
   },
   statusDotButton: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: "transparent",
   },
   statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
     borderWidth: 0.5,
     borderColor: colors.surface,
   },
