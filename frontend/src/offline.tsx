@@ -24,6 +24,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 
 import { ApiError, apiRequest, rawRequest, flushWriteQueue, flushOfflineLogo, getConnectionMode, getWriteQueueCount } from "@/src/api";
 import { queryClient } from "@/src/query-client";
+import { readPersistedQueryCache } from "@/src/cache-persistence";
 import { qk } from "@/src/data";
 import { Product, Purchase, Sale, StockMovement } from "@/src/models";
 import { storage } from "@/src/utils/storage";
@@ -32,7 +33,6 @@ import { money, todayIsoDate } from "@/src/format";
 import { makeStyles, useTheme } from "@/src/theme";
 import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
 
-const CACHE_KEY = "ssm.qcache.v1";
 const OUTBOX_KEY = "ssm.outbox.v1";
 const LOCAL_SEQ_KEY = "ssm.localseq.v1";
 
@@ -43,7 +43,8 @@ type OutboxItem = { local_id: string; kind: OutboxKind; body: any; created_at: s
 // Cache persistence (read offline)
 // ---------------------------------------------------------------------------
 async function restoreCache() {
-  const dumped = await storage.getItem<any>(CACHE_KEY, null);
+  const raw = await readPersistedQueryCache();
+  const dumped = raw ? JSON.parse(raw) : null;
   if (dumped) {
     try {
       hydrate(queryClient, dumped);
