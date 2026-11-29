@@ -472,10 +472,9 @@ export default function Payments() {
                       ? isSupplier ? "You owe" : "Owes you"
                       : displayBalance < 0 ? (isSupplier ? "Supplier credit" : "You owe customer") : "Settled"}
                   </Text>
-                </View>
-                <Text style={[styles.balance, { color: owes ? (isSupplier ? colors.error : colors.success) : colors.muted }]}>
-                  {money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(displayBalance)) : Math.abs(displayBalance))}
-                </Text>
+                  <Text style={[styles.balance, { color: owes ? (isSupplier ? colors.error : colors.success) : colors.muted }]}>
+                    {money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(displayBalance)) : Math.abs(displayBalance))}
+                  </Text>
                 </Pressable>
                 <Pressable
                   testID={`record-payment-${item.id}`}
