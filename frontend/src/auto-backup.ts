@@ -1,6 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { dehydrate } from "@tanstack/react-query";
 import { AppState } from "react-native";
+import NetInfo from "@react-native-community/netinfo";
 import { storage } from "@/src/utils/storage";
 import * as FileSystem from "expo-file-system/legacy";
 import { hasGoogleDriveConnection, uploadBackupToGoogleDrive } from "@/src/google-drive";
@@ -14,7 +15,7 @@ const AUTO_DIR_KEY = "ssm.auto-backup-dir";
 const AUTO_DIR = FileSystem.documentDirectory ? FileSystem.documentDirectory + "auto-backups/" : null;
 const SESSION_KEYS = new Set(["ssm.token", "ssm.user", "ssm.vault", "ssm.connectionmode.v2"]);
 const AUTO_STATUS_KEY = "ssm.auto-drive-backup-status.v1";
-export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up";
+export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up" | "error";
 const CHANGE_COUNT_KEY = "ssm.auto-drive-backup-change-count.v1";
 let pendingChangeCount = 0;
 
@@ -130,9 +131,9 @@ let driveUploading = false;
 let driveDirty = false;
 const statusListeners = new Set<(status: AutoBackupStatus) => void>();
 
-function publishStatus(status: AutoBackupStatus) {
+function publishStatus(status: AutoBackupStatus, error?: string) {
   const at = new Date().toISOString();
-  void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount }));
+  void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount, error: error ?? null }));
   statusListeners.forEach((listener) => listener(status));
 }
 
@@ -144,12 +145,17 @@ export function subscribeAutomaticBackupStatus(listener: (status: AutoBackupStat
   return () => statusListeners.delete(listener);
 }
 
-export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupStatus; at: string | null; pendingChanges: number }> {
+export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupStatus; at: string | null; pendingChanges: number; error: string | null }> {
   try {
     const raw = await AsyncStorage.getItem(AUTO_STATUS_KEY);
     const value = JSON.parse(raw || "{}");
-    return { status: (value?.status as AutoBackupStatus) || "idle", at: value?.at || null, pendingChanges: Number(value?.pendingChanges ?? pendingChangeCount) || 0 };
-  } catch { return { status: "idle", at: null, pendingChanges: pendingChangeCount }; }
+    return {
+      status: (value?.status as AutoBackupStatus) || "idle",
+      at: value?.at || null,
+      pendingChanges: Number(value?.pendingChanges ?? pendingChangeCount) || 0,
+      error: typeof value?.error === "string" ? value.error : null,
+    };
+  } catch { return { status: "idle", at: null, pendingChanges: pendingChangeCount, error: null }; }
 }
 
 async function uploadLatestToDrive() {
@@ -169,9 +175,9 @@ async function uploadLatestToDrive() {
     pendingChangeCount = 0;
     void AsyncStorage.setItem(CHANGE_COUNT_KEY, "0");
     publishStatus("backed_up");
-  } catch {
+  } catch (error) {
     driveDirty = true;
-    publishStatus("pending");
+    publishStatus("error", error instanceof Error ? error.message : String(error));
   } finally {
     driveUploading = false;
   }
@@ -210,17 +216,23 @@ export async function runDailyAutoBackup() {
 export function startDailyAutoBackup() {
   void runDailyAutoBackup();
   const timer = setInterval(() => void runDailyAutoBackup(), 60_000);
+  const retryIfReady = () => {
+    if (AppState.currentState !== "active" || !driveDirty || driveUploading) return;
+    if (driveTimer) clearTimeout(driveTimer);
+    driveTimer = setTimeout(() => {
+      driveTimer = null;
+      void uploadLatestToDrive();
+    }, 1500);
+  };
   const appStateSubscription = AppState.addEventListener("change", (state) => {
-    if (state === "active" && driveDirty && !driveUploading) {
-      if (driveTimer) clearTimeout(driveTimer);
-      driveTimer = setTimeout(() => {
-        driveTimer = null;
-        void uploadLatestToDrive();
-      }, 1500);
-    }
+    if (state === "active") retryIfReady();
+  });
+  const networkSubscription = NetInfo.addEventListener((state) => {
+    if (state.isConnected && state.isInternetReachable !== false) retryIfReady();
   });
   return () => {
     clearInterval(timer);
     appStateSubscription.remove();
+    networkSubscription();
   };
 }
