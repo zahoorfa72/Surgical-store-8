@@ -355,7 +355,7 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   // older backup and never delete prior backups: a partial/empty phone cache
   // must not destroy the last known-good recovery point.
   const cleanName = filename.replace(/\\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
-  const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Math.floor(Math.random() * 1_000_000)}.json`;
+  const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Date.now()}.json`;
   const metadata = {
     name: uniqueName,
     mimeType: "application/json",
