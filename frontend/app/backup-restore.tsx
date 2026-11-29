@@ -64,11 +64,10 @@ function recoverableBusinessDataCount(payload: BackupPayload): number {
 }
 
 async function makeBackup(): Promise<string> {
-  // Refuse to create a snapshot from an empty live cache when a populated
-  // local recovery cache exists.
-  if (!(await persistLiveQueryCacheSafely())) {
-    throw new Error("Backup blocked: the live cache is empty while saved business data still exists locally.");
-  }
+  // If the live cache is empty while a populated local cache exists, the
+  // safe persistence helper keeps the saved cache in place. Continue backing
+  // up that preserved snapshot rather than replacing it with the empty cache.
+  await persistLiveQueryCacheSafely();
 
   const keys = (await AsyncStorage.getAllKeys()).filter((key) => (key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY);
   const pairs = await AsyncStorage.multiGet(keys);
