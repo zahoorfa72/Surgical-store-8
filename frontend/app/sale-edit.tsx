@@ -189,6 +189,10 @@ export default function SaleEdit() {
           discount: discountNum,
           apply_customer_credit: applyCustomerCredit,
           include_previous_balance: includePreviousBalance,
+          // Persist the balance snapshot used by the receipt, not only the display toggle.
+          previous_balance: includePreviousBalance && balanceBeforeEditedSale > 0
+            ? balanceBeforeEditedSale
+            : 0,
         },
       });
       let balanceAdjustmentApplied = false;
