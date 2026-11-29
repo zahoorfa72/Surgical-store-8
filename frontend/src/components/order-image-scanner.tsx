@@ -37,9 +37,47 @@ type ParsedItem = {
 type ParsedOrderLine = { itemText: string; quantity: number };
 
 function recognitionLines(result: any): string[] {
-  const blockLines = (result?.blocks ?? [])
-    .flatMap((block: any) => (block?.lines ?? []).map((line: any) => String(line?.text ?? "")));
-  const textLines = String(result?.text ?? "").split(/\r?\n/);
+  const positioned = (result?.blocks ?? [])
+    .flatMap((block: any) => block?.lines ?? [])
+    .map((line: any) => {
+      const box = line?.boundingBox;
+      return {
+        text: String(line?.text ?? "").trim(),
+        x: Number(box?.x ?? 0),
+        centerY: Number(box?.y ?? 0) + Number(box?.height ?? 0) / 2,
+        height: Math.max(1, Number(box?.height ?? 1)),
+        hasBox: Number.isFinite(Number(box?.y)) && Number.isFinite(Number(box?.height)),
+      };
+    })
+    .filter((line: any) => line.text && line.hasBox);
+
+  let blockLines: string[];
+  if (positioned.length) {
+    // ML Kit may emit separate OCR lines for each table cell. Join boxes whose
+    // vertical centers align, then read each row from left to right.
+    positioned.sort((a: any, b: any) => a.centerY - b.centerY || a.x - b.x);
+    const rows: { centerY: number; height: number; parts: typeof positioned }[] = [];
+    for (const line of positioned) {
+      const row = rows.find((candidate) =>
+        Math.abs(candidate.centerY - line.centerY) <= Math.max(8, Math.min(candidate.height, line.height) * 0.7)
+      );
+      if (row) {
+        row.parts.push(line);
+        row.centerY = row.parts.reduce((sum, part) => sum + part.centerY, 0) / row.parts.length;
+        row.height = Math.max(row.height, line.height);
+      } else {
+        rows.push({ centerY: line.centerY, height: line.height, parts: [line] });
+      }
+    }
+    blockLines = rows
+      .sort((a, b) => a.centerY - b.centerY)
+      .map((row) => row.parts.sort((a, b) => a.x - b.x).map((part) => part.text).join(" "));
+  } else {
+    blockLines = (result?.blocks ?? [])
+      .flatMap((block: any) => (block?.lines ?? []).map((line: any) => String(line?.text ?? "")));
+  }
+
+  const textLines = positioned.length ? [] : String(result?.text ?? "").split(/\r?\n/);
   return [...blockLines, ...textLines]
     .map((line) => line.trim())
     .filter(Boolean)
