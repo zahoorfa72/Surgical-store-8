@@ -493,7 +493,7 @@ export function OrderImageScannerModal({
       }
 
       setProcessingText(`Matching rows found across ${pageCount} PDF page(s) with inventory…`);
-      await processOcrLines(allLines, firstPageUri, asset.name || "PDF order");
+      await processOcrLines(allLines, firstPageUri, `${asset.name || "PDF order"} • ${pageCount} pages`);
 
       if (unreadablePages.length) {
         Alert.alert(
