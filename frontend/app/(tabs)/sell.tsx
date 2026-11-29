@@ -34,6 +34,13 @@ import { normalizeSellSearch, parseSellSearchEntry, parseVoiceProductCommand, ra
 type CartLine = { id: string; name: string; stock: number; quantity: number; unit_price: number; unit_cost?: number; threshold: number; kitNames?: string[] };
 type HeldSale = { id: string; createdAt: string; cart: CartLine[]; customerId: string | null; discount: string; credit: boolean; description?: string; transactionDate?: string };
 type ProductKit = { id: string; name: string; components: { product_id: string; quantity: number }[] };
+function estimateProductUnitCost(product: Product): number {
+  const layers = Array.isArray(product.cost_layers) ? product.cost_layers : [];
+  const quantity = layers.reduce((sum, layer) => sum + Math.max(0, Number(layer.quantity ?? 0)), 0);
+  const cost = layers.reduce((sum, layer) => sum + Math.max(0, Number(layer.quantity ?? 0)) * Math.max(0, Number(layer.unit_cost ?? 0)), 0);
+  return quantity > 0 ? cost / quantity : Math.max(0, estimateProductUnitCost(product));
+}
+
 type VoiceDraftItem = {
   id: string;
   transcript: string;
@@ -146,7 +153,7 @@ export default function Sell() {
               ...line,
               quantity: Number(line.quantity),
               unit_price: Number(line.unit_price),
-              unit_cost: Number(line.unit_cost ?? productsRef.current.find((p) => p.id === line.id)?.purchase_price ?? 0),
+              unit_cost: Number(line.unit_cost ?? (productsRef.current.find((p) => p.id === line.id) ? estimateProductUnitCost(productsRef.current.find((p) => p.id === line.id)!) : 0)),
               stock: Number(line.stock ?? 0),
               threshold: Number(line.threshold ?? 0),
             }));
@@ -411,7 +418,7 @@ export default function Sell() {
         if (found) {
           next = next.map((line) => line.id === p.id ? { ...line, quantity: line.quantity + qty, stock: Number(p.quantity ?? 0), kitNames: Array.from(new Set([...(line.kitNames ?? []), kit.name])) } : line);
         } else {
-          next.push({ id: p.id, name: p.name, stock: Number(p.quantity ?? 0), quantity: qty, unit_price: p.sale_price, unit_cost: Number(p.purchase_price ?? 0), threshold: p.low_stock_threshold, kitNames: [kit.name] });
+          next.push({ id: p.id, name: p.name, stock: Number(p.quantity ?? 0), quantity: qty, unit_price: p.sale_price, unit_cost: estimateProductUnitCost(p), threshold: p.low_stock_threshold, kitNames: [kit.name] });
         }
       }
       return next;
@@ -926,7 +933,7 @@ export default function Sell() {
       if (found) {
         return prev.map((c) => c.id === p.id ? { ...c, quantity: c.quantity + 1, stock: Number(p.quantity ?? 0) } : c);
       }
-      return [...prev, { id: p.id, name: p.name, stock: Number(p.quantity ?? 0), quantity: 1, unit_price: p.sale_price, threshold: p.low_stock_threshold }];
+      return [...prev, { id: p.id, name: p.name, stock: Number(p.quantity ?? 0), quantity: 1, unit_price: p.sale_price, unit_cost: estimateProductUnitCost(p), threshold: p.low_stock_threshold }];
     });
   };
 
@@ -1423,6 +1430,7 @@ export default function Sell() {
                     <Text style={styles.lineTotal}>{money(c.quantity * c.unit_price)}</Text>
                   </View>
                 </View>
+                {showSellProfitDiscount && <Text style={styles.creditHint}>Estimated item profit: {money(c.quantity * (c.unit_price - Number(c.unit_cost ?? 0)))}</Text>}
                 {c.stock - c.quantity <= c.threshold && (
                   <View style={styles.lowWarn} testID={`low-stock-warn-${c.id}`}>
                     <MaterialDesignIcons name="alert-outline" size={15} color={colors.warning} />
