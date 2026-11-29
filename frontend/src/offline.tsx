@@ -43,15 +43,14 @@ type OutboxItem = { local_id: string; kind: OutboxKind; body: any; created_at: s
 // Cache persistence (read offline)
 // ---------------------------------------------------------------------------
 async function restoreCache() {
-  const raw = await readPersistedQueryCache();
-  const dumped = raw ? JSON.parse(raw) : null;
-  if (dumped) {
-    try {
-      hydrate(queryClient, dumped);
-    } catch {
-      /* ignore malformed cache */
-    }
+  try {
+    const raw = await readPersistedQueryCache();
+    if (raw) hydrate(queryClient, JSON.parse(raw));
+  } catch (error) {
+    // A legacy oversized SQLite row is not allowed to block app startup.
+    console.warn("[offline] Could not restore the persisted cache", error);
   }
+
 }
 
 function cacheDataSignature(): string {
