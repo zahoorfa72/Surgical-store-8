@@ -269,7 +269,7 @@ export function OrderImageScannerModal({
             rawText: line,
             quantity: parsed.quantity,
             maxStock: Math.max(0, Number(ocrMatch.product.quantity) || 0),
-            selected: Number(ocrMatch.product.quantity) > 0,
+            selected: true,
             confidence: ocrMatch.score,
           });
         }
@@ -310,7 +310,7 @@ export function OrderImageScannerModal({
               rawText: candidate.line,
               quantity: candidate.parsed.quantity,
               maxStock: Math.max(0, Number(product.quantity) || 0),
-              selected: Number(product.quantity) > 0,
+              selected: true,
               confidence: changed && aiMatch ? Math.max(finalMatch.score, 0.95) : finalMatch.score,
             });
           }
@@ -333,7 +333,7 @@ export function OrderImageScannerModal({
     setAiUsed(aiApplied);
     setItems(Array.from(grouped.values()));
     setUnmatched(misses);
-    setSuggestions(suggested.filter((item) => Number(item.product.quantity) > 0));
+    setSuggestions(suggested);
   };
 
   const processImage = async (uri: string) => {
@@ -616,7 +616,7 @@ export function OrderImageScannerModal({
                                     rawText: suggestion.line,
                                     quantity: Math.min(suggestion.quantity, suggestion.product.quantity),
                                     maxStock: suggestion.product.quantity,
-                                    selected: suggestion.product.quantity > 0,
+                                    selected: true,
                                     confidence: suggestion.score,
                                   }]);
                                   setSuggestions((prev) => prev.filter((x) => x.line !== line));
