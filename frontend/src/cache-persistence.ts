@@ -24,13 +24,13 @@ function getLegacyRecoveryModule(): LegacyRecoveryModule | null {
   }
 }
 
-async function writeCacheFileSafely(raw: string): Promise<void> {
+async function writeCacheFileSafely(raw: string, preserveCurrent = true): Promise<void> {
   if (!CACHE_FILE || !CACHE_TEMP_FILE || !CACHE_PREVIOUS_FILE) {
     throw new Error("Private cache file storage is unavailable.");
   }
 
   const current = await FileSystem.getInfoAsync(CACHE_FILE);
-  if (current.exists) {
+  if (current.exists && preserveCurrent) {
     // Retain the previous valid cache until the new file is fully written.
     await FileSystem.copyAsync({ from: CACHE_FILE, to: CACHE_PREVIOUS_FILE });
   }
@@ -78,7 +78,7 @@ export async function readPersistedQueryCache(): Promise<string | null> {
     const previous = CACHE_PREVIOUS_FILE ? await readCacheFile(CACHE_PREVIOUS_FILE) : null;
     if (previous !== null) {
       // Restore the verified previous snapshot without discarding it.
-      await writeCacheFileSafely(previous);
+      await writeCacheFileSafely(previous, false);
       return previous;
     }
 
