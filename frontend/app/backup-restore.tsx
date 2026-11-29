@@ -11,6 +11,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 
 import { queryClient } from "@/src/query-client";
 import { readPersistedQueryCache, writePersistedQueryCache, removePersistedQueryCache, safeGetItem } from "@/src/cache-persistence";
+import { collectPhotosForBackup, restorePhotosFromBackup } from "@/src/photo-storage";
 import { storage } from "@/src/utils/storage";
 import { useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
@@ -70,19 +71,37 @@ async function makeBackup(): Promise<string> {
   // up that preserved snapshot rather than replacing it with the empty cache.
   await persistLiveQueryCacheSafely();
 
-  const keys = (await AsyncStorage.getAllKeys()).filter((key) => key !== "ssm.qcache.v1" && ((key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY));
+  const keys = (await AsyncStorage.getAllKeys()).filter((key) =>
+    key !== "ssm.qcache.v1"
+    && !key.startsWith("ssm.paymentReceipt.")  // photos are files; embedded via collectPhotosForBackup
+    && !key.startsWith("ssm.photo.")
+    && ((key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY));
   const storage: Record<string, string> = {};
   // Read rows one at a time; multiGet can exceed Android SQLite CursorWindow.
   for (const key of keys) {
     try {
       const value = await safeGetItem(key);
-      if (value !== null) storage[key] = value;
+      // Skip accidental leftover base64 blobs in AsyncStorage.
+      if (value !== null && !(value.startsWith("data:image") && value.length > 8000)) storage[key] = value;
     } catch (error) {
       console.warn("[backup] Skipping storage key " + key, error);
     }
   }
-  const cache = await readPersistedQueryCache();
-  if (cache !== null) storage["ssm.qcache.v1"] = cache;
+  try {
+    const cache = await readPersistedQueryCache();
+    // Cap cache size in the JSON; file cache on device remains source of truth.
+    if (cache !== null && cache.length <= 8_000_000) storage["ssm.qcache.v1"] = cache;
+    else if (cache !== null) console.warn("[backup] Omitting oversized query cache from JSON (" + cache.length + " bytes)");
+  } catch (error) {
+    console.warn("[backup] Query cache could not be included", error);
+  }
+  // Photos from mobile storage (not from the offline query cache).
+  try {
+    const photos = await collectPhotosForBackup();
+    Object.assign(storage, photos);
+  } catch (error) {
+    console.warn("[backup] Photos could not be included", error);
+  }
   const payload: BackupPayload = {
     app: "surgical-store",
     backup_version: BACKUP_VERSION,
@@ -276,8 +295,12 @@ export default function BackupRestore() {
   };
 
   const applyBackupPayload = async (payload: BackupPayload) => {
-    const entries = Object.entries(payload.storage).filter(([key]) =>
-      key !== "ssm.qcache.v1" && ((key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY),
+    const entries = Object.entries(payload.storage).filter(([key, value]) =>
+      key !== "ssm.qcache.v1"
+      && !key.startsWith("ssm.photo.")
+      && !key.startsWith("ssm.paymentReceipt.")
+      && ((key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY)
+      && !(typeof value === "string" && value.startsWith("data:image") && value.length > 8000),
     );
     if (!entries.length && !payload.storage["ssm.qcache.v1"]) throw new Error("The backup contains no Surgical Store data.");
 
@@ -307,6 +330,9 @@ export default function BackupRestore() {
       if (restoredCache) {
         try { hydrate(queryClient, JSON.parse(restoredCache)); } catch {}
       }
+
+      // Rewrite receipt/attachment photos onto the filesystem (not into SQLite).
+      try { await restorePhotosFromBackup(payload.storage); } catch (e) { console.warn("[backup] photo restore", e); }
 
       // A restored backup is a local snapshot. Keep it in offline mode until
       // the user explicitly switches back online.

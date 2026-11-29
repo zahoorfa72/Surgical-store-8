@@ -7,6 +7,7 @@ import * as FileSystem from "expo-file-system/legacy";
 import { hasGoogleDriveConnection, uploadBackupToGoogleDrive } from "@/src/google-drive";
 import { queryClient } from "@/src/query-client";
 import { readPersistedQueryCache, writePersistedQueryCache, safeGetItem } from "@/src/cache-persistence";
+import { collectPhotosForBackup } from "@/src/photo-storage";
 
 const PREFIX = "ssm.";
 const WHOLESALE_KEY = "surgical-store.wholesale.v1";
@@ -94,7 +95,11 @@ export async function persistLiveQueryCacheSafely(): Promise<boolean> {
 
 async function readBackupStorage(): Promise<Record<string, string>> {
   const keys = (await AsyncStorage.getAllKeys()).filter(
-    (k) => k !== "ssm.qcache.v1" && ((k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY),
+    (k) =>
+      k !== "ssm.qcache.v1"
+      && !k.startsWith("ssm.paymentReceipt.")
+      && !k.startsWith("ssm.photo.")
+      && ((k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY),
   );
   const saved: Record<string, string> = {};
   // Read values individually. Oversized single rows still throw CursorWindow;
@@ -102,7 +107,7 @@ async function readBackupStorage(): Promise<Record<string, string>> {
   for (const key of keys) {
     try {
       const value = await safeGetItem(key);
-      if (value !== null) saved[key] = value;
+      if (value !== null && !(value.startsWith("data:image") && value.length > 8000)) saved[key] = value;
     } catch (error) {
       console.warn("[backup] Skipping storage key " + key, error);
     }
@@ -113,6 +118,11 @@ async function readBackupStorage(): Promise<Record<string, string>> {
     else if (cache !== null) console.warn("[backup] Omitting oversized query cache from backup JSON (" + cache.length + " bytes); file cache kept on device");
   } catch (error) {
     console.warn("[backup] Query cache could not be included in automatic backup", error);
+  }
+  try {
+    Object.assign(saved, await collectPhotosForBackup());
+  } catch (error) {
+    console.warn("[backup] Photos could not be included in automatic backup", error);
   }
   return saved;
 }

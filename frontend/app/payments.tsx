@@ -7,6 +7,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 import * as ImagePicker from "expo-image-picker";
 import { Image } from "expo-image";
 import AsyncStorage from "@react-native-async-storage/async-storage";
+import { loadAllPaymentPhotos, loadPaymentPhoto, removePaymentPhoto, savePaymentPhoto } from "@/src/photo-storage";
 
 import { apiRequest } from "@/src/api";
 import { useParties, usePayments, usePurchases, usePurchaseReturns, useCustomerBalanceTransfers, useSales, useReturns, qk } from "@/src/data";
@@ -112,12 +113,8 @@ export default function Payments() {
   useEffect(() => {
     void (async () => {
       try {
-        const keys = await AsyncStorage.getAllKeys();
-        const ks = keys.filter((k) => k.startsWith("ssm.paymentReceipt."));
-        if (!ks.length) return;
-        const pairs = await AsyncStorage.multiGet(ks);
-        const map: Record<string, string> = {};
-        for (const [k, v] of pairs) if (v) map[k.replace("ssm.paymentReceipt.", "")] = v;
+        // Photos live on the filesystem — never multiGet base64 from SQLite.
+        const map = await loadAllPaymentPhotos();
         setReceiptPhotos(map);
       } catch {
         setReceiptPhotos({});
@@ -230,8 +227,13 @@ export default function Payments() {
         }});
       }
       if (saved?.id) {
-        if (receiptPhoto) { await AsyncStorage.setItem(`ssm.paymentReceipt.${saved.id}`, receiptPhoto); setReceiptPhotos((prev) => ({ ...prev, [saved.id]: receiptPhoto })); }
-        else { await AsyncStorage.removeItem(`ssm.paymentReceipt.${saved.id}`); setReceiptPhotos((prev) => { const next = { ...prev }; delete next[saved.id]; return next; }); }
+        if (receiptPhoto) {
+          const fileUri = await savePaymentPhoto(saved.id, receiptPhoto);
+          setReceiptPhotos((prev) => ({ ...prev, [saved.id]: fileUri || receiptPhoto }));
+        } else {
+          await removePaymentPhoto(saved.id);
+          setReceiptPhotos((prev) => { const next = { ...prev }; delete next[saved.id]; return next; });
+        }
       }
       await queryClient.invalidateQueries({ queryKey: qk.parties(isSupplier ? "supplier" : "customer") });
       await queryClient.invalidateQueries({ queryKey: qk.payments() });
@@ -395,7 +397,7 @@ export default function Payments() {
     setDeleting(null);
     try {
       await apiRequest(`/payments/${id}`, { method: "DELETE" });
-      await AsyncStorage.removeItem(`ssm.paymentReceipt.${id}`);
+      await removePaymentPhoto(id);
       setReceiptPhotos((prev) => { const next = { ...prev }; delete next[id]; return next; });
       await queryClient.invalidateQueries({ queryKey: qk.parties(isSupplier ? "supplier" : "customer") });
       await queryClient.invalidateQueries({ queryKey: qk.payments() });
@@ -742,7 +744,7 @@ export default function Payments() {
                   <Text style={styles.photoButtonText}>Attach receipt photo</Text>
                 </Pressable>
               )}
-              <Text style={styles.photoHint}>Stored inside app data and included in backup/restore.</Text>
+              <Text style={styles.photoHint}>Saved on phone storage (not in the offline cache). Included when you backup to phone or Drive.</Text>
             </View>
             <Text style={styles.fieldLabel}>Note — optional</Text>
             <TextInput
