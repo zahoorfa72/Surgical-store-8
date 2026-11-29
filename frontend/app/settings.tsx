@@ -20,6 +20,7 @@ import {
 import { storage } from "@/src/utils/storage";
 import { Badge, ConfirmModal, Field, PrimaryButton, ScreenHeader, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
+import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
 import { getFakeFinanceDisplay, setFakeFinanceDisplay, notifyFakeFinanceDisplay, getSecretControlsUnlocked, setSecretControlsUnlocked, getHiddenSupplierIds, setSupplierHidden, getFinanceDetailDrilldown, setFinanceDetailDrilldown } from "@/src/utils/finance-display";
 
 export default function Settings() {
@@ -331,6 +332,13 @@ export default function Settings() {
               >
                 <View style={[styles.visibilityThumb, showSellProfitDiscount && styles.visibilityThumbOn]} />
               </Pressable>
+            </View>
+            <View style={styles.visibilityRow} testID="sales-profit-privacy-setting">
+              <View style={styles.visibilityText}>
+                <Text style={styles.visibilityLabel}>Real sale profit visibility</Text>
+                <Text style={styles.visibilityHint}>Use the eye icon to hide or reveal total sale profit in Sales / Receipts. Revealing requires the administrator PIN or enabled fingerprint.</Text>
+              </View>
+              <ProfitVisibilityToggle kind="gross" />
             </View>
             <View style={styles.visibilityRow}>
               <View style={styles.visibilityText}>
