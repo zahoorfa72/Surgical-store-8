@@ -12,6 +12,14 @@ on:
       - "backend/**"
       - "tests/**"
       - ".github/workflows/build-apk.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "frontend/**"
+      - "backend/**"
+      - "tests/**"
+      - ".github/workflows/build-apk.yml"
 
 jobs:
   build-android:

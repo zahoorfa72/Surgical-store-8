@@ -19,7 +19,7 @@ import {
 import { Animated, AppState, Dimensions, Modal, PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import NetInfo from "@react-native-community/netinfo";
-import { dehydrate, hydrate } from "@tanstack/react-query";
+import { hydrate } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { ApiError, apiRequest, rawRequest, flushWriteQueue, flushOfflineLogo, getConnectionMode, getWriteQueueCount } from "@/src/api";
@@ -30,7 +30,7 @@ import { storage } from "@/src/utils/storage";
 import { useToast } from "@/src/ui";
 import { money, todayIsoDate } from "@/src/format";
 import { makeStyles, useTheme } from "@/src/theme";
-import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, AutoBackupStatus } from "@/src/auto-backup";
+import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
 
 const CACHE_KEY = "ssm.qcache.v1";
 const OUTBOX_KEY = "ssm.outbox.v1";
@@ -69,10 +69,7 @@ function startCachePersistence() {
   const persistNow = async () => {
     if (timer) clearTimeout(timer);
     timer = null;
-    const dumped = dehydrate(queryClient, {
-      shouldDehydrateQuery: (q) => q.state.status === "success",
-    });
-    const saved = await storage.setItem(CACHE_KEY, dumped as any);
+    const saved = await persistLiveQueryCacheSafely();
     if (!saved) return;
     const nextSignature = cacheDataSignature();
     if (nextSignature !== lastDataSignature) {
