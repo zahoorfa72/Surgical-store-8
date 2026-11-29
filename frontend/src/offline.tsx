@@ -573,7 +573,7 @@ function StatusIndicators({
   const position = useRef(new Animated.ValueXY()).current;
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => false,
-    onMoveShouldSetPanResponder: (_event, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 6,
+    onMoveShouldSetPanResponderCapture: (_event, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 6,
     onPanResponderGrant: () => {
       position.setOffset({ x: (position.x as any).__getValue(), y: (position.y as any).__getValue() });
       position.setValue({ x: 0, y: 0 });
