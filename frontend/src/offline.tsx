@@ -16,7 +16,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Animated, AppState, Dimensions, Modal, PanResponder, Pressable, ScrollView, Text, View } from "react-native";
+import { AppState, Modal, Pressable, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import NetInfo from "@react-native-community/netinfo";
 import { hydrate } from "@tanstack/react-query";
@@ -297,6 +297,7 @@ function recordLocalStockMovements(
 type OfflineState = {
   online: boolean;
   pending: number;
+  syncing: boolean;
   // Create a sale: try the network, otherwise queue it. Returns the sale
   // (real or optimistic) plus whether it was queued for later.
   createSale: (body: any, cashierName: string) => Promise<{ sale: Sale; queued: boolean }>;
@@ -313,6 +314,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   const toast = useToast();
   const [online, setOnline] = useState(true);
   const [pending, setPending] = useState(0);
+  const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
   const [syncSummary, setSyncSummary] = useState<SyncSummary | null>(null);
@@ -330,6 +332,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     const state = await NetInfo.fetch();
     if (!(state.isConnected && state.isInternetReachable !== false)) return;
     flushing.current = true;
+    setSyncing(true);
     setSyncError(null);
     try {
       // Sales/purchases are synced first because returns can reference them.
@@ -418,6 +421,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       await refreshPending();
     } finally {
       flushing.current = false;
+      setSyncing(false);
     }
   }, [refreshPending]);
 
@@ -527,8 +531,8 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   }, [refreshPending]);
 
   const value = useMemo(
-    () => ({ online, pending, createSale, createPurchase, flush }),
-    [online, pending, createSale, createPurchase, flush],
+    () => ({ online, pending, syncing, createSale, createPurchase, flush }),
+    [online, pending, syncing, createSale, createPurchase, flush],
   );
 
   if (!hydrated) return null;
@@ -536,8 +540,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
   return (
     <OfflineContext.Provider value={value}>
       {children}
-      <OfflineBanner online={online} pending={pending} error={syncError} />
-      <DriveBackupBanner />
+      <StatusIndicators online={online} pending={pending} syncing={syncing} error={syncError} onSyncNow={flush} />
       <SyncSummaryModal summary={syncSummary} onClose={() => setSyncSummary(null)} />
     </OfflineContext.Provider>
   );
@@ -550,96 +553,215 @@ export function useOffline(): OfflineState {
 }
 
 // ---------------------------------------------------------------------------
-// Banner shown when offline or when changes are waiting to sync.
+// Compact status dots. Tap either dot to see its current state and details.
 // ---------------------------------------------------------------------------
-function DraggableStatusPill({ storageKey, icon, label, backgroundColor, testID }: {
-  storageKey: string; icon: string; label: string; backgroundColor: string; testID: string;
+function StatusIndicators({
+  online,
+  pending,
+  syncing,
+  error,
+  onSyncNow,
+}: {
+  online: boolean;
+  pending: number;
+  syncing: boolean;
+  error: string | null;
+  onSyncNow: () => void;
 }) {
-  const pan = useRef(new Animated.ValueXY()).current;
-  const base = useRef({ x: 0, y: 0 });
-  useEffect(() => {
-    let active = true;
-    void storage.getItem<{ x: number; y: number }>(storageKey, { x: 0, y: storageKey.includes("drive-position") ? -34 : 0 }).then((pos) => {
-      if (!active || !pos) return;
-      base.current = { x: Number(pos.x) || 0, y: Number(pos.y) || 0 };
-      pan.setValue(base.current);
-    });
-    return () => { active = false; };
-  }, [storageKey, pan]);
-  const responder = useRef(PanResponder.create({
-    onStartShouldSetPanResponder: () => true,
-    onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 3,
-    onPanResponderMove: (_, gesture) => pan.setValue({ x: base.current.x + gesture.dx, y: base.current.y + gesture.dy }),
-    onPanResponderRelease: (_, gesture) => {
-      const maxX = Math.max(0, Dimensions.get("window").width - 150);
-      const maxY = Math.max(0, Dimensions.get("window").height - 70);
-      base.current = {
-        x: Math.max(-maxX, Math.min(maxX, base.current.x + gesture.dx)),
-        y: Math.max(-maxY, Math.min(maxY, base.current.y + gesture.dy)),
-      };
-      pan.setValue(base.current);
-      void storage.setItem(storageKey, base.current);
-    },
-  })).current;
   const styles = useStyles();
   const insets = useSafeAreaInsets();
   return (
-    <Animated.View
-      testID={testID}
-      {...responder.panHandlers}
-      style={[styles.banner, {
-        position: "absolute", zIndex: 80, right: 8, bottom: insets.bottom + 8,
-        maxWidth: 155, minHeight: 24, opacity: 0.94,
-        backgroundColor, paddingHorizontal: 7, paddingVertical: 4,
-        transform: pan.getTranslateTransform(),
-      }]}
-    >
-      <MaterialDesignIcons name={icon as any} size={13} color="#FFFFFF" />
-      <Text numberOfLines={2} style={styles.bannerText}>{label}</Text>
-    </Animated.View>
+    <View pointerEvents="box-none" style={[styles.statusDock, { bottom: insets.bottom + 78 }]}>
+      <SyncStatusDot online={online} pending={pending} syncing={syncing} error={error} onSyncNow={onSyncNow} />
+      <DriveBackupDot online={online} />
+    </View>
   );
 }
 
-function OfflineBanner({ online, pending, error }: { online: boolean; pending: number; error: string | null }) {
+function SyncStatusDot({
+  online,
+  pending,
+  syncing,
+  error,
+  onSyncNow,
+}: {
+  online: boolean;
+  pending: number;
+  syncing: boolean;
+  error: string | null;
+  onSyncNow: () => void;
+}) {
+  const styles = useStyles();
   const { colors } = useTheme();
-  if (online && pending === 0 && !error) return null;
-  const offlineMode = !online;
+  const [open, setOpen] = useState(false);
   const label = error
-    ? `Sync problem · ${error}`
-    : offlineMode
-      ? pending > 0 ? `Offline · ${pending} change${pending > 1 ? "s" : ""} will sync` : "Offline · data may be out of date"
-      : `Syncing ${pending} change${pending > 1 ? "s" : ""}…`;
-  return <DraggableStatusPill storageKey="ssm.indicator.online-position.v1" icon={error ? "cloud-alert-outline" : offlineMode ? "cloud-off-outline" : "cloud-sync-outline"} label={label} backgroundColor={error ? colors.error : offlineMode ? colors.surfaceInverse : colors.brandPrimary} testID="offline-banner" />;
+    ? "Sync needs attention"
+    : !online
+      ? pending > 0 ? "Offline · changes saved on this phone" : "Offline"
+      : syncing
+        ? "Syncing changes"
+        : pending > 0
+          ? "Changes waiting to sync"
+          : "All changes synced";
+  const dotColor = error
+    ? colors.error
+    : !online
+      ? colors.muted
+      : syncing
+        ? colors.info
+        : pending > 0
+          ? colors.warning
+          : colors.success;
+
+  return (
+    <>
+      <Pressable
+        testID="sync-status-dot"
+        accessibilityRole="button"
+        accessibilityLabel={label + ". Open online sync details"}
+        onPress={() => setOpen(true)}
+        style={styles.statusDotButton}
+        hitSlop={4}
+      >
+        <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+      </Pressable>
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <View style={styles.summaryScrim}>
+          <View style={styles.statusModalCard} testID="sync-status-details">
+            <View style={styles.statusModalHead}>
+              <View style={[styles.statusDotLarge, { backgroundColor: dotColor }]} />
+              <Text style={styles.statusModalTitle}>Online sync</Text>
+            </View>
+            <Text style={styles.statusModalState}>{label}</Text>
+            <Text style={styles.statusModalText}>
+              Connection: {online ? "Internet connection available" : "Offline"}
+            </Text>
+            <Text style={styles.statusModalText}>
+              Pending changes: {pending}
+            </Text>
+            {pending > 0 && (
+              <Text style={styles.statusModalText}>
+                {online
+                  ? "These changes are waiting to reach the server. Keep the app open while syncing."
+                  : "Your changes remain saved on this phone and will sync when the connection returns."}
+              </Text>
+            )}
+            {!!error && <Text style={styles.statusModalError}>Sync error: {error}</Text>}
+            <View style={styles.statusModalActions}>
+              <Pressable
+                testID="sync-status-retry"
+                disabled={!online || syncing || pending === 0}
+                onPress={() => { setOpen(false); onSyncNow(); }}
+                style={[styles.statusPrimaryButton, (!online || syncing || pending === 0) && styles.statusButtonDisabled]}
+              >
+                <Text style={styles.statusPrimaryText}>{syncing ? "Syncing…" : "Sync now"}</Text>
+              </Pressable>
+              <Pressable onPress={() => setOpen(false)} style={styles.statusSecondaryButton}>
+                <Text style={styles.statusSecondaryText}>Close</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </>
+  );
 }
 
-function DriveBackupBanner() {
+function DriveBackupDot({ online }: { online: boolean }) {
+  const styles = useStyles();
   const { colors } = useTheme();
+  const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<AutoBackupStatus>("idle");
   const [lastAt, setLastAt] = useState<string | null>(null);
   const [pendingChanges, setPendingChanges] = useState(0);
   const [backupError, setBackupError] = useState<string | null>(null);
+
   useEffect(() => {
     let active = true;
     const refresh = async () => {
-      const v = await getAutomaticBackupStatus();
-      if (active) {
-        setStatus(v.status);
-        setPendingChanges(v.pendingChanges);
-        setBackupError(v.error);
-        if (v.status === "backed_up") setLastAt(v.at);
-      }
+      const value = await getAutomaticBackupStatus();
+      if (!active) return;
+      setStatus(value.status);
+      setPendingChanges(value.pendingChanges);
+      setBackupError(value.error);
+      if (value.status === "backed_up") setLastAt(value.at);
     };
-    const unsubscribe = subscribeAutomaticBackupStatus((s) => { if (active) setStatus(s); });
+    const unsubscribe = subscribeAutomaticBackupStatus(() => { void refresh(); });
     void refresh();
     const timer = setInterval(() => void refresh(), 2500);
-    return () => { active = false; unsubscribe(); clearInterval(timer); };
+    return () => {
+      active = false;
+      unsubscribe();
+      clearInterval(timer);
+    };
   }, []);
-  if (status === "idle") return null;
-  const label = status === "uploading" ? "Drive backup uploading…"
-     : status === "pending" ? `Drive backup pending · ${pendingChanges} change${pendingChanges === 1 ? "" : "s"}`
-     : status === "error" ? `Drive backup failed · ${backupError || "will retry when online"}`
-    : `Drive backed up · ${lastAt ? new Date(lastAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "saved"}`;
-  return <DraggableStatusPill storageKey="ssm.indicator.drive-position.v1" icon={status === "backed_up" ? "cloud-check-outline" : status === "error" ? "cloud-alert-outline" : "cloud-upload-outline"} label={label} backgroundColor={status === "backed_up" ? colors.success : status === "error" ? colors.error : colors.brandSecondary} testID="drive-backup-banner" />;
+
+  const dotColor = status === "backed_up"
+    ? colors.success
+    : status === "error"
+      ? colors.error
+      : status === "uploading"
+        ? colors.info
+        : status === "pending"
+          ? colors.warning
+          : colors.muted;
+  const label = status === "uploading"
+    ? "Drive backup uploading"
+    : status === "pending"
+      ? `Drive backup pending · ${pendingChanges} change(s)`
+      : status === "error"
+        ? "Drive backup failed"
+        : status === "backed_up"
+          ? "Drive backup complete"
+          : "No Drive backup status yet";
+
+  return (
+    <>
+      <Pressable
+        testID="drive-backup-status-dot"
+        accessibilityRole="button"
+        accessibilityLabel={label + ". Open backup details"}
+        onPress={() => setOpen(true)}
+        style={styles.statusDotButton}
+        hitSlop={4}
+      >
+        <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
+      </Pressable>
+      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+        <View style={styles.summaryScrim}>
+          <View style={styles.statusModalCard} testID="drive-backup-status-details">
+            <View style={styles.statusModalHead}>
+              <View style={[styles.statusDotLarge, { backgroundColor: dotColor }]} />
+              <Text style={styles.statusModalTitle}>Google Drive backup</Text>
+            </View>
+            <Text style={styles.statusModalState}>{label}</Text>
+            <Text style={styles.statusModalText}>Status: {status.replace("_", " ")}</Text>
+            <Text style={styles.statusModalText}>Unuploaded changes: {pendingChanges}</Text>
+            <Text style={styles.statusModalText}>
+              Last successful backup: {lastAt ? new Date(lastAt).toLocaleString() : "Not recorded yet"}
+            </Text>
+            {!!backupError && <Text style={styles.statusModalError}>Backup error: {backupError}</Text>}
+            {!online && status !== "backed_up" && (
+              <Text style={styles.statusModalText}>The phone is offline. The backup will retry when internet returns.</Text>
+            )}
+            <View style={styles.statusModalActions}>
+              <Pressable
+                testID="drive-backup-retry"
+                disabled={!online || status === "uploading" || status === "idle"}
+                onPress={() => { setOpen(false); retryAutomaticGoogleDriveBackup(); }}
+                style={[styles.statusPrimaryButton, (!online || status === "uploading" || status === "idle") && styles.statusButtonDisabled]}
+              >
+                <Text style={styles.statusPrimaryText}>{status === "uploading" ? "Uploading…" : "Retry backup"}</Text>
+              </Pressable>
+              <Pressable onPress={() => setOpen(false)} style={styles.statusSecondaryButton}>
+                <Text style={styles.statusSecondaryText}>Close</Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+    </>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -727,20 +849,43 @@ function SyncSummaryModal({
 }
 
 const useStyles = makeStyles((colors) => ({
-  banner: {
+  statusDock: {
     position: "absolute",
-    zIndex: 50,
+    zIndex: 100,
+    right: 12,
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "center",
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 9,
+    gap: 8,
   },
-  bannerOffline: { backgroundColor: colors.surfaceInverse },
-  bannerPending: { backgroundColor: colors.brandPrimary },
-  bannerText: { color: colors.onSurfaceInverse, fontSize: 9, fontWeight: "700", flexShrink: 1, textAlign: "center" },
+  statusDotButton: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: "center",
+    justifyContent: "center",
+    elevation: 4,
+    shadowColor: "#000000",
+    shadowOpacity: 0.16,
+    shadowRadius: 5,
+    shadowOffset: { width: 0, height: 2 },
+  },
+  statusDot: { width: 13, height: 13, borderRadius: 7 },
+  statusDotLarge: { width: 16, height: 16, borderRadius: 8 },
+  statusModalCard: { width: "100%", maxWidth: 390, backgroundColor: colors.surface, borderRadius: 18, padding: 18, gap: 11 },
+  statusModalHead: { flexDirection: "row", alignItems: "center", gap: 9 },
+  statusModalTitle: { fontSize: 18, fontWeight: "900", color: colors.onSurface },
+  statusModalState: { fontSize: 14, fontWeight: "800", color: colors.onSurface },
+  statusModalText: { fontSize: 13, lineHeight: 19, color: colors.onSurfaceSecondary },
+  statusModalError: { fontSize: 12, lineHeight: 18, color: colors.error, fontWeight: "700" },
+  statusModalActions: { flexDirection: "row", gap: 9, marginTop: 5 },
+  statusPrimaryButton: { flex: 1, minHeight: 44, borderRadius: 11, backgroundColor: colors.brandPrimary, alignItems: "center", justifyContent: "center" },
+  statusPrimaryText: { color: colors.onBrandPrimary, fontSize: 13, fontWeight: "900" },
+  statusSecondaryButton: { minWidth: 85, minHeight: 44, borderRadius: 11, borderWidth: 1, borderColor: colors.border, alignItems: "center", justifyContent: "center" },
+  statusSecondaryText: { color: colors.onSurface, fontSize: 13, fontWeight: "800" },
+  statusButtonDisabled: { opacity: 0.45 },
   summaryScrim: {
     flex: 1,
     backgroundColor: "rgba(15, 23, 42, 0.45)",
