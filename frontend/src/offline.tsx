@@ -747,9 +747,9 @@ function DriveBackupDot({ online }: { online: boolean }) {
             <View style={styles.statusModalActions}>
               <Pressable
                 testID="drive-backup-retry"
-                disabled={!online || status === "uploading" || status === "idle"}
+                disabled={!online || status === "uploading" || status === "idle" || status === "backed_up"}
                 onPress={() => { setOpen(false); retryAutomaticGoogleDriveBackup(); }}
-                style={[styles.statusPrimaryButton, (!online || status === "uploading" || status === "idle") && styles.statusButtonDisabled]}
+                style={[styles.statusPrimaryButton, (!online || status === "uploading" || status === "idle" || status === "backed_up") && styles.statusButtonDisabled]}
               >
                 <Text style={styles.statusPrimaryText}>{status === "uploading" ? "Uploading…" : "Retry backup"}</Text>
               </Pressable>
