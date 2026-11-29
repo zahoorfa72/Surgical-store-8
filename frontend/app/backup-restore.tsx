@@ -10,6 +10,7 @@ import { hydrate } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { queryClient } from "@/src/query-client";
+import { readPersistedQueryCache, writePersistedQueryCache, removePersistedQueryCache } from "@/src/cache-persistence";
 import { storage } from "@/src/utils/storage";
 import { useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
@@ -69,12 +70,19 @@ async function makeBackup(): Promise<string> {
   // up that preserved snapshot rather than replacing it with the empty cache.
   await persistLiveQueryCacheSafely();
 
-  const keys = (await AsyncStorage.getAllKeys()).filter((key) => (key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY);
-  const pairs = await AsyncStorage.multiGet(keys);
+  const keys = (await AsyncStorage.getAllKeys()).filter((key) => key !== "ssm.qcache.v1" && ((key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY));
   const storage: Record<string, string> = {};
-  for (const [key, value] of pairs) {
-    if (value !== null) storage[key] = value;
+  // Read rows one at a time; multiGet can exceed Android SQLite CursorWindow.
+  for (const key of keys) {
+    try {
+      const value = await AsyncStorage.getItem(key);
+      if (value !== null) storage[key] = value;
+    } catch (error) {
+      throw new Error("Backup could not read storage key " + key + ": " + String(error));
+    }
   }
+  const cache = await readPersistedQueryCache();
+  if (cache !== null) storage["ssm.qcache.v1"] = cache;
   const payload: BackupPayload = {
     app: "surgical-store",
     backup_version: BACKUP_VERSION,
@@ -260,35 +268,51 @@ export default function BackupRestore() {
   };
 
   const applyBackupPayload = async (payload: BackupPayload) => {
-    const entries = Object.entries(payload.storage).filter(([key]) => (key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY);
-    if (!entries.length) throw new Error("The backup contains no Surgical Store data.");
+    const entries = Object.entries(payload.storage).filter(([key]) =>
+      key !== "ssm.qcache.v1" && ((key.startsWith(PREFIX) && !SESSION_KEYS.has(key)) || key === WHOLESALE_KEY),
+    );
+    if (!entries.length && !payload.storage["ssm.qcache.v1"]) throw new Error("The backup contains no Surgical Store data.");
 
-    // Preserve the current installation's login/session while replacing only
-    // business data. This keeps restore usable after a clear-data/re-login flow.
+    // Capture a rollback copy before touching any current data. Never use
+    // multiGet here: a large SQLite row can overflow CursorWindow.
     const currentKeys = (await AsyncStorage.getAllKeys()).filter((key) => key.startsWith(PREFIX) || key === WHOLESALE_KEY);
-    const currentPairs = await AsyncStorage.multiGet(currentKeys);
-    const preserved = currentPairs.filter(([key, value]) => (SESSION_KEYS.has(key) || (key === WHOLESALE_KEY && !Object.prototype.hasOwnProperty.call(payload.storage, WHOLESALE_KEY))) && value !== null) as [string, string][];
+    const currentPairs: [string, string][] = [];
+    for (const key of currentKeys) {
+      try {
+        const value = await AsyncStorage.getItem(key);
+        if (value !== null) currentPairs.push([key, value]);
+      } catch (error) {
+        throw new Error("Restore stopped safely because current key " + key + " cannot be backed up: " + String(error));
+      }
+    }
+    const currentCache = await readPersistedQueryCache();
+    const preserved = currentPairs.filter(([key]) => SESSION_KEYS.has(key)
+      || (key === WHOLESALE_KEY && !Object.prototype.hasOwnProperty.call(payload.storage, WHOLESALE_KEY)));
     try {
       if (currentKeys.length) await AsyncStorage.multiRemove(currentKeys);
-      await AsyncStorage.multiSet([...entries, ...preserved]);
+      for (const [key, value] of [...entries, ...preserved]) await AsyncStorage.setItem(key, value);
+      const restoredCache = payload.storage["ssm.qcache.v1"];
+      if (restoredCache) await writePersistedQueryCache(restoredCache);
+      else await removePersistedQueryCache();
 
       queryClient.clear();
-      const cacheRaw = payload.storage["ssm.qcache.v1"];
-      if (cacheRaw) {
-        try { hydrate(queryClient, JSON.parse(cacheRaw)); } catch {}
+      if (restoredCache) {
+        try { hydrate(queryClient, JSON.parse(restoredCache)); } catch {}
       }
 
       // A restored backup is a local snapshot. Keep it in offline mode until
-      // the user explicitly switches back online, so the next server refresh
-      // cannot immediately overwrite the restored payments/expenses/profit.
+      // the user explicitly switches back online.
       await setConnectionMode("offline");
       await queryClient.invalidateQueries();
     } catch (error) {
       try {
-        const partialKeys = (await AsyncStorage.getAllKeys()).filter((key) => key.startsWith(PREFIX));
+        const partialKeys = (await AsyncStorage.getAllKeys()).filter((key) => key.startsWith(PREFIX) || key === WHOLESALE_KEY);
         if (partialKeys.length) await AsyncStorage.multiRemove(partialKeys);
-        if (currentPairs.length) await AsyncStorage.multiSet(currentPairs.map(([key, value]) => [key, value] as [string, string]));
-      } catch {}
+        for (const [key, value] of currentPairs) await AsyncStorage.setItem(key, value);
+        if (currentCache !== null) await writePersistedQueryCache(currentCache);
+      } catch (rollbackError) {
+        console.error("[backup] Restore rollback failed", rollbackError);
+      }
       throw error;
     }
   };
