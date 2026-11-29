@@ -16,7 +16,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { AppState, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { Animated, AppState, Modal, PanResponder, Pressable, ScrollView, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import NetInfo from "@react-native-community/netinfo";
 import { hydrate } from "@tanstack/react-query";
@@ -570,10 +570,24 @@ function StatusIndicators({
 }) {
   const styles = useStyles();
   const insets = useSafeAreaInsets();
+  const position = useRef(new Animated.ValueXY()).current;
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_event, gesture) => Math.abs(gesture.dx) + Math.abs(gesture.dy) > 6,
+    onPanResponderGrant: () => {
+      position.setOffset({ x: (position.x as any).__getValue(), y: (position.y as any).__getValue() });
+      position.setValue({ x: 0, y: 0 });
+    },
+    onPanResponderMove: Animated.event([null, { dx: position.x, dy: position.y }], { useNativeDriver: false }),
+    onPanResponderRelease: () => position.flattenOffset(),
+    onPanResponderTerminate: () => position.flattenOffset(),
+  }), [position]);
   return (
     <View pointerEvents="box-none" style={[styles.statusDock, { bottom: insets.bottom + 78 }]}>
-      <SyncStatusDot online={online} pending={pending} syncing={syncing} error={error} onSyncNow={onSyncNow} />
-      <DriveBackupDot online={online} />
+      <Animated.View {...panResponder.panHandlers} style={{ flexDirection: "row", alignItems: "center", gap: 9, transform: position.getTranslateTransform() }}>
+        <SyncStatusDot online={online} pending={pending} syncing={syncing} error={error} onSyncNow={onSyncNow} />
+        <DriveBackupDot online={online} />
+      </Animated.View>
     </View>
   );
 }
@@ -858,21 +872,20 @@ const useStyles = makeStyles((colors) => ({
     gap: 8,
   },
   statusDotButton: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
     alignItems: "center",
     justifyContent: "center",
-    elevation: 4,
-    shadowColor: "#000000",
-    shadowOpacity: 0.16,
-    shadowRadius: 5,
-    shadowOffset: { width: 0, height: 2 },
+    backgroundColor: "transparent",
   },
-  statusDot: { width: 13, height: 13, borderRadius: 7 },
+  statusDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    borderWidth: 0.5,
+    borderColor: colors.surface,
+  },
   statusDotLarge: { width: 16, height: 16, borderRadius: 8 },
   statusModalCard: { width: "100%", maxWidth: 390, backgroundColor: colors.surface, borderRadius: 18, padding: 18, gap: 11 },
   statusModalHead: { flexDirection: "row", alignItems: "center", gap: 9 },
