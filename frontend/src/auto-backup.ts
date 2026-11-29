@@ -18,6 +18,7 @@ const AUTO_STATUS_KEY = "ssm.auto-drive-backup-status.v1";
 export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up" | "error";
 const CHANGE_COUNT_KEY = "ssm.auto-drive-backup-change-count.v1";
 let pendingChangeCount = 0;
+let driveDirty = false;
 
 function countCachedRows(value: unknown, depth = 0): number {
   if (depth > 12 || value == null) return 0;
@@ -138,7 +139,6 @@ async function buildBackupJson(): Promise<string> {
 
 let driveTimer: ReturnType<typeof setTimeout> | null = null;
 let driveUploading = false;
-let driveDirty = false;
 const statusListeners = new Set<(status: AutoBackupStatus) => void>();
 
 function publishStatus(status: AutoBackupStatus, error?: string) {
