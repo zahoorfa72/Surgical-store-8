@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter, useFocusEffect } from "expo-router";
@@ -34,7 +34,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
   const { data: sales, isLoading } = useSales();
   const { data: returns } = useReturns();
   const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
-  useFocusEffect(useMemo(() => {
+  useFocusEffect(useCallback(() => {
     let active = true;
     void storage.getItem<boolean>("ssm.showSellProfitDiscount", true).then((value) => {
       if (active) setShowSellProfitDiscount(value !== false);
