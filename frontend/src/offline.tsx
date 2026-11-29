@@ -594,6 +594,8 @@ function StatusIndicators({
 
   const panResponder = useMemo(() => PanResponder.create({
     onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponderCapture: (_event, gesture) =>
+      Math.abs(gesture.dx) > 5 || Math.abs(gesture.dy) > 5,
     onMoveShouldSetPanResponder: (_event, gesture) =>
       Math.abs(gesture.dx) > 5 || Math.abs(gesture.dy) > 5,
     onPanResponderGrant: () => {
