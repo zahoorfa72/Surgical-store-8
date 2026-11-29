@@ -43,6 +43,7 @@ export default function Settings() {
   const [receiptFormat, setReceiptFormat] = useState<"thermal" | "a4">("thermal");
   const [receiptWidth, setReceiptWidth] = useState<56 | 72>(72);
   const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
+  const [showSaleProfit, setShowSaleProfit] = useState(true);
   const [searchToAddEnabled, setSearchToAddEnabled] = useState(true);
   const [showInventoryProfitMargin, setShowInventoryProfitMargin] = useState(true);
   const [saleEditLockHours, setSaleEditLockHours] = useState("0");
@@ -66,15 +67,17 @@ export default function Settings() {
       storage.getItem<string>("ssm.receiptFormat", "thermal"),
       storage.getItem<string>("ssm.receiptWidth", "72"),
       storage.getItem<boolean>("ssm.showSellProfitDiscount", true),
+      storage.getItem<boolean>("ssm.showSaleProfit", true),
       storage.getItem<boolean>("ssm.showInventoryProfitMargin", true),
       storage.getItem<number>("ssm.saleEditLockHours", 0),
       getFakeFinanceDisplay(),
       getHiddenSupplierIds(),
       getFinanceDetailDrilldown(),
-    ]).then(async ([format, width, sellDetails, inventoryMargin, lockHours, fakeFinance, hiddenIds, detailDrilldown]) => {
+     ]).then(async ([format, width, sellDetails, saleProfit, inventoryMargin, lockHours, fakeFinance, hiddenIds, detailDrilldown]) => {
       setReceiptFormat(format === "a4" ? "a4" : "thermal");
       setReceiptWidth(width === "56" ? 56 : 72);
       setShowSellProfitDiscount(sellDetails !== false);
+      setShowSaleProfit(saleProfit !== false);
       setShowInventoryProfitMargin(inventoryMargin !== false);
       setSaleEditLockHours(String(Math.max(0, Number(lockHours ?? 0))));
       setFakeFinanceDisplayState(fakeFinance === true);
@@ -311,11 +314,11 @@ export default function Settings() {
         {admin && (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Financial visibility</Text>
-            <Text style={styles.cardHint}>Control whether staff see sale discount/profit details and the inventory profit margin panel.</Text>
+            <Text style={styles.cardHint}>Control discount and total-profit display on sale history rows, plus the inventory profit margin panel. Hide Real Profit always overrides profit display.</Text>
             <View style={styles.visibilityRow}>
               <View style={styles.visibilityText}>
-                <Text style={styles.visibilityLabel}>Show discount & profit in Sell</Text>
-                <Text style={styles.visibilityHint}>Applies to every sale screen on this device.</Text>
+                <Text style={styles.visibilityLabel}>Show discount in Sales</Text>
+                <Text style={styles.visibilityHint}>Shows the discount line in Sales / Receipts. Total sale profit has its own control below.</Text>
               </View>
               <Pressable
                 testID="show-sell-profit-discount-toggle"
@@ -325,11 +328,31 @@ export default function Settings() {
                   const next = !showSellProfitDiscount;
                   setShowSellProfitDiscount(next);
                   await storage.setItem("ssm.showSellProfitDiscount", next);
-                  toast(next ? "Sell discount & profit shown" : "Sell discount & profit hidden", "success");
+                  toast(next ? "Sale discount shown" : "Sale discount hidden", "success");
                 }}
                 style={[styles.visibilityToggle, showSellProfitDiscount && styles.visibilityToggleOn]}
               >
                 <View style={[styles.visibilityThumb, showSellProfitDiscount && styles.visibilityThumbOn]} />
+              </Pressable>
+            </View>
+            <View style={styles.visibilityRow} testID="show-sale-profit-toggle-row">
+              <View style={styles.visibilityText}>
+                <Text style={styles.visibilityLabel}>Show total profit on each sale</Text>
+                <Text style={styles.visibilityHint}>Displays the complete sale profit on every Sales / Receipts row. Hide Real Profit always overrides this setting.</Text>
+              </View>
+              <Pressable
+                testID="show-sale-profit-toggle"
+                accessibilityRole="switch"
+                accessibilityState={{ checked: showSaleProfit }}
+                onPress={async () => {
+                  const next = !showSaleProfit;
+                  setShowSaleProfit(next);
+                  await storage.setItem("ssm.showSaleProfit", next);
+                  toast(next ? "Total profit shown on each sale" : "Total sale profit hidden", "success");
+                }}
+                style={[styles.visibilityToggle, showSaleProfit && styles.visibilityToggleOn]}
+              >
+                <View style={[styles.visibilityThumb, showSaleProfit && styles.visibilityThumbOn]} />
               </Pressable>
             </View>
             <View style={styles.visibilityRow}>
