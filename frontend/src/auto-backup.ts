@@ -5,6 +5,7 @@ import { storage } from "@/src/utils/storage";
 import * as FileSystem from "expo-file-system/legacy";
 import { hasGoogleDriveConnection, uploadBackupToGoogleDrive } from "@/src/google-drive";
 import { queryClient } from "@/src/query-client";
+import { readPersistedQueryCache, writePersistedQueryCache } from "@/src/cache-persistence";
 
 const PREFIX = "ssm.";
 const WHOLESALE_KEY = "surgical-store.wholesale.v1";
@@ -45,13 +46,32 @@ function cacheBusinessRecordCount(raw: string | null): number {
 export async function persistLiveQueryCacheSafely(): Promise<boolean> {
   const liveCache = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });
   const nextRaw = JSON.stringify(liveCache);
-  const previousRaw = await AsyncStorage.getItem("ssm.qcache.v1");
+  const previousRaw = await readPersistedQueryCache();
   if (cacheBusinessRecordCount(previousRaw) > 0 && cacheBusinessRecordCount(nextRaw) === 0) {
     console.warn("[backup] Preserving populated local cache because the live query cache is empty.");
     return false;
   }
-  await AsyncStorage.setItem("ssm.qcache.v1", nextRaw);
+  await writePersistedQueryCache(nextRaw);
   return true;
+}
+
+async function readBackupStorage(): Promise<Record<string, string>> {
+  const keys = (await AsyncStorage.getAllKeys()).filter(
+    (k) => k !== "ssm.qcache.v1" && ((k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY),
+  );
+  const saved: Record<string, string> = {};
+  // Read values individually: multiGet can overflow Android SQLite CursorWindow.
+  for (const key of keys) {
+    try {
+      const value = await AsyncStorage.getItem(key);
+      if (value !== null) saved[key] = value;
+    } catch (error) {
+      throw new Error("Backup could not read storage key " + key + ": " + String(error));
+    }
+  }
+  const cache = await readPersistedQueryCache();
+  if (cache !== null) saved["ssm.qcache.v1"] = cache;
+  return saved;
 }
 void AsyncStorage.getItem(CHANGE_COUNT_KEY).then((raw) => { const n = Number(raw ?? 0); if (Number.isFinite(n) && n > 0) pendingChangeCount = n; }).catch(() => {});
 
@@ -60,10 +80,7 @@ async function writeAutoBackup() {
   await FileSystem.makeDirectoryAsync(AUTO_DIR, { intermediates: true });
   // Never let an empty startup/server response erase the last populated cache.
   if (!(await persistLiveQueryCacheSafely())) return;
-  const keys = (await AsyncStorage.getAllKeys()).filter((k) => (k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY);
-  const pairs = await AsyncStorage.multiGet(keys);
-  const saved: Record<string,string> = {};
-  for (const [k,v] of pairs) if (v !== null) saved[k] = v;
+  const saved = await readBackupStorage();
   const d = new Date();
   const pad=(n:number)=>String(n).padStart(2,"0");
   const stamp = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}-06-00`;
@@ -99,12 +116,7 @@ async function buildBackupJson(): Promise<string> {
   if (!(await persistLiveQueryCacheSafely())) {
     throw new Error("Automatic Drive backup blocked because the live cache is empty while a populated local recovery cache exists.");
   }
-  const keys = (await AsyncStorage.getAllKeys()).filter(
-    (k) => (k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY,
-  );
-  const pairs = await AsyncStorage.multiGet(keys);
-  const saved: Record<string, string> = {};
-  for (const [k, v] of pairs) if (v !== null) saved[k] = v;
+  const saved = await readBackupStorage();
   return JSON.stringify({
     app: "surgical-store",
     backup_version: 3,
