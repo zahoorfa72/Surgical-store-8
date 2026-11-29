@@ -243,7 +243,7 @@ export function OrderImageScannerModal({
   const processOcrLines = async (sourceLines: string[], previewUri: string, label: string) => {
     setImageUri(previewUri);
     setSourceLabel(label);
-    setRawText(sourceLines.join("\\n"));
+    setRawText(sourceLines.join("\n"));
     setAiUsed(false);
 
     const grouped = new Map<string, ParsedItem>();
@@ -410,7 +410,7 @@ export function OrderImageScannerModal({
       if (allLines.length === 0) {
         try {
           const embeddedText = await extractText(asset.uri);
-          allLines.push(...embeddedText.split(/\\r?\\n/).map((line) => line.trim()).filter(Boolean));
+          allLines.push(...embeddedText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
         } catch {
           // A scanned/image-only PDF legitimately has no embedded text.
         }
