@@ -12,9 +12,8 @@ import { isAdmin, useAuth } from "@/src/auth";
 import { Sale } from "@/src/models";
 import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTime, money, transactionDateIso, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
-import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
+import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportProfit } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
-import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
 import { fuzzyFilter } from "@/src/utils/fuzzy-search";
 
 // Shared sales/receipt list used by the Receipts tab (cashier) and the
@@ -138,13 +137,6 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
         />
         {!!date && <Pressable onPress={() => setDate("")}><Text style={styles.clearDate}>Clear</Text></Pressable>}
       </View>
-      <View style={styles.profitVisibilityRow} testID="receipt-profit-visibility">
-        <Text style={styles.profitVisibilityLabel}>
-          {grossHidden ? "Sale profit is hidden" : "Sale profit is visible"}
-        </Text>
-        <ProfitVisibilityToggle kind="gross" />
-      </View>
-
       {isLoading ? (
         <Loader />
       ) : (
@@ -178,6 +170,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
               ? storedProfit
               : Number(item.total ?? 0) - Number(item.cogs ?? itemCost);
             const saleProfit = originalProfit - refundedProfit;
+            const displayedSaleProfit = fakeFinanceDisplay ? fakeReportProfit({ revenue: net }) : saleProfit;
             return (
               <Pressable
                 testID={`receipt-row-${item.id}`}
@@ -218,7 +211,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                       )}
                       {!grossHidden && (
                         <Text style={styles.saleProfit} testID={`sale-profit-${item.id}`}>
-                          Profit {money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit)}
+                          Profit {money(displayedSaleProfit)}
                         </Text>
                       )}
                     </View>
@@ -299,8 +292,6 @@ const useStyles = makeStyles((colors) => ({
   searchInput: { flex: 1, fontSize: 15, color: colors.onSurface },
   dateWrap: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 8, paddingHorizontal: 14, height: 44, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
   clearDate: { color: colors.brandPrimary, fontWeight: "800", fontSize: 13 },
-  profitVisibilityRow: { marginHorizontal: 16, marginTop: 8, minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 },
-  profitVisibilityLabel: { fontSize: 11, fontWeight: "700", color: colors.muted },
   row: {
     flexDirection: "row",
     alignItems: "center",

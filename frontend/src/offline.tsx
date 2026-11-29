@@ -16,7 +16,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { AppState, Modal, Pressable, ScrollView, Text, View } from "react-native";
+import { AppState, Modal, PanResponder, Pressable, ScrollView, Text, View, useWindowDimensions } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import NetInfo from "@react-native-community/netinfo";
 import { hydrate } from "@tanstack/react-query";
@@ -570,8 +570,59 @@ function StatusIndicators({
 }) {
   const styles = useStyles();
   const insets = useSafeAreaInsets();
+  const { width, height } = useWindowDimensions();
+  const dockWidth = 60;
+  const dockHeight = 26;
+  const topMin = insets.top + 8;
+  const topMax = Math.max(topMin, height - insets.bottom - dockHeight - 8);
+  const defaultPosition = {
+    left: Math.max(8, width - dockWidth - 12),
+    top: Math.min(insets.top + 100, topMax),
+  };
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const dockPosition = position
+    ? {
+        left: Math.max(8, Math.min(width - dockWidth - 8, position.left)),
+        top: Math.max(topMin, Math.min(topMax, position.top)),
+      }
+    : defaultPosition;
+  const positionRef = useRef(dockPosition);
+  positionRef.current = dockPosition;
+  const dragOrigin = useRef<{ left: number; top: number } | null>(null);
+  const viewportRef = useRef({ width, height, topInset: insets.top, bottomInset: insets.bottom });
+  viewportRef.current = { width, height, topInset: insets.top, bottomInset: insets.bottom };
+
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_event, gesture) =>
+      Math.abs(gesture.dx) > 5 || Math.abs(gesture.dy) > 5,
+    onPanResponderGrant: () => {
+      const start = positionRef.current;
+      dragOrigin.current = { left: start.left, top: start.top };
+    },
+    onPanResponderMove: (_event, gesture) => {
+      const start = dragOrigin.current;
+      if (!start) return;
+      const viewport = viewportRef.current;
+      const minTop = viewport.topInset + 8;
+      const maxTop = Math.max(minTop, viewport.height - viewport.bottomInset - dockHeight - 8);
+      const next = {
+        left: Math.max(8, Math.min(viewport.width - dockWidth - 8, start.left + gesture.dx)),
+        top: Math.max(minTop, Math.min(maxTop, start.top + gesture.dy)),
+      };
+      positionRef.current = next;
+      setPosition(next);
+    },
+    onPanResponderRelease: () => { dragOrigin.current = null; },
+    onPanResponderTerminate: () => { dragOrigin.current = null; },
+  }), []);
+
   return (
-    <View pointerEvents="box-none" style={[styles.statusDock, { bottom: insets.bottom + 78 }]}>
+    <View
+      {...panResponder.panHandlers}
+      pointerEvents="auto"
+      style={[styles.statusDock, { left: dockPosition.left, top: dockPosition.top }]}
+    >
       <SyncStatusDot online={online} pending={pending} syncing={syncing} error={error} onSyncNow={onSyncNow} />
       <DriveBackupDot online={online} />
     </View>
@@ -852,15 +903,14 @@ const useStyles = makeStyles((colors) => ({
   statusDock: {
     position: "absolute",
     zIndex: 100,
-    right: 12,
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
   },
   statusDotButton: {
-    width: 38,
-    height: 38,
-    borderRadius: 19,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
     borderWidth: 1,
     borderColor: colors.border,
     backgroundColor: colors.surface,
@@ -872,7 +922,7 @@ const useStyles = makeStyles((colors) => ({
     shadowRadius: 5,
     shadowOffset: { width: 0, height: 2 },
   },
-  statusDot: { width: 13, height: 13, borderRadius: 7 },
+  statusDot: { width: 10, height: 10, borderRadius: 5 },
   statusDotLarge: { width: 16, height: 16, borderRadius: 8 },
   statusModalCard: { width: "100%", maxWidth: 390, backgroundColor: colors.surface, borderRadius: 18, padding: 18, gap: 11 },
   statusModalHead: { flexDirection: "row", alignItems: "center", gap: 9 },
