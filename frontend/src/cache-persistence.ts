@@ -32,8 +32,8 @@ export async function readPersistedQueryCache(): Promise<string | null> {
     }
     return legacy;
   } catch (error) {
-    console.warn("[cache] Legacy cache is unreadable; preserving all other app data", error);
-    return null;
+    console.warn("[cache] Legacy cache is unreadable; preserving it until a populated replacement is safely written", error);
+    throw new Error("The existing offline cache is too large for Android SQLite to read. Connect online once to rebuild it safely, then retry backup.");
   }
 }
 
