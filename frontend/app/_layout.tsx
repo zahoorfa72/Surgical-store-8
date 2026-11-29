@@ -1,5 +1,5 @@
 import { QueryClientProvider, hydrate } from "@tanstack/react-query";
-import AsyncStorage from "@react-native-async-storage/async-storage";
+import { readPersistedQueryCache } from "@/src/cache-persistence";
 import { Stack } from "expo-router";
 import React from "react";
 import { LogBox } from "react-native";
@@ -23,7 +23,7 @@ export default function RootLayout() {
     let mounted = true;
     (async () => {
       try {
-        const raw = await AsyncStorage.getItem("ssm.qcache.v1");
+        const raw = await readPersistedQueryCache();
         if (raw) hydrate(queryClient, JSON.parse(raw));
       } catch {}
       if (mounted) setCacheReady(true);
