@@ -351,36 +351,44 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   }
 
   const folderId = await getOrCreateBackupFolder();
-  // Every upload is an immutable, uniquely named snapshot. Never PATCH an
-  // older backup and never delete prior backups: a partial/empty phone cache
-  // must not destroy the last known-good recovery point.
-  const cleanName = filename.replace(/\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
+  // Resumable upload avoids the small multipart-upload ceiling and is the
+  // supported Drive API path for large backup snapshots.
+  const cleanName = filename.replace(/\\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
   const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Date.now()}.json`;
   const metadata = {
     name: uniqueName,
     mimeType: "application/json",
     parents: [folderId],
   };
-  const boundary = `surgical_store_${Date.now()}`;
-  const body =
-    `--${boundary}\r\n` +
-    "Content-Type: application/json; charset=UTF-8\r\n\r\n" +
-    JSON.stringify(metadata) +
-    `\r\n--${boundary}\r\n` +
-    "Content-Type: application/json\r\n\r\n" +
-    json +
-    `\r\n--${boundary}--`;
 
-  const res = await driveFetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name,webViewLink", {
-    method: "POST",
-    headers: { "Content-Type": `multipart/related; boundary=${boundary}` },
-    body,
-  });
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(`Google Drive backup upload failed (${res.status})${detail ? `: ${detail.slice(0, 220)}` : ""}`);
+  const session = await driveFetch(
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": "application/json",
+      },
+      body: JSON.stringify(metadata),
+    },
+  );
+  if (!session.ok) {
+    const detail = await session.text().catch(() => "");
+    throw new Error(`Google Drive upload session failed (${session.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
   }
-  const result = await res.json();
+  const uploadUrl = session.headers.get("Location");
+  if (!uploadUrl) throw new Error("Google Drive did not return a resumable upload URL.");
+
+  const uploaded = await fetch(uploadUrl, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: json,
+  });
+  if (!uploaded.ok) {
+    const detail = await uploaded.text().catch(() => "");
+    throw new Error(`Google Drive backup upload failed (${uploaded.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
+  }
+  const result = await uploaded.json();
   if (!result?.id) throw new Error("Google Drive did not confirm the backup upload.");
   return result.id as string;
 }
