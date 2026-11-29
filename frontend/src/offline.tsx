@@ -595,11 +595,17 @@ function DriveBackupBanner() {
   const [status, setStatus] = useState<AutoBackupStatus>("idle");
   const [lastAt, setLastAt] = useState<string | null>(null);
   const [pendingChanges, setPendingChanges] = useState(0);
+  const [backupError, setBackupError] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     const refresh = async () => {
       const v = await getAutomaticBackupStatus();
-      if (active) { setStatus(v.status); setPendingChanges(v.pendingChanges); if (v.status === "backed_up") setLastAt(v.at); }
+      if (active) {
+        setStatus(v.status);
+        setPendingChanges(v.pendingChanges);
+        setBackupError(v.error);
+        if (v.status === "backed_up") setLastAt(v.at);
+      }
     };
     const unsubscribe = subscribeAutomaticBackupStatus((s) => { if (active) setStatus(s); });
     void refresh();
@@ -609,8 +615,9 @@ function DriveBackupBanner() {
   if (status === "idle") return null;
   const label = status === "uploading" ? "Drive backup uploading…"
      : status === "pending" ? `Drive backup pending · ${pendingChanges} change${pendingChanges === 1 ? "" : "s"}`
+     : status === "error" ? `Drive backup failed · ${backupError || "will retry when online"}`
     : `Drive backed up · ${lastAt ? new Date(lastAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "saved"}`;
-  return <DraggableStatusPill storageKey="ssm.indicator.drive-position.v1" icon={status === "backed_up" ? "cloud-check-outline" : "cloud-upload-outline"} label={label} backgroundColor={status === "backed_up" ? colors.success : colors.brandSecondary} testID="drive-backup-banner" />;
+  return <DraggableStatusPill storageKey="ssm.indicator.drive-position.v1" icon={status === "backed_up" ? "cloud-check-outline" : status === "error" ? "cloud-alert-outline" : "cloud-upload-outline"} label={label} backgroundColor={status === "backed_up" ? colors.success : status === "error" ? colors.error : colors.brandSecondary} testID="drive-backup-banner" />;
 }
 
 // ---------------------------------------------------------------------------
