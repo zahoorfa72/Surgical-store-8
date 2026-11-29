@@ -97,6 +97,9 @@ export default function Payments() {
   const [receiptPhoto, setReceiptPhoto] = useState<string | null>(null);
   const [receiptPhotos, setReceiptPhotos] = useState<Record<string, string>>({});
   const [hiddenSupplierIds, setHiddenSupplierIds] = useState<string[]>([]);
+  const [historyParty, setHistoryParty] = useState<Party | null>(null);
+  const [historyFromDate, setHistoryFromDate] = useState("");
+  const [historyToDate, setHistoryToDate] = useState("");
   const setTransferOpen = draftFieldSetter(setPaymentDraft, "transferOpen");
   const setTransferFromId = draftFieldSetter(setPaymentDraft, "transferFromId");
   const setTransferToId = draftFieldSetter(setPaymentDraft, "transferToId");
@@ -462,7 +465,7 @@ export default function Payments() {
             const owes = displayBalance > 0;
             return (
               <View style={styles.row} testID={`party-balance-${item.id}`}>
-                <View style={{ flex: 1 }}>
+                <Pressable style={{ flex: 1 }} onPress={() => { setHistoryParty(item); setHistoryFromDate(""); setHistoryToDate(""); }} accessibilityRole="button" testID={`open-payment-history-${item.id}`}>
                   <Text style={styles.name}>{item.name}</Text>
                   <Text style={styles.balanceLabel}>
                     {owes
@@ -473,6 +476,7 @@ export default function Payments() {
                 <Text style={[styles.balance, { color: owes ? (isSupplier ? colors.error : colors.success) : colors.muted }]}>
                   {money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(displayBalance)) : Math.abs(displayBalance))}
                 </Text>
+                </Pressable>
                 <Pressable
                   testID={`record-payment-${item.id}`}
                   style={styles.recordBtn}
@@ -594,6 +598,48 @@ export default function Payments() {
           }
         />
       )}
+
+      <Modal visible={!!historyParty} transparent animationType="slide" onRequestClose={() => setHistoryParty(null)}>
+        <View style={styles.modalBackdrop}>
+          <View style={[styles.modalCard, { maxHeight: "88%" }]}>
+            <Text style={styles.modalTitle}>{historyParty?.name} · Transaction history</Text>
+            <Text style={styles.modalSub}>{isSupplier ? "Supplier payments and refunds" : "Customer receipts and refunds"}</Text>
+            <View style={{ flexDirection: "row", gap: 8 }}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.fieldLabel}>From date</Text>
+                <TextInput testID="payment-history-from-date" style={styles.modalInput} value={historyFromDate} onChangeText={setHistoryFromDate} placeholder="YYYY-MM-DD" autoCapitalize="none" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.fieldLabel}>To date</Text>
+                <TextInput testID="payment-history-to-date" style={styles.modalInput} value={historyToDate} onChangeText={setHistoryToDate} placeholder="YYYY-MM-DD" autoCapitalize="none" />
+              </View>
+            </View>
+            <Text style={styles.hint}>Enter dates as YYYY-MM-DD. Both dates are inclusive.</Text>
+            <ScrollView style={{ maxHeight: 430 }} contentContainerStyle={{ gap: 8 }}>
+              {safePayments.filter((p) => {
+                if (!historyParty || p.party_id !== historyParty.id) return false;
+                const date = String(p.created_at ?? "").slice(0, 10);
+                if (historyFromDate && date < historyFromDate) return false;
+                if (historyToDate && date > historyToDate) return false;
+                return isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund";
+              }).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map((p) => {
+                const refund = isRefundKind(p.kind);
+                return <View key={p.id} style={styles.ledgerRow} testID={`history-payment-${p.id}`}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.ledgerName}>{refund ? "Refund" : isSupplier ? "Payment" : "Receipt"} · {formatDate(p.created_at)}</Text>
+                    {!!p.bill_ref && <Text style={styles.ledgerMeta}>Bill {p.bill_ref}</Text>}
+                    {!!p.note && <Text style={styles.ledgerMeta}>{p.note}</Text>}
+                    {!!p.adjustment && <Text style={styles.ledgerMeta}>Adjustment: {money(fakeFinanceDisplay ? fakePaymentAmount(p.adjustment, String(p.id) + ":adjustment") : p.adjustment)}</Text>}
+                  </View>
+                  <Text style={[styles.ledgerAmt, refund && { color: colors.error }]}>{refund ? "−" : ""}{money(fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : p.amount)}</Text>
+                </View>;
+              })}
+              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || String(p.created_at ?? "").slice(0, 10) >= historyFromDate) && (!historyToDate || String(p.created_at ?? "").slice(0, 10) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
+            </ScrollView>
+            <Pressable style={styles.modalBtn} onPress={() => setHistoryParty(null)}><Text style={styles.modalBtnText}>Close history</Text></Pressable>
+          </View>
+        </View>
+      </Modal>
 
       <Modal visible={!!active || !!editingPayment} transparent animationType="fade" onRequestClose={() => setActive(null)}>
         <View style={styles.modalBackdrop}>
