@@ -210,7 +210,7 @@ async function getAccessToken(forceRefresh = false): Promise<string | null> {
     }
   }
 
-  if (!token.refreshToken) return token.accessToken ?? null;
+  if (!token.refreshToken) return forceRefresh ? null : token.accessToken ?? null;
   const clientId = await getEffectiveGoogleDriveClientId();
   if (!clientId) return null;
 
