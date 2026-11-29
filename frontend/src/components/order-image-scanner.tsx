@@ -409,10 +409,6 @@ export function OrderImageScannerModal({
 
   const pickPdf = async () => {
     try {
-      if (!isSupported()) {
-        Alert.alert("OCR unavailable", "On-device OCR is not supported on this device.");
-        return;
-      }
       if (!isPdfTextExtractAvailable()) {
         Alert.alert("PDF scan requires an app update", "PDF scanning needs the updated Android app build. Install the new APK after it is built.");
         return;
@@ -438,6 +434,7 @@ export function OrderImageScannerModal({
       if (!Number.isInteger(pageCount) || pageCount < 1) {
         throw new Error("The PDF does not contain readable pages.");
       }
+      setSourceLabel(`${asset.name || "PDF order"} • ${pageCount} pages`);
 
       const allLines: string[] = [];
       const unreadablePages: number[] = [];
@@ -458,19 +455,21 @@ export function OrderImageScannerModal({
         }
 
         let ocrLines: string[] = [];
-        try {
-          const thumbnail = await PdfThumbnail.generate(asset.uri, page, {
-            maxWidth: 2200,
-            maxHeight: 3200,
-            quality: 90,
-          });
-          if (!firstPageUri) {
-            firstPageUri = thumbnail.uri;
-            setImageUri(thumbnail.uri);
+        if (isSupported()) {
+          try {
+            const thumbnail = await PdfThumbnail.generate(asset.uri, page, {
+              maxWidth: 2200,
+              maxHeight: 3200,
+              quality: 90,
+            });
+            if (!firstPageUri) {
+              firstPageUri = thumbnail.uri;
+              setImageUri(thumbnail.uri);
+            }
+            ocrLines = recognitionLines(await recognizeText(thumbnail.uri));
+          } catch {
+            // Keep any selectable text if page rendering/OCR is unavailable.
           }
-          ocrLines = recognitionLines(await recognizeText(thumbnail.uri));
-        } catch {
-          // Keep any selectable text if page rendering/OCR is unavailable.
         }
 
         const embeddedRows = embeddedLines.filter((line) => parseOrderLine(line)).length;
