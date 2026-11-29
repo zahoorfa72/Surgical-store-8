@@ -46,7 +46,7 @@ function countBackupRows(value: unknown, depth = 0): number {
   return 0;
 }
 
-function hasRecoverableBusinessData(payload: BackupPayload): boolean {
+function recoverableBusinessDataCount(payload: BackupPayload): number {
   let count = 0;
   try {
     const cache = JSON.parse(payload.storage["ssm.qcache.v1"] || "{}");
@@ -60,7 +60,7 @@ function hasRecoverableBusinessData(payload: BackupPayload): boolean {
       if (Array.isArray(queued)) count += queued.length;
     } catch {}
   }
-  return count > 0;
+  return count;
 }
 
 async function makeBackup(): Promise<string> {
@@ -306,6 +306,7 @@ export default function BackupRestore() {
       // records or queued offline transactions.
       let latest: (typeof files)[number] | null = null;
       let payload: BackupPayload | null = null;
+      let bestRecordCount = 0;
       for (const file of files) {
         try {
           const raw = await downloadGoogleDriveBackup(file.id);
@@ -315,10 +316,14 @@ export default function BackupRestore() {
             && Number(candidate?.backup_version) <= BACKUP_VERSION
             && !!candidate?.storage
             && typeof candidate.storage === "object";
-          if (valid && hasRecoverableBusinessData(candidate)) {
+          const recordCount = valid ? recoverableBusinessDataCount(candidate) : 0;
+          // Prefer the snapshot with the most recoverable business records.
+          // This avoids restoring a newer partial snapshot over an older,
+          // fuller backup. Files are already sorted newest-first for ties.
+          if (valid && recordCount > bestRecordCount) {
             latest = file;
             payload = candidate;
-            break;
+            bestRecordCount = recordCount;
           }
         } catch {
           // Ignore a corrupt or incomplete snapshot and inspect the next older one.
@@ -327,10 +332,12 @@ export default function BackupRestore() {
       if (!latest || !payload) {
         throw new Error("No recoverable backup with business records was found. Existing Drive files were not changed.");
       }
+      const selectedBackup = latest;
+      const selectedPayload = payload;
 
       Alert.alert(
         "Restore Google Drive backup?",
-        `Restore the newest recoverable backup from ${latest.name}? A safety copy will be created first.`,
+        `Restore the most complete recoverable backup from ${selectedBackup.name}? A safety copy will be created first.`,
         [
           { text: "Cancel", style: "cancel" },
           {
@@ -354,7 +361,7 @@ export default function BackupRestore() {
                   const uri = FileSystem.documentDirectory + `SurgicalStore-Before-Restore-${Date.now()}.json`;
                   await FileSystem.writeAsStringAsync(uri, safety, { encoding: FileSystem.EncodingType.UTF8 });
                 }
-                await applyBackupPayload(payload);
+                await applyBackupPayload(selectedPayload);
                 toast("Google Drive backup restored. Finance data is now available offline.", "success");
                 router.replace("/(tabs)");
               } catch (e: any) {
