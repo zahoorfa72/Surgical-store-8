@@ -330,7 +330,12 @@ export function OrderImageScannerModal({
     let aiApplied = false;
     if (uncertain.length) {
       const aiInputs = uncertain.map(({ parsed }) => `${parsed.quantity} x ${parsed.itemText}`);
-      let aiLines: string[] = aiInputs;\n      try {\n        aiLines = await enhanceOrderLinesWithAI(aiInputs, products);\n      } catch {\n        // AI is optional; preserve the OCR and inventory matching results.\n      }
+      let aiLines: string[] = aiInputs;
+      try {
+        aiLines = await enhanceOrderLinesWithAI(aiInputs, products);
+      } catch {
+        // AI is optional; preserve the OCR and inventory matching results.
+      }
       for (let index = 0; index < uncertain.length; index++) {
         const candidate = uncertain[index];
         const aiLine = aiLines[index] ?? aiInputs[index];
