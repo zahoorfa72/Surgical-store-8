@@ -113,6 +113,7 @@ async function writeAutoBackup() {
   try {
     if (await hasGoogleDriveConnection()) {
       await uploadBackupToGoogleDrive(json, `SurgicalStore-Auto-${stamp}.json`);
+      markAutomaticBackupCompleted();
     }
   } catch (e) {
     // Local backup remains the source of truth if Drive is unavailable.
@@ -145,6 +146,15 @@ function publishStatus(status: AutoBackupStatus, error?: string) {
   const at = new Date().toISOString();
   void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount, error: error ?? null }));
   statusListeners.forEach((listener) => listener(status));
+}
+
+export function markAutomaticBackupCompleted() {
+  driveDirty = false;
+  pendingChangeCount = 0;
+  if (driveTimer) clearTimeout(driveTimer);
+  driveTimer = null;
+  void AsyncStorage.setItem(CHANGE_COUNT_KEY, "0");
+  publishStatus("backed_up");
 }
 
 export function subscribeAutomaticBackupStatus(listener: (status: AutoBackupStatus) => void) {
@@ -181,10 +191,7 @@ async function uploadLatestToDrive() {
     if (!(await hasGoogleDriveConnection())) { publishStatus("pending"); return; }
     const json = await buildBackupJson();
     await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
-    driveDirty = false;
-    pendingChangeCount = 0;
-    void AsyncStorage.setItem(CHANGE_COUNT_KEY, "0");
-    publishStatus("backed_up");
+    markAutomaticBackupCompleted();
   } catch (error) {
     driveDirty = true;
     publishStatus("error", error instanceof Error ? error.message : String(error));
