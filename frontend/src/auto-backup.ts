@@ -16,17 +16,50 @@ const AUTO_STATUS_KEY = "ssm.auto-drive-backup-status.v1";
 export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up";
 const CHANGE_COUNT_KEY = "ssm.auto-drive-backup-change-count.v1";
 let pendingChangeCount = 0;
+
+function countCachedRows(value: unknown, depth = 0): number {
+  if (depth > 12 || value == null) return 0;
+  if (Array.isArray(value)) return value.length + value.reduce((sum, item) => sum + countCachedRows(item, depth + 1), 0);
+  if (typeof value === "object") return Object.values(value as Record<string, unknown>).reduce((sum, item) => sum + countCachedRows(item, depth + 1), 0);
+  return 0;
+}
+
+function cacheBusinessRecordCount(raw: string | null): number {
+  if (!raw) return 0;
+  try {
+    const cache = JSON.parse(raw);
+    return (Array.isArray(cache?.queries) ? cache.queries : []).reduce(
+      (sum: number, query: any) => sum + (query?.state?.status === "success" ? countCachedRows(query.state.data) : 0),
+      0,
+    );
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Persist a live cache only when it does not erase a previously populated
+ * business cache. Empty server responses during startup/outage must never
+ * replace the last locally recoverable snapshot.
+ */
+export async function persistLiveQueryCacheSafely(): Promise<boolean> {
+  const liveCache = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });
+  const nextRaw = JSON.stringify(liveCache);
+  const previousRaw = await AsyncStorage.getItem("ssm.qcache.v1");
+  if (cacheBusinessRecordCount(previousRaw) > 0 && cacheBusinessRecordCount(nextRaw) === 0) {
+    console.warn("[backup] Preserving populated local cache because the live query cache is empty.");
+    return false;
+  }
+  await AsyncStorage.setItem("ssm.qcache.v1", nextRaw);
+  return true;
+}
 void AsyncStorage.getItem(CHANGE_COUNT_KEY).then((raw) => { const n = Number(raw ?? 0); if (Number.isFinite(n) && n > 0) pendingChangeCount = n; }).catch(() => {});
 
 async function writeAutoBackup() {
   if (!AUTO_DIR) return;
   await FileSystem.makeDirectoryAsync(AUTO_DIR, { intermediates: true });
-  // Persist the live query cache first so the scheduled backup includes the
-  // newest local payments, expenses, sales and inventory state.
-  try {
-    const liveCache = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });
-    await AsyncStorage.setItem("ssm.qcache.v1", JSON.stringify(liveCache));
-  } catch {}
+  // Never let an empty startup/server response erase the last populated cache.
+  if (!(await persistLiveQueryCacheSafely())) return;
   const keys = (await AsyncStorage.getAllKeys()).filter((k) => (k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY);
   const pairs = await AsyncStorage.multiGet(keys);
   const saved: Record<string,string> = {};
@@ -63,10 +96,9 @@ async function writeAutoBackup() {
 }
 
 async function buildBackupJson(): Promise<string> {
-  const liveCache = dehydrate(queryClient, {
-    shouldDehydrateQuery: (q) => q.state.status === "success",
-  });
-  await AsyncStorage.setItem("ssm.qcache.v1", JSON.stringify(liveCache));
+  if (!(await persistLiveQueryCacheSafely())) {
+    throw new Error("Automatic Drive backup blocked because the live cache is empty while a populated local recovery cache exists.");
+  }
   const keys = (await AsyncStorage.getAllKeys()).filter(
     (k) => (k.startsWith(PREFIX) && !SESSION_KEYS.has(k) && !k.startsWith("ssm.form-draft.")) || k === WHOLESALE_KEY,
   );
