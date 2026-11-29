@@ -13,6 +13,8 @@ import { storage } from "@/src/utils/storage";
 import { queryClient } from "@/src/query-client";
 import { addToTrash } from "@/src/trash";
 import { todayIsoDate } from "@/src/format";
+import { writePersistedQueryCache } from "@/src/cache-persistence";
+import { scheduleAutomaticGoogleDriveBackup } from "@/src/auto-backup";
 
 const RAW_BASE = process.env.EXPO_PUBLIC_BACKEND_URL;
 
@@ -1472,7 +1474,10 @@ async function persistLiveCache() {
   try {
     const { dehydrate } = await import("@tanstack/react-query");
     const dumped = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });
-    await storage.setItem("ssm.qcache.v1", dumped as any);
+    await writePersistedQueryCache(JSON.stringify(dumped));
+    // Every successful cache persistence represents local business changes;
+    // queue a debounced Drive snapshot when a connection is configured.
+    scheduleAutomaticGoogleDriveBackup();
   } catch {
     // Cache persistence is best-effort and must never block a write.
   }
