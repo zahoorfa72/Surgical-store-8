@@ -31,7 +31,9 @@ async function writeCacheFileSafely(raw: string, preserveCurrent = true): Promis
 
   const current = await FileSystem.getInfoAsync(CACHE_FILE);
   if (current.exists && preserveCurrent) {
-    // Retain the previous valid cache until the new file is fully written.
+    // The current file remains intact if rotating the previous copy fails.
+    const previousInfo = await FileSystem.getInfoAsync(CACHE_PREVIOUS_FILE);
+    if (previousInfo.exists) await FileSystem.deleteAsync(CACHE_PREVIOUS_FILE, { idempotent: true });
     await FileSystem.copyAsync({ from: CACHE_FILE, to: CACHE_PREVIOUS_FILE });
   }
 
