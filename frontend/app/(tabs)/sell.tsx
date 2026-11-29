@@ -965,36 +965,37 @@ export default function Sell() {
     setCart((prev) => {
       const next = [...prev];
       for (const { product, quantity } of items) {
-        const index = next.findIndex((line) => line.id === product.id);
-        const existingQty = index >= 0 ? next[index].quantity : 0;
-        const available = Math.max(0, product.quantity - existingQty);
-        const addQty = Math.min(Math.max(0, Math.floor(quantity)), available);
-        if (addQty <= 0) {
+        const requestedQty = Math.floor(Number(quantity));
+        if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
           skipped += 1;
           continue;
         }
-        added += addQty;
+        const index = next.findIndex((line) => line.id === product.id);
+        const existingQty = index >= 0 ? Number(next[index].quantity) || 0 : 0;
+        // Preserve the exact order quantity in the cart. The existing checkout
+        // stock validation will warn before sale; never silently trim an order.
         if (index >= 0) {
-          next[index] = { ...next[index], quantity: existingQty + addQty, stock: product.quantity };
+          next[index] = { ...next[index], quantity: existingQty + requestedQty, stock: Number(product.quantity) || 0 };
         } else {
           next.push({
             id: product.id,
             name: product.name,
-            stock: product.quantity,
-            quantity: addQty,
+            stock: Number(product.quantity) || 0,
+            quantity: requestedQty,
             unit_price: product.sale_price,
             unit_cost: Number(product.purchase_price ?? 0),
             threshold: product.low_stock_threshold,
           });
         }
+        added += requestedQty;
       }
       return next;
     });
     if (added > 0) {
-      toast(`Added ${added} unit(s) from order image`, "success");
+      toast(`Added ${added} unit(s) from scanned order. Review stock before checkout.`, "success");
     }
     if (skipped > 0) {
-      toast(`${skipped} item(s) could not be added because stock is unavailable`, "error");
+      toast(`${skipped} invalid item row(s) were not added`, "error");
     }
   };
 
