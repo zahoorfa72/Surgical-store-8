@@ -110,6 +110,7 @@ export default function BackupRestore() {
   const [clientId, setClientId] = useState<string | null>(Platform.OS === "android" ? googleDriveWebClientId() : googleDriveClientId());
   const [autoBackupStatus, setAutoBackupStatus] = useState<AutoBackupStatus>("idle");
   const [lastAutoBackupAt, setLastAutoBackupAt] = useState<string | null>(null);
+  const [autoBackupError, setAutoBackupError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -139,6 +140,7 @@ export default function BackupRestore() {
       if (active) {
         setAutoBackupStatus(value.status);
         setLastAutoBackupAt(value.status === "backed_up" ? value.at : null);
+        setAutoBackupError(value.error);
       }
     });
     const timer = setInterval(() => {
@@ -146,6 +148,7 @@ export default function BackupRestore() {
         if (active) {
           setAutoBackupStatus(value.status);
           if (value.status === "backed_up") setLastAutoBackupAt(value.at);
+          setAutoBackupError(value.error);
         }
       });
     }, 2000);
@@ -504,6 +507,7 @@ export default function BackupRestore() {
             <Text style={styles.driveStatus}>{!driveConnected ? "Not connected" :
   autoBackupStatus === "uploading" ? "Uploading latest changes to the single backup file…" :
   autoBackupStatus === "pending" ? "Changes waiting to be backed up…" :
+  autoBackupStatus === "error" ? `Backup failed: ${autoBackupError || "Drive upload error"}. It will retry when connection is available.` :
   autoBackupStatus === "backed_up" ? `✓ Backed up ${lastAutoBackupAt ? new Date(lastAutoBackupAt).toLocaleString() : "successfully"}` :
   "Connected — automatic backup is ready"}</Text>
           </View>
