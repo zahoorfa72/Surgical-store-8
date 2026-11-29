@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { FlatList, Pressable, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
@@ -32,6 +33,15 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
 
   const { data: sales, isLoading } = useSales();
   const { data: returns } = useReturns();
+  const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(false);
+  useEffect(() => {
+    let active = true;
+    AsyncStorage.getItem("ssm.showSellProfitDiscount").then((value) => {
+      if (active) setShowSellProfitDiscount(value !== "0" && value !== "false");
+    }).catch(() => { if (active) setShowSellProfitDiscount(false); });
+    return () => { active = false; };
+  }, []);
+
   const [search, setSearch] = useState("");
   const [date, setDate] = useState("");
   const [toDelete, setToDelete] = useState<Sale | null>(null);
@@ -180,9 +190,11 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                   <Text style={styles.sub}>
                     {item.items.length} item(s) · by {item.cashier_name}
                   </Text>
-                  <Text style={styles.finance}>
-                    Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}{!grossHidden ? " · Profit " + money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit) : ""}
-                  </Text>
+                  {showSellProfitDiscount && (
+                    <Text style={styles.finance} testID={`sale-profit-discount-${item.id}`}>
+                      Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}{!grossHidden ? " · Profit " + money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit) : ""}
+                    </Text>
+                  )}
                 </View>
                 <View style={styles.rowRight}>
                   <Text style={styles.total} testID={`sale-net-${item.id}`}>{money(fakeFinanceDisplay ? fakeDisplayAmount(net) : net)}</Text>
