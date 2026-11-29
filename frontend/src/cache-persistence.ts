@@ -98,10 +98,19 @@ export async function readPersistedQueryCache(): Promise<string | null> {
           await FileSystem.deleteAsync(CACHE_FILE, { idempotent: true });
         }
         await FileSystem.moveAsync({ from: CACHE_TEMP_FILE, to: CACHE_FILE });
-        // Intentionally keep the old SQLite row as a second recovery copy.
+        // Keep two verified file copies before deleting the oversized SQLite
+        // row. Deleting by key does not read the value through CursorWindow.
+        const oldPrevious = await FileSystem.getInfoAsync(CACHE_PREVIOUS_FILE);
+        if (oldPrevious.exists) await FileSystem.deleteAsync(CACHE_PREVIOUS_FILE, { idempotent: true });
+        await FileSystem.copyAsync({ from: CACHE_FILE, to: CACHE_PREVIOUS_FILE });
+        const verifiedPrevious = await readCacheFile(CACHE_PREVIOUS_FILE);
+        if (verifiedPrevious !== recovered) {
+          throw new Error("The second recovery copy failed verification; the original SQLite row was retained.");
+        }
+        await AsyncStorage.removeItem(CACHE_KEY);
         return recovered;
       } catch (error) {
-        console.warn("[cache] Chunked SQLite cache recovery failed; preserving the original row", error);
+        console.warn("[cache] Chunked SQLite cache recovery failed; preserving the original row unless both file copies were verified", error);
       }
     }
   }
