@@ -311,11 +311,11 @@ export default function Settings() {
         {admin && (
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Financial visibility</Text>
-            <Text style={styles.cardHint}>Control whether staff see sale discount/profit details and the inventory profit margin panel.</Text>
+            <Text style={styles.cardHint}>Control whether staff see discount and total profit on sale history rows, and the inventory profit margin panel. The secure Hide Real Profit setting always overrides this option.</Text>
             <View style={styles.visibilityRow}>
               <View style={styles.visibilityText}>
-                <Text style={styles.visibilityLabel}>Show discount & profit in Sell</Text>
-                <Text style={styles.visibilityHint}>Applies to every sale screen on this device.</Text>
+                <Text style={styles.visibilityLabel}>Show discount & profit in Sales</Text>
+                <Text style={styles.visibilityHint}>Shows discount and each sale’s total profit in Sales / Receipts. Real profit remains hidden whenever Hide Real Profit is enabled.</Text>
               </View>
               <Pressable
                 testID="show-sell-profit-discount-toggle"
