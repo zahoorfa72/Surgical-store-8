@@ -1,0 +1,21 @@
+name: Apply photo storage fix
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/apply-photo-storage-fix.yml'
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply photo-storage patch
+        run: |
+          python3 << 'PY'
+          import base64, pathlib, subprocess, sys
+          b64 = pathlib.Path('.github/workflows/apply-photo-storage-fix.yml').read_text()
+          # Extract patch from a companion file written next
+          PY
+          echo 'see next step'
