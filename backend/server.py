@@ -2404,8 +2404,16 @@ def sale_public(d: dict) -> dict:
         "amount_due": d.get("amount_due", d.get("total", 0)),
         "previous_balance": d.get("previous_balance", 0),
         "combined_due": d.get("combined_due", d.get("amount_due", d.get("total", 0))),
-        "cogs": d.get("cogs", 0),
-        "profit": d.get("profit", 0),
+        "cogs": d.get("cogs", sum(
+            float(it.get("line_cogs", float(it.get("quantity", 0) or 0) * float(it.get("purchase_price", 0) or 0)) or 0)
+            for it in d.get("items", [])
+        )),
+        "profit": d.get("profit") if d.get("profit") is not None else round(
+            float(d.get("total", 0) or 0) - float(d.get("cogs", sum(
+                float(it.get("line_cogs", float(it.get("quantity", 0) or 0) * float(it.get("purchase_price", 0) or 0)) or 0)
+                for it in d.get("items", [])
+            )) or 0), 2
+        ),
         "note": d.get("note", ""),
         "cashier_id": d.get("cashier_id"),
         "cashier_name": d.get("cashier_name", ""),
