@@ -47,8 +47,18 @@ function cacheBusinessRecordCount(raw: string | null): number {
 export async function persistLiveQueryCacheSafely(): Promise<boolean> {
   const liveCache = dehydrate(queryClient, { shouldDehydrateQuery: (q) => q.state.status === "success" });
   const nextRaw = JSON.stringify(liveCache);
-  const previousRaw = await readPersistedQueryCache();
-  if (cacheBusinessRecordCount(previousRaw) > 0 && cacheBusinessRecordCount(nextRaw) === 0) {
+  let previousRaw: string | null = null;
+  let previousUnreadable = false;
+  try {
+    previousRaw = await readPersistedQueryCache();
+  } catch (error) {
+    previousUnreadable = true;
+    if (cacheBusinessRecordCount(nextRaw) === 0) {
+      console.warn("[backup] Preserving unreadable legacy cache because the live cache is empty.", error);
+      throw error;
+    }
+  }
+  if (!previousUnreadable && cacheBusinessRecordCount(previousRaw) > 0 && cacheBusinessRecordCount(nextRaw) === 0) {
     console.warn("[backup] Preserving populated local cache because the live query cache is empty.");
     return false;
   }
@@ -74,7 +84,7 @@ async function readBackupStorage(): Promise<Record<string, string>> {
   if (cache !== null) saved["ssm.qcache.v1"] = cache;
   return saved;
 }
-void AsyncStorage.getItem(CHANGE_COUNT_KEY).then((raw) => { const n = Number(raw ?? 0); if (Number.isFinite(n) && n > 0) pendingChangeCount = n; }).catch(() => {});
+void AsyncStorage.getItem(CHANGE_COUNT_KEY).then((raw) => { const n = Number(raw ?? 0); if (Number.isFinite(n) && n > 0) { pendingChangeCount = n; driveDirty = true; } }).catch(() => {});
 
 async function writeAutoBackup() {
   if (!AUTO_DIR) return;
