@@ -107,7 +107,11 @@ export async function readPersistedQueryCache(): Promise<string | null> {
         if (verifiedPrevious !== recovered) {
           throw new Error("The second recovery copy failed verification; the original SQLite row was retained.");
         }
-        await AsyncStorage.removeItem(CACHE_KEY);
+        try { await AsyncStorage.removeItem(CACHE_KEY); } catch (error) {
+          // The two verified files are now authoritative; a failed cleanup
+          // must not make a successful recovery look like data loss.
+          console.warn("[cache] Recovered cache is safe, but the old SQLite row could not be removed", error);
+        }
         return recovered;
       } catch (error) {
         console.warn("[cache] Chunked SQLite cache recovery failed; preserving the original row unless both file copies were verified", error);
@@ -121,7 +125,9 @@ export async function readPersistedQueryCache(): Promise<string | null> {
       await writeCacheFileSafely(legacy);
       // Remove only after AsyncStorage returned the full value and the file
       // copy was read back and verified successfully.
-      await AsyncStorage.removeItem(CACHE_KEY);
+      try { await AsyncStorage.removeItem(CACHE_KEY); } catch (error) {
+        console.warn("[cache] Migrated cache file is verified, but the legacy row could not be removed", error);
+      }
     }
     return legacy;
   } catch (error) {
