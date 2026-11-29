@@ -543,7 +543,7 @@ export function OrderImageScannerModal({
                 <MaterialDesignIcons name="text-box-search-outline" size={48} color={colors.brandPrimary} />
               </View>
               <Text style={styles.heroTitle}>Scan an order</Text>
-              <Text style={styles.heroText}>On-device OCR reads each row first. Local AI helps correct unclear product names only; no order is sent to an online OCR service.</Text>
+              <Text style={styles.heroText}>On-device OCR reads each row first. Local AI helps correct unclear product names only; no order is sent online. PDF item names and quantities are imported, while sale prices come from your inventory.</Text>
               <View style={styles.actionRow}>
                 <Pressable style={styles.primaryBtn} onPress={openCamera}>
                   <MaterialDesignIcons name="camera-outline" size={22} color={colors.onBrandPrimary} />
