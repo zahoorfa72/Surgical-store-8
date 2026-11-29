@@ -90,6 +90,11 @@ export async function readPersistedQueryCache(): Promise<string | null> {
         await nativeRecovery.copyValueToFile(CACHE_KEY, CACHE_TEMP_FILE);
         const recovered = await readCacheFile(CACHE_TEMP_FILE);
         if (recovered === null) throw new Error("The recovered legacy cache is not valid JSON.");
+        const damagedFile = await FileSystem.getInfoAsync(CACHE_FILE);
+        if (damagedFile.exists) {
+          await FileSystem.copyAsync({ from: CACHE_FILE, to: CACHE_FILE + ".corrupt" });
+          await FileSystem.deleteAsync(CACHE_FILE, { idempotent: true });
+        }
         await FileSystem.moveAsync({ from: CACHE_TEMP_FILE, to: CACHE_FILE });
         // Intentionally keep the old SQLite row as a second recovery copy.
         return recovered;
