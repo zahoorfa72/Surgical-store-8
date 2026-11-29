@@ -444,7 +444,7 @@ export default function Sell() {
         stock: Number(p.quantity ?? 0),
         quantity: addQuantity,
         unit_price: Number(p.sale_price ?? 0),
-        unit_cost: Number(p.purchase_price ?? 0),
+        unit_cost: estimateProductUnitCost(p),
         threshold: p.low_stock_threshold,
       }];
     });
@@ -822,7 +822,7 @@ export default function Sell() {
               stock: Number(product.quantity ?? 0),
               quantity: entry.quantity,
               unit_price: Number(product.sale_price ?? 0),
-              unit_cost: Number(product.purchase_price ?? 0),
+              unit_cost: estimateProductUnitCost(product),
               threshold: product.low_stock_threshold,
             });
           }
