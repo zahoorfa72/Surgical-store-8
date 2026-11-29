@@ -960,37 +960,37 @@ export default function Sell() {
   const removeLine = (id: string) => setCart((prev) => prev.filter((c) => c.id !== id));
 
   const onOrderImageItems = (items: { product: Product; quantity: number }[]) => {
-    let added = 0;
-    let skipped = 0;
+    const validItems = items.flatMap(({ product, quantity }) => {
+      const requestedQty = Math.floor(Number(quantity));
+      return Number.isFinite(requestedQty) && requestedQty > 0 ? [{ product, quantity: requestedQty }] : [];
+    });
+    const skipped = items.length - validItems.length;
+    const added = validItems.reduce((sum, item) => sum + item.quantity, 0);
+
     setCart((prev) => {
       const next = [...prev];
-      for (const { product, quantity } of items) {
-        const requestedQty = Math.floor(Number(quantity));
-        if (!Number.isFinite(requestedQty) || requestedQty <= 0) {
-          skipped += 1;
-          continue;
-        }
+      for (const { product, quantity } of validItems) {
         const index = next.findIndex((line) => line.id === product.id);
         const existingQty = index >= 0 ? Number(next[index].quantity) || 0 : 0;
-        // Preserve the exact order quantity in the cart. The existing checkout
-        // stock validation will warn before sale; never silently trim an order.
+        // Preserve the exact order quantity in the cart. Existing checkout stock
+        // validation warns before sale; never silently trim an order here.
         if (index >= 0) {
-          next[index] = { ...next[index], quantity: existingQty + requestedQty, stock: Number(product.quantity) || 0 };
+          next[index] = { ...next[index], quantity: existingQty + quantity, stock: Number(product.quantity) || 0 };
         } else {
           next.push({
             id: product.id,
             name: product.name,
             stock: Number(product.quantity) || 0,
-            quantity: requestedQty,
+            quantity,
             unit_price: product.sale_price,
             unit_cost: Number(product.purchase_price ?? 0),
             threshold: product.low_stock_threshold,
           });
         }
-        added += requestedQty;
       }
       return next;
     });
+
     if (added > 0) {
       toast(`Added ${added} unit(s) from scanned order. Review stock before checkout.`, "success");
     }
