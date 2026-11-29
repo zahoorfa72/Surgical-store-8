@@ -388,7 +388,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       // Settings logo uploads use multipart/form-data and therefore have their
       // own small offline queue. Flush it after normal JSON writes.
       await flushOfflineLogo();
-      if (!box.length && writeRes.synced === 0 && writeRes.dropped === 0) {
+      if (!box.length && writeRes.synced === 0 && writeRes.dropped === 0 && preWriteRes.dropped === 0) {
         await refreshPending();
         return;
       }
@@ -397,6 +397,9 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         if (preWriteRes.synced > 0 || writeRes.synced > 0 || dropped > 0) {
           setSyncSummary({ sales: [], purchases: [], others: preWriteRes.synced + writeRes.synced, dropped });
         }
+        if (dropped > 0) setSyncError(dropped + " queued change(s) could not be applied and need review.");
+        const remaining = (await getOutbox()).length + await getWriteQueueCount();
+        if (remaining === 0 && dropped === 0) setSyncError(null);
         return;
       }
 
