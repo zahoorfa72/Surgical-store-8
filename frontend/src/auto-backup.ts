@@ -8,6 +8,11 @@ import { hasGoogleDriveConnection, uploadBackupToGoogleDrive } from "@/src/googl
 import { queryClient } from "@/src/query-client";
 import { readPersistedQueryCache, writePersistedQueryCache, safeGetItem } from "@/src/cache-persistence";
 import { collectPhotosForBackup } from "@/src/photo-storage";
+import {
+  DRIVE_RETRY_INITIAL_MS,
+  nextDriveRetryDelayMs,
+  shouldMarkDailyBackupComplete,
+} from "@/src/drive-backup-policy";
 
 const PREFIX = "ssm.";
 const WHOLESALE_KEY = "surgical-store.wholesale.v1";
@@ -152,16 +157,24 @@ async function writeAutoBackup() {
     const file = AUTO_DIR + `SurgicalStore-Auto-${stamp}.json`;
     await FileSystem.writeAsStringAsync(file, json, {encoding: FileSystem.EncodingType.UTF8});
   }
+  // R2: the day is marked complete ONLY when the Drive upload actually
+  // succeeded. A failed upload must retry later the same day via the
+  // 60 s daily interval, not wait until tomorrow.
+  let driveUploaded = false;
   try {
     if (await hasGoogleDriveConnection()) {
       await uploadBackupToGoogleDrive(json, `SurgicalStore-Auto-${stamp}.json`);
+      driveUploaded = true;
       markAutomaticBackupCompleted();
     }
   } catch (e) {
     // Local backup remains the source of truth if Drive is unavailable.
     console.warn("[backup] Google Drive upload skipped", e);
+    publishStatus("error", e instanceof Error ? e.message : String(e));
   }
-  await AsyncStorage.setItem(LAST_AUTO, d.toISOString().slice(0,10));
+  if (shouldMarkDailyBackupComplete(driveUploaded)) {
+    await AsyncStorage.setItem(LAST_AUTO, d.toISOString().slice(0,10));
+  }
   // Keep only the newest 7 automatic backups.
   const files = (await FileSystem.readDirectoryAsync(AUTO_DIR)).filter(x => x.endsWith(".json")).sort().reverse();
   for (const old of files.slice(7)) { try { await FileSystem.deleteAsync(AUTO_DIR + old, {idempotent:true}); } catch {} }
@@ -182,6 +195,27 @@ async function buildBackupJson(): Promise<string> {
 
 let driveTimer: ReturnType<typeof setTimeout> | null = null;
 let driveUploading = false;
+// R1: backoff for a failed auto-upload. Starts at 30 s, doubles on each
+// consecutive failure, capped at 5 min. Reset on a successful upload so
+// the next failure starts again at 30 s.
+let driveRetryDelayMs = DRIVE_RETRY_INITIAL_MS;
+
+function resetDriveRetryDelay() {
+  driveRetryDelayMs = DRIVE_RETRY_INITIAL_MS;
+}
+
+function armDriveRetryTimer() {
+  // Only retry while the app is in the foreground. When backgrounded,
+  // the AppState listener in startDailyAutoBackup() retries on return
+  // to active instead, so a timer here would just spin in the background.
+  if (driveTimer || driveUploading || AppState.currentState !== "active") return;
+  const delay = driveRetryDelayMs;
+  driveRetryDelayMs = nextDriveRetryDelayMs(driveRetryDelayMs);
+  driveTimer = setTimeout(() => {
+    driveTimer = null;
+    void uploadLatestToDrive();
+  }, delay);
+}
 const statusListeners = new Set<(status: AutoBackupStatus) => void>();
 
 function publishStatus(status: AutoBackupStatus, error?: string) {
@@ -203,6 +237,7 @@ export function markAutomaticBackupCompleted() {
     return;
   }
   pendingChangeCount = 0;
+  resetDriveRetryDelay();
   if (driveTimer) clearTimeout(driveTimer);
   driveTimer = null;
   void AsyncStorage.setItem(CHANGE_COUNT_KEY, "0");
@@ -254,6 +289,7 @@ async function uploadLatestToDrive() {
       }, 1200);
     } else {
       driveDirty = false;
+      resetDriveRetryDelay();
       markAutomaticBackupCompleted();
     }
   } catch (error) {
@@ -261,6 +297,12 @@ async function uploadLatestToDrive() {
     publishStatus("error", error instanceof Error ? error.message : String(error));
   } finally {
     driveUploading = false;
+    // R1: a failed upload (or no Drive connection) retries on a timer
+    // with backoff, without needing a new edit. Successful uploads
+    // clear driveDirty above, so this is a no-op for them. If another
+    // timer is already armed (e.g. the 1.2 s follow-up timer),
+    // armDriveRetryTimer() leaves it alone.
+    if (driveDirty) armDriveRetryTimer();
   }
 }
 
@@ -281,8 +323,11 @@ export function retryAutomaticGoogleDriveBackup() {
   if (driveDirty) scheduleAutomaticGoogleDriveBackup(7000);
 }
 
-export async function runDailyAutoBackup() {
-  if (AppState.currentState !== "active") return;
+export async function runDailyAutoBackup(options?: { fromBackground?: boolean }) {
+  // R4: the background daily task runs while the app is backgrounded, so
+  // it must not bail out on AppState !== "active". Foreground callers
+  // (startup + the 60 s interval) keep the old behaviour.
+  if (AppState.currentState !== "active" && !options?.fromBackground) return;
   try {
     const now = new Date();
     if (now.getHours() < 6) return;
@@ -297,6 +342,30 @@ export async function runDailyAutoBackup() {
 
 export function startDailyAutoBackup() {
   void runDailyAutoBackup();
+  // R3: a cold start with pending changes must trigger an upload. The
+  // pending count is restored from storage asynchronously at module
+  // load, so re-read it here instead of trusting the in-memory flag,
+  // which may not have been restored yet when _layout mounts.
+  void (async () => {
+    try {
+      const raw = await AsyncStorage.getItem(CHANGE_COUNT_KEY);
+      const n = Number(raw ?? 0);
+      if (Number.isFinite(n) && n > 0) {
+        pendingChangeCount = n;
+        driveDirty = true;
+        if (AppState.currentState === "active" && !driveTimer && !driveUploading) {
+          driveTimer = setTimeout(() => {
+            driveTimer = null;
+            void uploadLatestToDrive();
+          }, 2000);
+        } else {
+          publishStatus("pending");
+        }
+      }
+    } catch {
+      // Never block startup on the pending-count read.
+    }
+  })();
   const timer = setInterval(() => void runDailyAutoBackup(), 60_000);
   const retryIfReady = () => {
     if (AppState.currentState !== "active" || !driveDirty || driveUploading) return;

@@ -1,6 +1,8 @@
 import * as AuthSession from "expo-auth-session";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
+import { readPersistedQueryCache } from "@/src/cache-persistence";
+import { countRecordsInCache } from "@/src/drive-backup-policy";
 
 export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 const TOKEN_KEY = "ssm.google-drive.token.v2";
@@ -163,7 +165,22 @@ export async function clearGoogleDriveConnection(): Promise<void> {
 
 export async function hasGoogleDriveConnection(): Promise<boolean> {
   const token = await readToken();
-  return !!token?.refreshToken || !!token?.accessToken;
+  if (!token?.accessToken && !token?.refreshToken) return false;
+  if (token.refreshToken) return true;
+  // No refresh token (Android native sign-in): a still-fresh access token
+  // counts, and an expired one still counts on Android only if the
+  // native SDK can refresh it — i.e. a Web client ID is configured.
+  // An expired token with no way to refresh it is NOT a connection (R6);
+  // reporting "Connected" for it used to hide the stale-token loop.
+  const issuedAt = Number(token.issuedAt ?? 0);
+  const expiresIn = Number(token.expiresIn ?? 0);
+  const now = Math.floor(Date.now() / 1000);
+  if (!expiresIn || now < issuedAt + Math.max(0, expiresIn - 300)) return true;
+  if (Platform.OS === "android") {
+    const webClientId = googleDriveWebClientId() ?? (await getStoredGoogleDriveClientId());
+    return !!webClientId;
+  }
+  return false;
 }
 
 async function readToken(): Promise<GoogleDriveToken | null> {
@@ -192,7 +209,11 @@ async function getAccessToken(forceRefresh = false): Promise<string | null> {
   // the browser OAuth custom-URI redirect that can be rejected by Google.
   if (Platform.OS === "android") {
     const webClientId = googleDriveWebClientId() ?? (await getStoredGoogleDriveClientId());
-    if (!webClientId) return token.accessToken ?? null;
+    // R6: without a Web client ID the native SDK cannot refresh the
+    // token. Returning the expired token anyway made driveFetch() 401,
+    // "refresh" to the same stale token, and 401 again. Return null so
+    // the caller reports a clear "reconnect Drive" error instead.
+    if (!webClientId) return null;
     try {
       const { GoogleSignin } = await getNativeGoogleSignIn();
       GoogleSignin.configure({ webClientId, scopes: [GOOGLE_DRIVE_SCOPE] });
@@ -345,30 +366,23 @@ async function getOrCreateBackupFolder(): Promise<string> {
   return folder.id;
 }
 
-function countBackupRows(value: unknown, depth = 0): number {
-  if (depth > 12 || value == null) return 0;
-  if (Array.isArray(value)) {
-    return value.length + value.reduce((sum, item) => sum + countBackupRows(item, depth + 1), 0);
-  }
-  if (typeof value === "object") {
-    return Object.values(value as Record<string, unknown>).reduce((sum, item) => sum + countBackupRows(item, depth + 1), 0);
-  }
-  return 0;
-}
-
-function getBackupBusinessRecordCount(json: string): number {
+async function getBackupBusinessRecordCount(json: string): Promise<number> {
   const payload = JSON.parse(json) as { app?: string; storage?: Record<string, string> };
   if (payload?.app !== "surgical-store" || !payload.storage || typeof payload.storage !== "object") {
     throw new Error("Refusing to upload an invalid Surgical Store backup.");
   }
-  let count = 0;
-  try {
-    const cache = JSON.parse(payload.storage["ssm.qcache.v1"] || "{}");
-    for (const query of Array.isArray(cache?.queries) ? cache.queries : []) {
-      if (query?.state?.status === "success") count += countBackupRows(query.state.data);
+  let count = countRecordsInCache(payload.storage["ssm.qcache.v1"]);
+  if (count === 0) {
+    // R5: readBackupStorage() omits the query cache from the JSON when it
+    // exceeds 8,000,000 chars, so a large store with an empty outbox
+    // used to read as "no records" and was blocked. Count the persisted
+    // cache file directly as well — it is the same cache, just not
+    // embedded in this payload.
+    try {
+      count += countRecordsInCache(await readPersistedQueryCache());
+    } catch {
+      // Fall through with the count from the payload alone.
     }
-  } catch {
-    // A backup without a readable business cache is not safe to publish.
   }
   for (const key of ["ssm.outbox.v1", "ssm.writequeue.v1"]) {
     try {
@@ -380,7 +394,7 @@ function getBackupBusinessRecordCount(json: string): number {
 }
 
 export async function uploadBackupToGoogleDrive(json: string, filename: string): Promise<string> {
-  const recordCount = getBackupBusinessRecordCount(json);
+  const recordCount = await getBackupBusinessRecordCount(json);
   if (recordCount <= 0) {
     throw new Error("Google Drive backup blocked: this phone currently has no readable business records or pending transactions. Your existing Drive backups were left untouched.");
   }
@@ -414,12 +428,48 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   const uploadUrl = session.headers.get("Location");
   if (!uploadUrl) throw new Error("Google Drive did not return a resumable upload URL.");
 
-  const uploaded = await fetch(uploadUrl, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: json,
-  });
+  // Hardening: send the exact byte length and bound the upload with a
+  // 120 s timeout, so a stalled PUT cannot hang the backup forever.
+  // Byte length (not string length) matters for multi-byte characters.
+  let byteLength: number;
+  try {
+    byteLength = new TextEncoder().encode(json).length;
+  } catch {
+    byteLength = unescape(encodeURIComponent(json)).length;
+  }
+  const controller = new AbortController();
+  const uploadTimeout = setTimeout(() => {
+    try {
+      controller.abort();
+    } catch {}
+  }, 120_000);
+  let uploaded: Response;
+  try {
+    uploaded = await fetch(uploadUrl, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "Content-Length": String(byteLength) },
+      body: json,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(uploadTimeout);
+  }
   if (!uploaded.ok) {
+    // One status check before giving up: the PUT may have completed on
+    // Drive even though its response was lost. A 200 here means the
+    // file is already there — do not report a failure for it.
+    try {
+      const statusCheck = await fetch(uploadUrl, {
+        method: "PUT",
+        headers: { "Content-Range": `bytes */${byteLength}` },
+      });
+      if (statusCheck.ok) {
+        const recovered = await statusCheck.json().catch(() => null);
+        if (recovered?.id) return recovered.id as string;
+      }
+    } catch {
+      // Fall through to the original upload error below.
+    }
     const detail = await uploaded.text().catch(() => "");
     throw new Error(`Google Drive backup upload failed (${uploaded.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
   }
