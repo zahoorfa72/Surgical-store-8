@@ -1488,19 +1488,17 @@ export default function Sell() {
               <Text style={styles.creditHint}>This description will be printed on the receipt.</Text>
             </View>
 
-            {showSellProfitDiscount && ( 
-              <>
-            <View style={styles.discountRow}>
-              <Text style={styles.discountLabel}>Discount</Text>
-              <TextInput
-                testID="discount-input"
-                style={styles.discountInput}
-                keyboardType="numeric"
-                value={discount}
-                onChangeText={setDiscount}
-              />
-            </View>
-              </>
+            {(admin || showSellProfitDiscount) && (
+              <View style={styles.discountRow}>
+                <Text style={styles.discountLabel}>Discount</Text>
+                <TextInput
+                  testID="discount-input"
+                  style={styles.discountInput}
+                  keyboardType="numeric"
+                  value={discount}
+                  onChangeText={setDiscount}
+                />
+              </View>
             )}
 
             {customerId && previousBalance > 0 && (
@@ -1542,10 +1540,12 @@ export default function Sell() {
 
             <View style={styles.totalsCard}>
               <Row label="Subtotal" value={money(subtotal)} />
-              {showSellProfitDiscount && <>
+              {(admin || showSellProfitDiscount) && (
                 <Row label="Discount" value={"- " + money(discountNum)} />
+              )}
+              {showSellProfitDiscount && (
                 <Row label="Estimated profit" value={money(estimatedProfit)} />
-              </>}
+              )}
               <View style={styles.totalDivider} />
               <Row label={credit ? "New sale (on credit)" : "New sale total"} value={money(total)} bold />
               {customerCreditApplied > 0 && (
