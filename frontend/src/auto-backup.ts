@@ -38,8 +38,11 @@ function cacheBusinessRecordCount(raw: string | null): number {
   if (!raw) return 0;
   try {
     const cache = JSON.parse(raw);
+    // Count every query that holds data, whatever its fetch status: a query
+    // refetching after an invalidate, or erroring while keeping previous
+    // data, still holds readable business records.
     return (Array.isArray(cache?.queries) ? cache.queries : []).reduce(
-      (sum: number, query: any) => sum + (query?.state?.status === "success" ? countCachedRows(query.state.data) : 0),
+      (sum: number, query: any) => sum + (query?.state?.data !== undefined ? countCachedRows(query.state.data) : 0),
       0,
     );
   } catch {
@@ -166,6 +169,11 @@ async function writeAutoBackup() {
       await uploadBackupToGoogleDrive(json, `SurgicalStore-Auto-${stamp}.json`);
       driveUploaded = true;
       markAutomaticBackupCompleted();
+    } else {
+      // Do not silently skip: surface "not connected" so the Backup screen
+      // shows why no daily upload happened, instead of looking idle.
+      publishStatus("error", "Google Drive is not connected. Reconnect Google Drive to resume daily backups.");
+      driveDirty = true;
     }
   } catch (e) {
     // Local backup remains the source of truth if Drive is unavailable.
@@ -204,11 +212,13 @@ function resetDriveRetryDelay() {
   driveRetryDelayMs = DRIVE_RETRY_INITIAL_MS;
 }
 
-function armDriveRetryTimer() {
-  // Only retry while the app is in the foreground. When backgrounded,
-  // the AppState listener in startDailyAutoBackup() retries on return
-  // to active instead, so a timer here would just spin in the background.
-  if (driveTimer || driveUploading || AppState.currentState !== "active") return;
+function armDriveRetryTimer(options?: { allowBackground?: boolean }) {
+  // A timer armed in the background still fires when the app returns to
+  // the foreground; the upload itself re-checks AppState and re-arms if
+  // the app is still backgrounded, so a backgrounded attempt is never
+  // silently dropped. Without allowBackground, only arm while active.
+  if (driveTimer || driveUploading) return;
+  if (AppState.currentState !== "active" && !options?.allowBackground) return;
   const delay = driveRetryDelayMs;
   driveRetryDelayMs = nextDriveRetryDelayMs(driveRetryDelayMs);
   driveTimer = setTimeout(() => {
@@ -216,6 +226,19 @@ function armDriveRetryTimer() {
     void uploadLatestToDrive();
   }, delay);
 }
+
+/**
+ * Record a failed Drive upload from any caller (auto-upload, daily
+ * backup, or the manual "Backup now" button): mark changes pending,
+ * show the error on the Backup screen, and arm the retry timer so the
+ * upload retries on its own instead of waiting for another edit.
+ */
+export function noteDriveUploadFailed(error: unknown) {
+  driveDirty = true;
+  publishStatus("error", error instanceof Error ? error.message : String(error));
+  armDriveRetryTimer({ allowBackground: true });
+}
+
 const statusListeners = new Set<(status: AutoBackupStatus) => void>();
 
 function publishStatus(status: AutoBackupStatus, error?: string) {
@@ -267,8 +290,13 @@ export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupSt
 
 async function uploadLatestToDrive() {
   if (AppState.currentState !== "active") {
+    // Do not drop this attempt: the 7 s timer fired while the app was
+    // backgrounded. Keep the change pending and arm a retry timer, so
+    // the upload runs when the app is active again instead of waiting
+    // for another edit or an AppState change that may never come.
     driveDirty = true;
     publishStatus("pending");
+    armDriveRetryTimer({ allowBackground: true });
     return;
   }
   if (driveUploading) return;
@@ -301,8 +329,9 @@ async function uploadLatestToDrive() {
     // with backoff, without needing a new edit. Successful uploads
     // clear driveDirty above, so this is a no-op for them. If another
     // timer is already armed (e.g. the 1.2 s follow-up timer),
-    // armDriveRetryTimer() leaves it alone.
-    if (driveDirty) armDriveRetryTimer();
+    // armDriveRetryTimer() leaves it alone. Allow background arming so
+    // a failure that happens as the app backgrounds is not dropped.
+    if (driveDirty) armDriveRetryTimer({ allowBackground: true });
   }
 }
 
