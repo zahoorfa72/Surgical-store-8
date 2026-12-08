@@ -409,6 +409,12 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       await refreshPending();
       await queryClient.invalidateQueries();
       const synced = syncedSales.length + syncedPurchases.length + writeRes.synced;
+      if (synced > 0) {
+        // Queued sales/purchases just reached the server. Schedule a
+        // Drive backup directly instead of depending on the refetch
+        // changing cached data.
+        scheduleAutomaticGoogleDriveBackup(7000);
+      }
       if (synced > 0 || dropped > 0) {
         setSyncSummary({ sales: syncedSales, purchases: syncedPurchases, others: writeRes.synced, dropped });
       }
@@ -474,6 +480,22 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     if (isUp) {
       try {
         const sale = await apiRequest<Sale>("/sales", { method: "POST", body });
+        // The server sale must land in the local cache AND schedule a
+        // Drive backup right here. Previously this returned the server
+        // sale without touching the cache, so the auto-backup only fired
+        // if a later refetch happened to change cached data — and if
+        // the screen moved on or the refetch failed, no backup was ever
+        // scheduled. (apiRequest also schedules a backup for the write;
+        // putting the sale in the cache makes sure the snapshot taken
+        // 7 s later actually contains this sale.)
+        if (sale?.id) {
+          queryClient.setQueryData<Sale[]>(qk.sales, (old) => {
+            const rows = old ?? [];
+            return rows.some((row) => row.id === sale.id) ? rows : [sale, ...rows];
+          });
+          queryClient.setQueryData(qk.sale(sale.id), sale);
+        }
+        scheduleAutomaticGoogleDriveBackup(7000);
         return { sale, queued: false };
       } catch (e) {
         if (e instanceof ApiError) throw e; // real validation error -> surface
@@ -506,6 +528,17 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     if (isUp) {
       try {
         const purchase = await apiRequest<Purchase>("/purchases", { method: "POST", body });
+        // Same as createSale: the server purchase must land in the local
+        // cache and schedule a Drive backup directly, not depend on a
+        // later refetch changing cached data.
+        if (purchase?.id) {
+          queryClient.setQueryData<Purchase[]>(qk.purchases, (old) => {
+            const rows = old ?? [];
+            return rows.some((row) => row.id === purchase.id) ? rows : [purchase, ...rows];
+          });
+          queryClient.setQueryData(qk.purchase(purchase.id), purchase);
+        }
+        scheduleAutomaticGoogleDriveBackup(7000);
         return { purchase, queued: false };
       } catch (e) {
         if (e instanceof ApiError) throw e;

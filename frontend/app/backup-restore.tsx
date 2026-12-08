@@ -19,7 +19,7 @@ import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
 import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
 import { setConnectionMode } from "@/src/api";
-import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, AutoBackupStatus } from "@/src/auto-backup";
+import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, noteDriveUploadFailed, AutoBackupStatus } from "@/src/auto-backup";
 
 
 WebBrowser.maybeCompleteAuthSession();
@@ -250,7 +250,15 @@ export default function BackupRestore() {
       setLastAutoBackupAt(completedAt);
       setAutoBackupError(null);
       toast("Backup uploaded to Google Drive", "success");
-    } catch (e: any) { toast(e?.message || "Google Drive upload failed", "error"); }
+    } catch (e: any) {
+      // A failed manual backup used to be just a toast: no error status
+      // and no retry. Record the failure so the screen shows it and the
+      // auto-backup retry timer picks the upload up on its own.
+      noteDriveUploadFailed(e);
+      setAutoBackupStatus("error");
+      setAutoBackupError(e?.message || "Google Drive upload failed");
+      toast(e?.message || "Google Drive upload failed", "error");
+    }
     finally { setBusy(false); }
   };
 

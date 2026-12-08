@@ -2,7 +2,7 @@ import * as AuthSession from "expo-auth-session";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import { readPersistedQueryCache } from "@/src/cache-persistence";
-import { countRecordsInCache } from "@/src/drive-backup-policy";
+import { countRecordsInCache, countBusinessStorageKeys } from "@/src/drive-backup-policy";
 
 export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 const TOKEN_KEY = "ssm.google-drive.token.v2";
@@ -390,6 +390,15 @@ async function getBackupBusinessRecordCount(json: string): Promise<number> {
       if (Array.isArray(queued)) count += queued.length;
     } catch {}
   }
+  if (count === 0) {
+    // Last resort: the query cache may be missing, unreadable, or hold
+    // no data-bearing queries (e.g. right after an invalidate), while
+    // the phone still has business data saved in AsyncStorage. Count
+    // those stored business records so a real phone is never blocked
+    // as "no readable business records". A genuinely empty backup —
+    // only session/status keys — still counts 0 and stays blocked.
+    count += countBusinessStorageKeys(payload.storage);
+  }
   return count;
 }
 
@@ -457,11 +466,20 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   if (!uploaded.ok) {
     // One status check before giving up: the PUT may have completed on
     // Drive even though its response was lost. A 200 here means the
-    // file is already there — do not report a failure for it.
+    // file is already there — do not report a failure for it. The
+    // status query is a real Drive request: send the access token and
+    // an explicit zero Content-Length, as Google's resumable-upload
+    // status query requires; without them it cannot succeed.
     try {
+      const statusToken = await getAccessToken();
+      const statusHeaders: Record<string, string> = {
+        "Content-Range": `bytes */${byteLength}`,
+        "Content-Length": "0",
+      };
+      if (statusToken) statusHeaders.Authorization = `Bearer ${statusToken}`;
       const statusCheck = await fetch(uploadUrl, {
         method: "PUT",
-        headers: { "Content-Range": `bytes */${byteLength}` },
+        headers: statusHeaders,
       });
       if (statusCheck.ok) {
         const recovered = await statusCheck.json().catch(() => null);

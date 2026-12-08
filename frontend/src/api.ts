@@ -1593,6 +1593,13 @@ export async function flushWriteQueue(idMap: Record<string, string> = {}): Promi
     }
   }
   await setWriteQueue([]);
+  if (synced > 0) {
+    // A drained queue is a real change that reached the server. Persist
+    // the cache and schedule a Drive backup directly: previously this
+    // relied on a later refetch changing cached data, so a flushed
+    // offline sale could sit un-backed-up if the refetch never ran.
+    await persistLiveCache();
+  }
   await queryClient.invalidateQueries();
   return { synced, dropped };
 }
@@ -1700,6 +1707,14 @@ export async function apiRequest<T = any>(
 
   try {
     const result = await rawRequest<T>(path, { ...options, headers: expectedUpdatedAt ? { "x-expected-updated-at": expectedUpdatedAt } : undefined });
+    // Every successful online write must schedule a Drive backup.
+    // Previously only inventory-adjustments and stock-transfers did:
+    // a normal online sale, purchase, product, party, expense, payment
+    // or return returned here with no cache update and no backup
+    // scheduled, so the upload only happened if a later refetch
+    // happened to change the cached data. persistLiveCache() persists
+    // the live cache and schedules the debounced Drive snapshot.
+    let persistedAfterWrite = false;
     // Inventory adjustments must stay reversible in both online and offline
     // modes. PUT reverses the previous ledger row before applying its replacement;
     // DELETE removes the old ledger contribution and reverses the stock movement.
@@ -1709,6 +1724,7 @@ export async function apiRequest<T = any>(
     ) {
       applyOptimistic(method, path, options.body, method === "POST" ? "server" : "");
       await persistLiveCache();
+      persistedAfterWrite = true;
       if (method === "POST" && path === "/inventory-adjustments") {
         const row = (result as any)?.adjustment;
         if (row?.id && (row.adjustment_type === "lost_product" || row.adjustment_type === "profit_product")) {
@@ -1730,7 +1746,11 @@ export async function apiRequest<T = any>(
     if (method === "POST" && path === "/stock-transfers") {
       applyOptimistic(method, path, options.body, "server");
       await persistLiveCache();
+      persistedAfterWrite = true;
       await queryClient.invalidateQueries({ queryKey: ["products"] });
+    }
+    if (method !== "GET" && !persistedAfterWrite) {
+      await persistLiveCache();
     }
     await recordLocalAudit(method, path, 200, options.body);
     return result;
