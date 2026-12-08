@@ -98,3 +98,94 @@ test("record-count gate counts data-bearing queries and stored business data", (
     "cache record count must count any query holding data",
   );
 });
+
+test("expired Drive login is renewed silently, not just re-read (google-drive.ts)", () => {
+  const drive = read("frontend/src/google-drive.ts");
+  // The renewal must restore the saved native credential first:
+  // getTokens() alone on a fresh SDK instance throws after an app
+  // restart, which is why every login "expired" after an hour.
+  assert.ok(
+    drive.includes("signInSilently()"),
+    "renewal must restore the saved Google credential with signInSilently()",
+  );
+  assert.ok(
+    drive.includes("hasPreviousSignIn()"),
+    "renewal must check for a previous sign-in before restoring it",
+  );
+  // A forced refresh (after a 401) must drop the rejected token from
+  // the SDK cache first, or getTokens() hands the same token back.
+  assert.ok(
+    drive.includes("clearCachedAccessToken(options.oldAccessToken)"),
+    "forced refresh must clear the rejected token from the SDK cache",
+  );
+  // The old code reported "Connected" for an expired token whenever a
+  // Web Client ID existed, on the assumption renewal worked. That
+  // assumption must be gone: connection is only reported after a
+  // renewal actually returns a token.
+  assert.ok(
+    !drive.includes("return !!webClientId"),
+    "must not report Connected for an expired token just because a Web Client ID exists",
+  );
+  assert.ok(
+    drive.includes("checkGoogleDriveConnection"),
+    "a real connection check must exist",
+  );
+});
+
+test("Drive fetch tells network failures from login failures (google-drive.ts)", () => {
+  const drive = read("frontend/src/google-drive.ts");
+  assert.ok(
+    drive.includes("classifyDriveError(error)"),
+    "Drive errors must be classified before they are reported",
+  );
+  assert.ok(
+    drive.includes("driveNetworkErrorMessage()"),
+    "a network failure must report that Drive could not be reached",
+  );
+  // A missing Web Client ID must be reported as a setup problem, not
+  // as "login expired" — reconnecting cannot fix a missing setting.
+  assert.ok(
+    drive.includes("driveNotConfiguredMessage()"),
+    "a missing Web Client ID must report the setup problem",
+  );
+  // "login has expired" must only be thrown when no usable login
+  // remains after every silent renewal path was tried.
+  assert.ok(
+    drive.includes("driveLoginExpiredMessage()"),
+    "login-expired must use the shared message",
+  );
+});
+
+test("reconnect clears the stale login and proves the new one (backup-restore.tsx)", () => {
+  const screen = read("frontend/app/backup-restore.tsx");
+  const connect = screen.slice(screen.indexOf("const connectGoogleDrive = async"));
+  // A failed or cancelled reconnect must not leave the old expired
+  // token behind to fail the next upload as "login expired" again.
+  assert.ok(
+    connect.indexOf("clearGoogleDriveConnection()") <
+      connect.indexOf("connectGoogleDriveNative(id)"),
+    "reconnect must clear the stale login before signing in again",
+  );
+  // The new login must be proven with a real Drive call before the
+  // screen says "Connected".
+  assert.ok(
+    connect.includes("verifyGoogleDriveConnection()"),
+    "reconnect must verify the new login with a real Drive call",
+  );
+  assert.ok(
+    screen.includes("verifyGoogleDriveConnection"),
+    "verifyGoogleDriveConnection must be wired into the screen",
+  );
+});
+
+test("auto-backup reports the real Drive problem, not just 'waiting' (auto-backup.ts)", () => {
+  const auto = read("frontend/src/auto-backup.ts");
+  assert.ok(
+    auto.includes("checkGoogleDriveConnection()"),
+    "auto-backup gates must use the real connection check",
+  );
+  assert.ok(
+    auto.includes("driveCheck.problem"),
+    "auto-backup must surface the check's reason (expired / not set up / network)",
+  );
+});

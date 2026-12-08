@@ -12,6 +12,11 @@ import {
   shouldMarkDailyBackupComplete,
   countRecordsInCache,
   countBusinessStorageKeys,
+  classifyDriveError,
+  driveTokenState,
+  driveNetworkErrorMessage,
+  driveLoginExpiredMessage,
+  driveNotConfiguredMessage,
 } from "../src/drive-backup-policy.ts";
 
 test("retry backoff starts at 30s, doubles, and caps at 5 minutes", () => {
@@ -93,4 +98,72 @@ test("storage-keys fallback counts saved business data, not session keys", () =>
   assert.equal(countBusinessStorageKeys({ "ssm.qcache.v1": "{}" }), 0);
   // Empty values do not count.
   assert.equal(countBusinessStorageKeys({ "ssm.outbox.v1": "[]" }), 0);
+});
+
+test("Drive errors are classified: network is not login-expired", () => {
+  // The 09:25 screenshot: DNS failure reaching Google. That is a
+  // network failure — the login must be kept and the backup retried,
+  // never reported as "login has expired".
+  assert.equal(
+    classifyDriveError(
+      new Error(
+        'fetch failed: java.net.UnknownHostException: Unable to resolve host "www.googleapis.com": No address associated with hostname',
+      ),
+    ),
+    "network",
+  );
+  assert.equal(classifyDriveError(new Error("Network request failed")), "network");
+  assert.equal(classifyDriveError(new Error("fetch failed")), "network");
+  assert.equal(classifyDriveError(new Error("request timed out")), "network");
+  // The 11:39 screenshot: the login really was unusable.
+  assert.equal(
+    classifyDriveError(new Error("Google Drive login has expired. Reconnect Google Drive and try again.")),
+    "auth",
+  );
+  assert.equal(classifyDriveError(new Error("Google Drive rejected the saved login (401).")), "auth");
+  assert.equal(classifyDriveError(new Error("Request failed with status 401")), "auth");
+  // A missing build setting is neither: reconnecting cannot fix it.
+  assert.equal(
+    classifyDriveError(new Error("Google sign-in is not set up in this build — the Google Web Client ID is missing.")),
+    "config",
+  );
+  assert.equal(classifyDriveError(new Error("Google Drive upload session failed (500)")), "other");
+  assert.equal(classifyDriveError(new Error("something else broke")), "other");
+});
+
+test("Drive error messages say the right thing", () => {
+  // A network failure must say the login is still saved.
+  assert.match(driveNetworkErrorMessage(), /login is still saved/);
+  assert.match(driveNetworkErrorMessage(), /could not be reached/);
+  // An expired login must ask for a reconnect.
+  assert.match(driveLoginExpiredMessage(), /login has expired/);
+  assert.match(driveLoginExpiredMessage(), /Reconnect/);
+  // A missing Web Client ID must say so, not "login expired".
+  assert.match(driveNotConfiguredMessage(), /Web Client ID/);
+  assert.match(driveNotConfiguredMessage(), /not set up/);
+});
+
+test("Drive token state: fresh, expired-refreshable, expired-unrefreshable", () => {
+  const now = 1_800_000_000;
+  const fresh = { accessToken: "a", issuedAt: now - 100, expiresIn: 3600 };
+  const expired = { accessToken: "a", issuedAt: now - 7200, expiresIn: 3600 };
+  const expiredWithRefresh = { ...expired, refreshToken: "r" };
+  assert.equal(driveTokenState(fresh, now, "android", true), "fresh");
+  assert.equal(driveTokenState(expired, now, "android", true), "expired-refreshable");
+  // A stored refresh token (web OAuth flow) can always renew.
+  assert.equal(driveTokenState(expiredWithRefresh, now, "android", false), "expired-refreshable");
+  assert.equal(driveTokenState(expiredWithRefresh, now, "ios", false), "expired-refreshable");
+  // Expired on Android with no Web Client ID: the native SDK cannot
+  // renew it, so it is genuinely dead — this is the "reconnect does
+  // not help" case, and it must be reported as a setup problem.
+  assert.equal(driveTokenState(expired, now, "android", false), "expired-unrefreshable");
+  assert.equal(driveTokenState(expired, now, "ios", false), "expired-unrefreshable");
+  // No login at all.
+  assert.equal(driveTokenState(null, now, "android", true), "none");
+  assert.equal(driveTokenState({}, now, "android", true), "none");
+  // A token with no expiry recorded is treated as fresh (old behaviour).
+  assert.equal(
+    driveTokenState({ accessToken: "a" }, now, "android", false),
+    "fresh",
+  );
 });
