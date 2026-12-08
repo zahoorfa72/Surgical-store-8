@@ -188,6 +188,40 @@ export function isNetworkDriveError(error: unknown): boolean {
   return classifyDriveError(error) === "network";
 }
 
+/**
+ * The one user-facing message for ANY Drive failure, whatever threw it.
+ *
+ * PR #63 classified errors inside driveFetch(), but the resumable PUT
+ * (the actual file upload) is a raw fetch() outside driveFetch(), and
+ * publishStatus() stored raw exception text verbatim — so a transient
+ * DNS failure during the PUT surfaced in the Backup popup as
+ * "fetch failed: java.net.UnknownHostException: Unable to resolve
+ * host \"www.googleapis.com\"..." even on a build that contained PR #63.
+ * Every error that reaches the stored status must go through this
+ * function (publishStatus() is the choke point): a network failure is
+ * reported as "could not be reached" with the login kept, a config
+ * failure as "not set up", an auth failure as "login expired", and
+ * anything else keeps its own (already user-facing) message, minus a
+ * raw fetch/Java prefix, capped so a stack-ish string never lands in
+ * the popup.
+ */
+export function driveUserFacingError(error: unknown): string {
+  const kind = classifyDriveError(error);
+  if (kind === "network") return driveNetworkErrorMessage();
+  if (kind === "config") return driveNotConfiguredMessage();
+  if (kind === "auth") {
+    const message = String(error instanceof Error ? error.message : (error ?? ""));
+    if (/login has expired|rejected the saved login|still rejects/i.test(message)) {
+      return message.slice(0, 300);
+    }
+    return driveLoginExpiredMessage();
+  }
+  let message = String(error instanceof Error ? error.message : (error ?? "")).trim();
+  if (!message) return "Google Drive upload failed";
+  message = message.replace(/^fetch failed:\s*/i, "");
+  return message.slice(0, 300);
+}
+
 export type DriveTokenLike = {
   accessToken?: string;
   refreshToken?: string;

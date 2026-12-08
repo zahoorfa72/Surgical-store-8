@@ -770,7 +770,11 @@ function DriveBackupDot({ online }: { online: boolean }) {
       setStatus(value.status);
       setPendingChanges(value.pendingChanges);
       setBackupError(value.error);
-      if (value.status === "backed_up") setLastAt(value.at);
+      // Keep the last status-change time for every status, not just
+      // "backed_up": the popup shows when this error was recorded, so
+      // an old failure (e.g. 09:25) can never be mistaken for a fresh
+      // one after a rebuild.
+      if (value.at) setLastAt(value.at);
     };
     const unsubscribe = subscribeAutomaticBackupStatus(() => { void refresh(); });
     void refresh();
@@ -824,8 +828,13 @@ function DriveBackupDot({ online }: { online: boolean }) {
             <Text style={styles.statusModalText}>Status: {status.replace("_", " ")}</Text>
             <Text style={styles.statusModalText}>Unuploaded changes: {pendingChanges}</Text>
             <Text style={styles.statusModalText}>
-              Last successful backup: {lastAt ? new Date(lastAt).toLocaleString() : "Not recorded yet"}
+              Last successful backup: {status === "backed_up" && lastAt ? new Date(lastAt).toLocaleString() : "Not recorded yet"}
             </Text>
+            {status !== "backed_up" && lastAt && (
+              <Text style={styles.statusModalText}>
+                Last update: {new Date(lastAt).toLocaleString()}
+              </Text>
+            )}
             {!!backupError && <Text style={styles.statusModalError}>Backup error: {backupError}</Text>}
             {!online && status !== "backed_up" && (
               <Text style={styles.statusModalText}>The phone is offline. The backup will retry when internet returns.</Text>

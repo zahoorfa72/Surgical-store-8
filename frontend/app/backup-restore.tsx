@@ -18,9 +18,9 @@ import { makeStyles, useTheme } from "@/src/theme";
 import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
 import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, verifyGoogleDriveConnection, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
-import { classifyDriveError } from "@/src/drive-backup-policy";
+import { classifyDriveError, driveUserFacingError } from "@/src/drive-backup-policy";
 import { setConnectionMode } from "@/src/api";
-import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, noteDriveUploadFailed, AutoBackupStatus } from "@/src/auto-backup";
+import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, markDriveUploadStarted, noteDriveUploadFailed, AutoBackupStatus } from "@/src/auto-backup";
 
 
 WebBrowser.maybeCompleteAuthSession();
@@ -266,6 +266,11 @@ export default function BackupRestore() {
 
   const uploadCurrentBackupToDrive = async () => {
     setBusy(true);
+    // A fresh attempt starts: clear the old stored error so the popup
+    // never shows a stale failure (e.g. the 09:25 DNS error) while
+    // this upload is in flight.
+    markDriveUploadStarted();
+    setAutoBackupError(null);
     try {
       const json = await makeBackup();
       await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
@@ -282,8 +287,8 @@ export default function BackupRestore() {
       // auto-backup retry timer picks the upload up on its own.
       noteDriveUploadFailed(e);
       setAutoBackupStatus("error");
-      setAutoBackupError(e?.message || "Google Drive upload failed");
-      toast(e?.message || "Google Drive upload failed", "error");
+      setAutoBackupError(driveUserFacingError(e));
+      toast(driveUserFacingError(e), "error");
     }
     finally { setBusy(false); }
   };

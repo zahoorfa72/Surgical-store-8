@@ -641,6 +641,20 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
       body: json,
       signal: controller.signal,
     });
+  } catch (error) {
+    // The session-creation request goes through driveFetch(), whose
+    // errors are classified there — but this PUT is a raw fetch() to
+    // the resumable-session URL, outside driveFetch(). A transient
+    // DNS failure during the PUT used to escape verbatim as
+    // "fetch failed: java.net.UnknownHostException: Unable to resolve
+    // host www.googleapis.com..." and land in the Backup popup, even
+    // on builds containing PR #63. Classify it the same way: a
+    // network failure (including the 120 s abort) is "could not be
+    // reached", the login is kept, and the retry timer retries.
+    if (classifyDriveError(error) === "network") {
+      throw new Error(driveNetworkErrorMessage());
+    }
+    throw error;
   } finally {
     clearTimeout(uploadTimeout);
   }

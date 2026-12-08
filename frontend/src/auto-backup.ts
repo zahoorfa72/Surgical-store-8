@@ -12,6 +12,7 @@ import {
   DRIVE_RETRY_INITIAL_MS,
   nextDriveRetryDelayMs,
   shouldMarkDailyBackupComplete,
+  driveUserFacingError,
 } from "@/src/drive-backup-policy";
 
 const PREFIX = "ssm.";
@@ -249,8 +250,26 @@ const statusListeners = new Set<(status: AutoBackupStatus) => void>();
 
 function publishStatus(status: AutoBackupStatus, error?: string) {
   const at = new Date().toISOString();
-  void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount, error: error ?? null }));
+  // Single choke point for the stored error: never store a raw
+  // exception (e.g. a Java UnknownHostException from a fetch outside
+  // driveFetch) as the user-facing error. driveUserFacingError maps
+  // it to "could not be reached" / "not set up" / "login expired",
+  // and keeps informative messages (e.g. the record-count block).
+  const userError =
+    status === "error" ? driveUserFacingError(error ?? "Google Drive upload failed") : null;
+  void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount, error: userError }));
   statusListeners.forEach((listener) => listener(status));
+}
+
+/**
+ * A fresh upload attempt (e.g. manual "Backup now") has started: clear
+ * any stored error so the popup never shows an old failure while a new
+ * upload is in flight. Previously the manual path never published
+ * "uploading", so a stale error from hours earlier stayed on screen
+ * until the attempt finished.
+ */
+export function markDriveUploadStarted() {
+  publishStatus("uploading");
 }
 
 export function markAutomaticBackupCompleted() {
