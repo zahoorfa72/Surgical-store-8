@@ -189,3 +189,66 @@ test("auto-backup reports the real Drive problem, not just 'waiting' (auto-backu
     "auto-backup must surface the check's reason (expired / not set up / network)",
   );
 });
+
+test("resumable PUT classifies network errors instead of leaking the raw fetch error (google-drive.ts)", () => {
+  // The 09:25 screenshot showed the raw text in the popup:
+  // "fetch failed: java.net.UnknownHostException: Unable to resolve
+  // host www.googleapis.com". PR #63 classified errors inside
+  // driveFetch(), but the resumable PUT is a raw fetch() to the
+  // session URL outside driveFetch(), so a DNS failure during the
+  // actual upload escaped verbatim. The PUT must classify like
+  // safeRequest does.
+  const drive = read("frontend/src/google-drive.ts");
+  const putBlock = drive.slice(
+    drive.indexOf("uploaded = await fetch(uploadUrl"),
+    drive.indexOf("if (!uploaded.ok)"),
+  );
+  assert.match(
+    putBlock,
+    /classifyDriveError\(error\) === "network"/,
+    "resumable PUT catch must classify the error",
+  );
+  assert.ok(
+    putBlock.includes("driveNetworkErrorMessage()"),
+    "a network failure during the PUT must report that Drive could not be reached",
+  );
+});
+
+test("stored backup error is sanitised at the choke point, never raw (auto-backup.ts)", () => {
+  const auto = read("frontend/src/auto-backup.ts");
+  const publishFn = auto.slice(
+    auto.indexOf("function publishStatus"),
+    auto.indexOf("export function markAutomaticBackupCompleted"),
+  );
+  assert.ok(
+    publishFn.includes("driveUserFacingError"),
+    "publishStatus must sanitise the stored error so raw java.net text can never be stored",
+  );
+  // The manual path must clear a stale error when a fresh attempt starts.
+  assert.ok(
+    auto.includes("export function markDriveUploadStarted"),
+    "a markDriveUploadStarted helper must exist",
+  );
+  const screen = read("frontend/app/backup-restore.tsx");
+  const manual = screen.slice(screen.indexOf("const uploadCurrentBackupToDrive"));
+  assert.ok(
+    manual.includes("markDriveUploadStarted()"),
+    "manual Backup now must clear the old error before starting",
+  );
+  assert.ok(
+    manual.includes("driveUserFacingError(e)"),
+    "manual Backup now must show the sanitised error, not e.message",
+  );
+});
+
+test("Drive popup shows when the stored error was recorded (offline.tsx)", () => {
+  // Without a time, a stored 09:25 error looks current forever after
+  // a rebuild. The popup must show the last status-change time.
+  const offline = read("frontend/src/offline.tsx");
+  const dotBlock = offline.slice(offline.indexOf("function DriveBackupDot"));
+  assert.match(dotBlock, /Last update:/, "Drive popup must show a last-update time");
+  assert.ok(
+    dotBlock.includes("if (value.at) setLastAt(value.at)"),
+    "the last-update time must be kept for error/pending/uploading, not only backed_up",
+  );
+});

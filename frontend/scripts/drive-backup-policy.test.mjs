@@ -17,6 +17,7 @@ import {
   driveNetworkErrorMessage,
   driveLoginExpiredMessage,
   driveNotConfiguredMessage,
+  driveUserFacingError,
 } from "../src/drive-backup-policy.ts";
 
 test("retry backoff starts at 30s, doubles, and caps at 5 minutes", () => {
@@ -166,4 +167,54 @@ test("Drive token state: fresh, expired-refreshable, expired-unrefreshable", () 
     driveTokenState({ accessToken: "a" }, now, "android", false),
     "fresh",
   );
+});
+
+test("driveUserFacingError: a raw DNS failure never reaches the popup verbatim", () => {
+  // The exact 09:25 screenshot text. Before the fix this raw Java
+  // exception was stored in AsyncStorage and shown in the Drive popup
+  // even on builds containing PR #63, because the resumable PUT is a
+  // raw fetch() outside driveFetch().
+  const raw = new Error(
+    'fetch failed: java.net.UnknownHostException: Unable to resolve host "www.googleapis.com": No address associated with hostname',
+  );
+  const message = driveUserFacingError(raw);
+  assert.match(message, /could not be reached/);
+  assert.match(message, /login is still saved/);
+  assert.doesNotMatch(message, /UnknownHostException/);
+  assert.doesNotMatch(message, /googleapis\.com/);
+  // A plain string error (publishStatus receives e.message) behaves the same.
+  assert.equal(
+    driveUserFacingError('fetch failed: java.net.UnknownHostException: Unable to resolve host "www.googleapis.com"'),
+    driveNetworkErrorMessage(),
+  );
+  assert.equal(driveUserFacingError(new Error("Network request failed")), driveNetworkErrorMessage());
+  assert.equal(driveUserFacingError(new Error("request timed out")), driveNetworkErrorMessage());
+});
+
+test("driveUserFacingError: auth/config/other messages keep their meaning", () => {
+  // A genuinely expired login still asks for a reconnect.
+  assert.equal(
+    driveUserFacingError(new Error("Google Drive login has expired. Reconnect Google Drive and try again.")),
+    driveLoginExpiredMessage(),
+  );
+  assert.match(
+    driveUserFacingError(new Error("Google Drive rejected the saved login (401).")),
+    /rejected the saved login/,
+  );
+  // A missing build setting is reported as setup, not login expired.
+  assert.equal(
+    driveUserFacingError(new Error("Google sign-in is not set up in this build — the Google Web Client ID is missing.")),
+    driveNotConfiguredMessage(),
+  );
+  // Informative non-network messages are preserved (minus a raw fetch prefix).
+  assert.match(
+    driveUserFacingError(new Error("Google Drive backup blocked: this phone currently has no readable business records.")),
+    /no readable business records/,
+  );
+  assert.equal(
+    driveUserFacingError(new Error("something else broke")),
+    "something else broke",
+  );
+  assert.equal(driveUserFacingError(null), "Google Drive upload failed");
+  assert.equal(driveUserFacingError(undefined), "Google Drive upload failed");
 });
