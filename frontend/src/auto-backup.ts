@@ -4,7 +4,7 @@ import { AppState } from "react-native";
 import NetInfo from "@react-native-community/netinfo";
 import { storage } from "@/src/utils/storage";
 import * as FileSystem from "expo-file-system/legacy";
-import { hasGoogleDriveConnection, uploadBackupToGoogleDrive } from "@/src/google-drive";
+import { checkGoogleDriveConnection, uploadBackupToGoogleDrive } from "@/src/google-drive";
 import { queryClient } from "@/src/query-client";
 import { readPersistedQueryCache, writePersistedQueryCache, safeGetItem } from "@/src/cache-persistence";
 import { collectPhotosForBackup } from "@/src/photo-storage";
@@ -165,14 +165,20 @@ async function writeAutoBackup() {
   // 60 s daily interval, not wait until tomorrow.
   let driveUploaded = false;
   try {
-    if (await hasGoogleDriveConnection()) {
+    const driveCheck = await checkGoogleDriveConnection();
+    if (driveCheck.connected) {
       await uploadBackupToGoogleDrive(json, `SurgicalStore-Auto-${stamp}.json`);
       driveUploaded = true;
       markAutomaticBackupCompleted();
     } else {
-      // Do not silently skip: surface "not connected" so the Backup screen
-      // shows why no daily upload happened, instead of looking idle.
-      publishStatus("error", "Google Drive is not connected. Reconnect Google Drive to resume daily backups.");
+      // Show the real reason (expired login / not set up / network)
+      // instead of looking idle. A plain "not connected" (never
+      // connected) keeps the original message.
+      publishStatus(
+        "error",
+        driveCheck.problem ??
+          "Google Drive is not connected. Reconnect Google Drive to resume daily backups.",
+      );
       driveDirty = true;
     }
   } catch (e) {
@@ -304,7 +310,16 @@ async function uploadLatestToDrive() {
   const revisionAtStart = driveRevision;
   publishStatus("uploading");
   try {
-    if (!(await hasGoogleDriveConnection())) { driveDirty = true; publishStatus("pending"); return; }
+    const driveCheck = await checkGoogleDriveConnection();
+    if (!driveCheck.connected) {
+      driveDirty = true;
+      // A real problem (expired login, missing setup, network) is an
+      // error the user can act on; simply never having connected Drive
+      // is just "waiting".
+      if (driveCheck.problem) publishStatus("error", driveCheck.problem);
+      else publishStatus("pending");
+      return;
+    }
     const json = await buildBackupJson();
     await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
     if (driveRevision !== revisionAtStart) {

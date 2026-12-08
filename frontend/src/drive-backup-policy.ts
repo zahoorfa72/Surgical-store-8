@@ -108,3 +108,123 @@ export function countBusinessStorageKeys(storage: Record<string, string> | null 
   }
   return count;
 }
+
+// ---------------------------------------------------------------------------
+// Drive login / renewal rules (login-expired fix).
+//
+// What the phone screenshots showed (2026-12-08, 44 changes pending, no
+// successful backup ever recorded):
+//   - "fetch failed: java.net.UnknownHostException: Unable to resolve
+//     host www.googleapis.com" — the phone could not reach Google at all.
+//     That is a NETWORK failure, not a login failure.
+//   - "Google Drive login has expired. Reconnect Google Drive and try
+//     again." — the saved login really was unusable, and reconnecting
+//     did not fix it, because reconnecting only saves another 1-hour
+//     access token with no refresh token, and the renewal path never
+//     restored the native sign-in session (signInSilently was never
+//     called), so the next renewal attempt failed the same way.
+// A network failure must never be reported as "login expired" and must
+// never clear the saved login; an expired login must only be reported
+// after every silent renewal path has actually been tried.
+// ---------------------------------------------------------------------------
+
+export type DriveErrorKind = "network" | "auth" | "config" | "other";
+
+/** User-facing message for a Drive network failure. The login is kept. */
+export function driveNetworkErrorMessage(): string {
+  return "Google Drive could not be reached. Check your connection and try again — your Google login is still saved, and the backup will retry when the connection is back.";
+}
+
+/** User-facing message for a Drive login that cannot be renewed. */
+export function driveLoginExpiredMessage(): string {
+  return "Google Drive login has expired. Reconnect Google Drive and try again.";
+}
+
+/**
+ * User-facing message when Drive sign-in cannot work in this build at
+ * all: the Web Client ID the native sign-in needs to renew the login is
+ * missing. Saying "login expired" here would send the user around in
+ * circles — reconnecting cannot fix a missing build setting.
+ */
+export function driveNotConfiguredMessage(): string {
+  return "Google sign-in is not set up in this build — the Google Web Client ID is missing. Add the Web Client ID from the same Google Cloud project as the Android client, rebuild the app, then reconnect Google Drive.";
+}
+
+/**
+ * Classify a Drive failure by its message, so callers can tell a
+ * transient network failure (retry, keep the login) from an auth
+ * failure (renew once, then ask the user to reconnect) and from a
+ * build-config failure (reconnecting cannot help).
+ */
+export function classifyDriveError(error: unknown): DriveErrorKind {
+  const message = String(
+    error instanceof Error ? error.message : (error ?? ""),
+  ).toLowerCase();
+  if (
+    /web client id|client id is not|oauth client|project mismatch|missing.*google.*client|google sign-in is not set up/.test(
+      message,
+    )
+  ) {
+    return "config";
+  }
+  if (
+    /unknownhostexception|unable to resolve host|no address associated with hostname|fetch failed|network request failed|network error|enotfound|econnrefused|econnreset|etimedout|timed out|timeout|abort|dns|socket hang up|connection (was )?reset|offline|no internet/.test(
+      message,
+    )
+  ) {
+    return "network";
+  }
+  if (
+    /401|unauthorized|login has expired|login expired|rejected the saved login|still rejects|invalid_grant|invalid_token|token.*expired|token.*revoked|sign-in required|no saved credential/.test(
+      message,
+    )
+  ) {
+    return "auth";
+  }
+  return "other";
+}
+
+export function isNetworkDriveError(error: unknown): boolean {
+  return classifyDriveError(error) === "network";
+}
+
+export type DriveTokenLike = {
+  accessToken?: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  issuedAt?: number;
+};
+
+export type DriveTokenState =
+  | "none"
+  | "fresh"
+  | "expired-refreshable"
+  | "expired-unrefreshable";
+
+/**
+ * State of a saved Drive login, without touching the network or the
+ * native sign-in SDK.
+ * - "fresh": the access token is still within its lifetime.
+ * - "expired-refreshable": the token is expired, but a silent renewal
+ *   path exists — a stored refresh token (web OAuth flow), or, on
+ *   Android, a Web Client ID that lets the native SDK restore the
+ *   saved Google credential and issue a fresh token.
+ * - "expired-unrefreshable": expired and no renewal path exists, so
+ *   the user really does have to reconnect.
+ * - "none": no usable login is saved at all.
+ */
+export function driveTokenState(
+  token: DriveTokenLike | null | undefined,
+  nowSeconds: number,
+  platform: string,
+  hasWebClientId: boolean,
+): DriveTokenState {
+  if (!token || (!token.accessToken && !token.refreshToken)) return "none";
+  const issuedAt = Number(token.issuedAt ?? 0);
+  const expiresIn = Number(token.expiresIn ?? 0);
+  const freshUntil = issuedAt + Math.max(0, expiresIn - 300);
+  if (!expiresIn || nowSeconds < freshUntil) return "fresh";
+  if (token.refreshToken) return "expired-refreshable";
+  if (platform === "android" && hasWebClientId) return "expired-refreshable";
+  return "expired-unrefreshable";
+}

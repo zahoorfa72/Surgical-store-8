@@ -17,7 +17,8 @@ import { useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
-import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
+import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, verifyGoogleDriveConnection, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
+import { classifyDriveError } from "@/src/drive-backup-policy";
 import { setConnectionMode } from "@/src/api";
 import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, noteDriveUploadFailed, AutoBackupStatus } from "@/src/auto-backup";
 
@@ -184,48 +185,73 @@ export default function BackupRestore() {
       await setGoogleDriveClientId(id);
       setClientId(id);
 
+      // Reconnect from a clean slate: drop the old (expired) login and
+      // its cached folder first. A cancelled or failed sign-in must not
+      // leave a stale token behind that the next upload reports as
+      // "login has expired" again. The Drive folder is re-discovered
+      // by name on the next successful upload.
+      await clearGoogleDriveConnection();
+
       if (Platform.OS === "android") {
         await connectGoogleDriveNative(id);
-        setDriveConnected(true);
-        scheduleAutomaticGoogleDriveBackup(500);
-        toast("Google Drive connected.", "success");
-        return;
+      } else {
+        const redirectUri = googleDriveRedirectUri();
+        const discovery = {
+          authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+        };
+        const request = await AuthSession.loadAsync(
+          {
+            clientId: id,
+            responseType: AuthSession.ResponseType.Code,
+            scopes: [GOOGLE_DRIVE_SCOPE],
+            redirectUri,
+            usePKCE: true,
+            extraParams: { access_type: "offline", prompt: "consent" },
+          },
+          discovery,
+        );
+        const result = await request.promptAsync(discovery);
+        if (result.type !== "success") {
+          toast("Google Drive sign-in was cancelled or not completed.", "error");
+          return;
+        }
+        const code = result.params?.code;
+        if (!code || !request.codeVerifier) throw new Error("Google authorization did not return a valid code.");
+        const token = await AuthSession.exchangeCodeAsync(
+          { clientId: id, code, redirectUri, extraParams: { code_verifier: request.codeVerifier } },
+          discovery,
+        );
+        await saveGoogleDriveToken({
+          accessToken: token.accessToken,
+          refreshToken: token.refreshToken ?? undefined,
+          expiresIn: token.expiresIn,
+          issuedAt: token.issuedAt,
+          tokenType: token.tokenType,
+        });
       }
 
-      const redirectUri = googleDriveRedirectUri();
-      const discovery = {
-        authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
-        tokenEndpoint: "https://oauth2.googleapis.com/token",
-      };
-      const request = await AuthSession.loadAsync(
-        {
-          clientId: id,
-          responseType: AuthSession.ResponseType.Code,
-          scopes: [GOOGLE_DRIVE_SCOPE],
-          redirectUri,
-          usePKCE: true,
-          extraParams: { access_type: "offline", prompt: "consent" },
-        },
-        discovery,
-      );
-      const result = await request.promptAsync(discovery);
-      if (result.type !== "success") {
-        toast("Google Drive sign-in was cancelled or not completed.", "error");
-        return;
+      // Prove the new login actually works before saying "Connected".
+      // The old flow saved the token and reported success without ever
+      // calling Drive, so a login that could not upload still looked
+      // fine until the first backup failed — an hour later, when the
+      // 1-hour token expired and renewal failed.
+      try {
+        await verifyGoogleDriveConnection();
+      } catch (error) {
+        if (classifyDriveError(error) === "network") {
+          // The login may be fine — Drive just could not be reached
+          // right now. Keep it; the backup retry will upload later.
+          setDriveConnected(true);
+          scheduleAutomaticGoogleDriveBackup(500);
+          toast("Google Drive connected, but Drive could not be reached right now. The backup will retry when the connection is back.", "success");
+          return;
+        }
+        // The login itself is no good — do not keep it, or the next
+        // upload will fail with "login has expired" again.
+        await clearGoogleDriveConnection();
+        throw error;
       }
-      const code = result.params?.code;
-      if (!code || !request.codeVerifier) throw new Error("Google authorization did not return a valid code.");
-      const token = await AuthSession.exchangeCodeAsync(
-        { clientId: id, code, redirectUri, extraParams: { code_verifier: request.codeVerifier } },
-        discovery,
-      );
-      await saveGoogleDriveToken({
-        accessToken: token.accessToken,
-        refreshToken: token.refreshToken ?? undefined,
-        expiresIn: token.expiresIn,
-        issuedAt: token.issuedAt,
-        tokenType: token.tokenType,
-      });
       setDriveConnected(true);
       scheduleAutomaticGoogleDriveBackup(500);
       toast("Google Drive connected.", "success");
