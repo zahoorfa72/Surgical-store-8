@@ -76,13 +76,22 @@ test("manual Backup now records a failure and arms a retry", () => {
 });
 
 test("resumable-upload status check sends an Authorization header", () => {
-  const drive = read("frontend/src/google-drive.ts");
-  const check = drive.slice(drive.indexOf("One status check before giving up"));
+  // The status query now lives in the chunked uploader
+  // (frontend/src/drive-resumable-upload.ts): it is a real Drive
+  // request, so it must send the access token and an explicit zero
+  // Content-Length, as Google's resumable-upload status query
+  // requires; without them it cannot succeed.
+  const upload = read("frontend/src/drive-resumable-upload.ts");
+  const check = upload.slice(upload.indexOf("export async function queryResumableStatus"));
   assert.ok(
-    check.includes('statusHeaders.Authorization = `Bearer ${statusToken}`'),
+    check.includes('Authorization: `Bearer ${token}`'),
     "status check must include the access token",
   );
   assert.ok(check.includes('"Content-Length": "0"'), "status check must send Content-Length: 0");
+  assert.ok(
+    check.includes('"Content-Range": `bytes */${total}`'),
+    "status check must query with an empty byte range",
+  );
 });
 
 test("record-count gate counts data-bearing queries and stored business data", () => {
@@ -190,27 +199,30 @@ test("auto-backup reports the real Drive problem, not just 'waiting' (auto-backu
   );
 });
 
-test("resumable PUT classifies network errors instead of leaking the raw fetch error (google-drive.ts)", () => {
+test("chunked upload classifies network errors instead of leaking the raw fetch error", () => {
   // The 09:25 screenshot showed the raw text in the popup:
   // "fetch failed: java.net.UnknownHostException: Unable to resolve
   // host www.googleapis.com". PR #63 classified errors inside
-  // driveFetch(), but the resumable PUT is a raw fetch() to the
-  // session URL outside driveFetch(), so a DNS failure during the
-  // actual upload escaped verbatim. The PUT must classify like
-  // safeRequest does.
+  // driveFetch(), PR #64 classified the single-shot PUT, and now
+  // the upload goes in chunks — a network failure during a chunk
+  // must still be reported as "could not be reached", never raw.
+  // The uploader re-throws the raw error and google-drive.ts maps
+  // it at the upload boundary, where publishStatus() sanitises it.
   const drive = read("frontend/src/google-drive.ts");
-  const putBlock = drive.slice(
-    drive.indexOf("uploaded = await fetch(uploadUrl"),
-    drive.indexOf("if (!uploaded.ok)"),
-  );
+  const uploadFn = drive.slice(drive.indexOf("export async function uploadBackupToGoogleDrive"));
   assert.match(
-    putBlock,
+    uploadFn,
     /classifyDriveError\(error\) === "network"/,
-    "resumable PUT catch must classify the error",
+    "uploadBackupToGoogleDrive must classify the chunked upload error",
   );
   assert.ok(
-    putBlock.includes("driveNetworkErrorMessage()"),
-    "a network failure during the PUT must report that Drive could not be reached",
+    uploadFn.includes("driveNetworkErrorMessage()"),
+    "a network failure during the chunked upload must report that Drive could not be reached",
+  );
+  const upload = read("frontend/src/drive-resumable-upload.ts");
+  assert.ok(
+    upload.includes("queryResumableStatus(fetchImpl, uploadUrl, total, getToken)"),
+    "a dropped chunk must ask Drive what it already has before retrying",
   );
 });
 
@@ -250,5 +262,44 @@ test("Drive popup shows when the stored error was recorded (offline.tsx)", () =>
   assert.ok(
     dotBlock.includes("if (value.at) setLastAt(value.at)"),
     "the last-update time must be kept for error/pending/uploading, not only backed_up",
+  );
+});
+
+test("backup uploads in chunks with resume, never one PUT with a whole-file timeout (google-drive.ts)", () => {
+  // 2026-12-10: "uploading then says not upload retry". The old code
+  // sent the whole JSON in one PUT with a 120 s abort; the JSON embeds
+  // every receipt photo as base64, so on a slow connection it took
+  // longer than 120 s, was aborted, and the retry restarted from byte
+  // 0 — a backup needing more than 120 s could never finish. A 308
+  // from the status check was also treated as a failure and the
+  // session thrown away. The upload must go in chunks with resume.
+  const drive = read("frontend/src/google-drive.ts");
+  assert.ok(
+    drive.includes("uploadResumableBytes("),
+    "uploadBackupToGoogleDrive must use the chunked resumable uploader",
+  );
+  assert.ok(
+    !drive.includes("120_000"),
+    "there must be no whole-upload 120 s abort left: a slow upload must not be killed at 120 s",
+  );
+  assert.ok(
+    drive.includes('"X-Upload-Content-Length"'),
+    "session creation must declare the total size up front",
+  );
+  // A dead session (404) must get ONE fresh session and one more try,
+  // not fail the backup outright.
+  assert.match(
+    drive,
+    /session-dead[\s\S]{0,400}sessionAttempt === 0/s,
+    "a dead session must be retried once with a fresh session",
+  );
+  // The folder check must not drop the cached folder id on a thrown
+  // (network/auth) error — that created a duplicate "Surgical Store
+  // Backups" folder on every flaky attempt.
+  const folderFn = drive.slice(drive.indexOf("async function getOrCreateBackupFolder"));
+  assert.match(
+    folderFn,
+    /catch \{\s*return cached;\s*\}/,
+    "a failed folder check must keep the cached folder id, not delete it",
   );
 });

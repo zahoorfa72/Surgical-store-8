@@ -11,6 +11,10 @@ import {
   driveLoginExpiredMessage,
   driveNotConfiguredMessage,
 } from "@/src/drive-backup-policy";
+import {
+  uploadResumableBytes,
+  ResumableUploadError,
+} from "@/src/drive-resumable-upload";
 
 export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
 const TOKEN_KEY = "ssm.google-drive.token.v2";
@@ -501,14 +505,25 @@ async function findExistingBackupFolder(): Promise<string | null> {
 async function getOrCreateBackupFolder(): Promise<string> {
   const cached = await SecureStore.getItemAsync(FOLDER_KEY);
   if (cached) {
+    // Only a Drive response that positively shows the folder is gone
+    // or wrong may drop the cached folder id. A thrown error (network
+    // failure, expired login) means the check could not run at all:
+    // deleting the id then would make the next step create a duplicate
+    // "Surgical Store Backups" folder, and the upload would fail
+    // anyway. Keep the cached id and let the upload itself report the
+    // real problem (driveFetch classifies it).
+    let checkResponded = false;
     try {
       const check = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cached)}?fields=id,name,mimeType,trashed`);
+      checkResponded = true;
       if (check.ok) {
         const data = await check.json();
         if (data?.id && data?.mimeType === "application/vnd.google-apps.folder" && !data?.trashed) return cached;
       }
-    } catch {}
-    await SecureStore.deleteItemAsync(FOLDER_KEY);
+    } catch {
+      return cached;
+    }
+    if (checkResponded) await SecureStore.deleteItemAsync(FOLDER_KEY);
   }
 
   // App data can be cleared while the Google Drive folder remains. Discover
@@ -600,95 +615,77 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
     parents: [folderId],
   };
 
-  const session = await driveFetch(
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json; charset=UTF-8",
-        "X-Upload-Content-Type": "application/json",
-      },
-      body: JSON.stringify(metadata),
-    },
-  );
-  if (!session.ok) {
-    const detail = await session.text().catch(() => "");
-    throw new Error(`Google Drive upload session failed (${session.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
-  }
-  const uploadUrl = session.headers.get("Location");
-  if (!uploadUrl) throw new Error("Google Drive did not return a resumable upload URL.");
-
-  // Hardening: send the exact byte length and bound the upload with a
-  // 120 s timeout, so a stalled PUT cannot hang the backup forever.
   // Byte length (not string length) matters for multi-byte characters.
   let byteLength: number;
+  let bytes: Uint8Array;
   try {
-    byteLength = new TextEncoder().encode(json).length;
+    bytes = new TextEncoder().encode(json);
+    byteLength = bytes.length;
   } catch {
     byteLength = unescape(encodeURIComponent(json)).length;
+    bytes = new TextEncoder().encode(json);
   }
-  const controller = new AbortController();
-  const uploadTimeout = setTimeout(() => {
-    try {
-      controller.abort();
-    } catch {}
-  }, 120_000);
-  let uploaded: Response;
-  try {
-    uploaded = await fetch(uploadUrl, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", "Content-Length": String(byteLength) },
-      body: json,
-      signal: controller.signal,
-    });
-  } catch (error) {
-    // The session-creation request goes through driveFetch(), whose
-    // errors are classified there — but this PUT is a raw fetch() to
-    // the resumable-session URL, outside driveFetch(). A transient
-    // DNS failure during the PUT used to escape verbatim as
-    // "fetch failed: java.net.UnknownHostException: Unable to resolve
-    // host www.googleapis.com..." and land in the Backup popup, even
-    // on builds containing PR #63. Classify it the same way: a
-    // network failure (including the 120 s abort) is "could not be
-    // reached", the login is kept, and the retry timer retries.
-    if (classifyDriveError(error) === "network") {
-      throw new Error(driveNetworkErrorMessage());
+
+  // One resumable session, then the file goes up in 1 MiB chunks, each
+  // with its own 60 s timeout, resuming from the server-confirmed
+  // offset after any dropped chunk. There is deliberately NO whole-
+  // upload timeout any more: the old single-shot PUT with a 120 s
+  // abort meant a backup that needs longer than 120 s on a slow
+  // connection could never finish — every retry aborted at 120 s and
+  // restarted from byte 0 ("uploading, then not uploaded, retry").
+  const createSession = async (): Promise<string> => {
+    const session = await driveFetch(
+      "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json; charset=UTF-8",
+          "X-Upload-Content-Type": "application/json",
+          "X-Upload-Content-Length": String(byteLength),
+        },
+        body: JSON.stringify(metadata),
+      },
+    );
+    if (!session.ok) {
+      const detail = await session.text().catch(() => "");
+      throw new Error(`Google Drive upload session failed (${session.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
     }
-    throw error;
-  } finally {
-    clearTimeout(uploadTimeout);
-  }
-  if (!uploaded.ok) {
-    // One status check before giving up: the PUT may have completed on
-    // Drive even though its response was lost. A 200 here means the
-    // file is already there — do not report a failure for it. The
-    // status query is a real Drive request: send the access token and
-    // an explicit zero Content-Length, as Google's resumable-upload
-    // status query requires; without them it cannot succeed.
+    const uploadUrl = session.headers.get("Location");
+    if (!uploadUrl) throw new Error("Google Drive did not return a resumable upload URL.");
+    return uploadUrl;
+  };
+
+  for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt += 1) {
+    const uploadUrl = await createSession();
     try {
-      const statusToken = await getAccessToken();
-      const statusHeaders: Record<string, string> = {
-        "Content-Range": `bytes */${byteLength}`,
-        "Content-Length": "0",
-      };
-      if (statusToken) statusHeaders.Authorization = `Bearer ${statusToken}`;
-      const statusCheck = await fetch(uploadUrl, {
-        method: "PUT",
-        headers: statusHeaders,
+      return await uploadResumableBytes({
+        uploadUrl,
+        bytes,
+        fetchImpl: fetch as never,
+        getToken: (force?: boolean) => getAccessToken(force),
       });
-      if (statusCheck.ok) {
-        const recovered = await statusCheck.json().catch(() => null);
-        if (recovered?.id) return recovered.id as string;
+    } catch (error) {
+      // The session itself expired (404 on the status query): the
+      // session URL is dead, so one fresh session and one more try.
+      // Any other failure (network, auth, fatal) is reported as-is —
+      // the caller's retry timer retries it later with a new session.
+      if (
+        error instanceof ResumableUploadError &&
+        error.code === "session-dead" &&
+        sessionAttempt === 0
+      ) {
+        continue;
       }
-    } catch {
-      // Fall through to the original upload error below.
+      if (error instanceof ResumableUploadError && error.code === "auth") {
+        throw new Error(driveLoginExpiredMessage());
+      }
+      if (classifyDriveError(error) === "network") {
+        throw new Error(driveNetworkErrorMessage());
+      }
+      throw error;
     }
-    const detail = await uploaded.text().catch(() => "");
-    throw new Error(`Google Drive backup upload failed (${uploaded.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
   }
-  const result = await uploaded.json();
-  if (!result?.id) throw new Error("Google Drive did not confirm the backup upload.");
-  return result.id as string;
+  throw new Error("Google Drive backup upload failed. Please retry the backup.");
 }
 
 export async function listGoogleDriveBackups(): Promise<Array<{ id: string; name: string; createdTime?: string; size?: string }>> {
