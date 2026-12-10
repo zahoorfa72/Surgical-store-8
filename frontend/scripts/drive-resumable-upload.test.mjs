@@ -20,6 +20,7 @@ import {
   DRIVE_UPLOAD_CHUNK_BYTES,
   DRIVE_UPLOAD_CHUNK_TIMEOUT_MS,
   DRIVE_UPLOAD_MAX_CHUNK_ATTEMPTS,
+  isNetworkLikeError,
   resumableChunkRange,
   parseResumeOffset,
   uploadResumableBytes,
@@ -87,7 +88,14 @@ function makeDriveServer(options = {}) {
       throw new Error('fetch failed: java.net.UnknownHostException: Unable to resolve host "www.googleapis.com"');
     }
     const body = init.body;
-    const chunkBytes = new Uint8Array(await body.arrayBuffer());
+    // Chunk bodies are raw bytes (an ArrayBuffer). Accept a Blob or a
+    // string too, so the fake server stays honest about what it got.
+    let chunkBytes;
+    if (body instanceof ArrayBuffer) chunkBytes = new Uint8Array(body);
+    else if (ArrayBuffer.isView(body)) chunkBytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    else if (body && typeof body.arrayBuffer === "function") chunkBytes = new Uint8Array(await body.arrayBuffer());
+    else if (typeof body === "string") chunkBytes = new TextEncoder().encode(body);
+    else throw new Error(`fake Drive server got an unsupported chunk body: ${typeof body}`);
     received.set(chunkBytes, start);
     confirmed = Math.max(confirmed, end + 1);
     if (confirmed >= TOTAL) return okResponse(FILE_ID);
@@ -242,4 +250,115 @@ test("status query returns the file id when the upload already completed", async
   const status = await queryResumableStatus(server.fetchImpl, "https://upload.example/session", TOTAL, async () => server.token);
   assert.equal(status.complete, true);
   assert.equal(status.fileId, FILE_ID);
+});
+
+test("chunk bodies are raw ArrayBuffer bytes, never a Blob (2026-12-10 phone failure)", async () => {
+  // Regression for the 2026-12-10 report: "Google Drive upload
+  // stalled: the server confirmed no new bytes", 35 unuploaded
+  // changes, never one successful backup. The chunk body was
+  // `new Blob([bytes.slice(...)])`, and React Native's Blob polyfill
+  // rejects construction from bytes — so on the phone no chunk PUT
+  // was ever sent and the stall message hid the real cause.
+  const RealBlob = globalThis.Blob;
+  // React Native's Blob: throws for ArrayBuffer / ArrayBufferView parts.
+  globalThis.Blob = class RNBlob {
+    constructor(parts) {
+      for (const part of parts ?? []) {
+        if (part instanceof ArrayBuffer || ArrayBuffer.isView(part)) {
+          throw new Error("Creating blobs from 'ArrayBuffer' and 'ArrayBufferView' are not supported");
+        }
+      }
+    }
+  };
+  try {
+    const server = makeDriveServer();
+    let sawArrayBufferBody = false;
+    const watchingFetch = async (url, init) => {
+      if (init.body instanceof ArrayBuffer) sawArrayBufferBody = true;
+      assert.ok(!(init.body instanceof RealBlob), "chunk body must not be a Blob");
+      return server.fetchImpl(url, init);
+    };
+    const id = await uploadResumableBytes({
+      uploadUrl: "https://upload.example/session",
+      bytes: bytesOf(TOTAL),
+      fetchImpl: watchingFetch,
+      getToken: async () => server.token,
+      sleepImpl: async () => {},
+    });
+    assert.equal(id, FILE_ID);
+    assert.equal(server.confirmed, TOTAL);
+    assert.ok(sawArrayBufferBody, "at least one chunk must be sent as raw ArrayBuffer bytes");
+    // The bytes the server received must be exactly the backup bytes.
+    assert.deepEqual(server.received, bytesOf(TOTAL));
+  } finally {
+    globalThis.Blob = RealBlob;
+  }
+});
+
+test("a non-network chunk error surfaces with its own message, not as 'stalled'", async () => {
+  // The old code treated every throw in the chunk try/catch as a
+  // dropped chunk, so a body-construction error became the stall
+  // message after the status query reported 0 bytes.
+  assert.equal(isNetworkLikeError(new Error("fetch failed: java.net.UnknownHostException: Unable to resolve host \"www.googleapis.com\"")), true);
+  assert.equal(isNetworkLikeError(Object.assign(new Error("Network request failed"), { name: "TypeError" })), true);
+  assert.equal(isNetworkLikeError(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })), true);
+  assert.equal(isNetworkLikeError(new Error("Creating blobs from 'ArrayBuffer' and 'ArrayBufferView' are not supported")), false);
+  assert.equal(isNetworkLikeError(new TypeError("Cannot read properties of undefined")), false);
+
+  const fetchImpl = async (url, init) => {
+    const cr = init.headers?.["Content-Range"] ?? "";
+    if (cr.startsWith("bytes */")) {
+      return { status: 308, ok: false, headers: headers({}), text: async () => "", json: async () => ({}) };
+    }
+    throw new Error("Creating blobs from 'ArrayBuffer' and 'ArrayBufferView' are not supported");
+  };
+  await assert.rejects(
+    () =>
+      uploadResumableBytes({
+        uploadUrl: "https://upload.example/session",
+        bytes: bytesOf(100),
+        fetchImpl,
+        getToken: async () => "token-1",
+        sleepImpl: async () => {},
+      }),
+    (error) => {
+      assert.ok(error instanceof ResumableUploadError);
+      assert.match(error.message, /Creating blobs from 'ArrayBuffer'/);
+      assert.doesNotMatch(error.message, /stalled: the server confirmed no new bytes/);
+      assert.match(error.message, /byte 0 of 100/);
+      return true;
+    },
+  );
+});
+
+test("a genuine stall names the byte offset and the attempts", async () => {
+  // Fake Drive answers every chunk PUT with 308 and no Range header
+  // (nothing received) and every status query the same way: after 3
+  // no-progress attempts the upload must fail — but the message must
+  // say where it stopped, so the popup tells the truth.
+  const fetchImpl = async (url, init) => ({
+    status: 308,
+    ok: false,
+    headers: headers({}),
+    text: async () => "",
+    json: async () => ({}),
+  });
+  await assert.rejects(
+    () =>
+      uploadResumableBytes({
+        uploadUrl: "https://upload.example/session",
+        bytes: bytesOf(100),
+        fetchImpl,
+        getToken: async () => "token-1",
+        sleepImpl: async () => {},
+      }),
+    (error) => {
+      assert.ok(error instanceof ResumableUploadError);
+      assert.match(error.message, /stalled: the server confirmed no new bytes/);
+      assert.match(error.message, /byte 0 of 100/);
+      assert.match(error.message, /3 attempts/);
+      assert.match(error.message, /no Range header/);
+      return true;
+    },
+  );
 });

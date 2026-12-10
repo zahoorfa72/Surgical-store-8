@@ -31,6 +31,24 @@
 // A 401 refreshes the token once and retries the chunk. A 404 on the
 // status query means the session is dead; the caller creates a fresh
 // session and retries once.
+//
+// 2026-12-10, "Google Drive upload stalled: the server confirmed no new
+// bytes" (35 unuploaded changes, last update 9:14:26 AM, never one
+// successful backup): the chunk body above was `new Blob([bytes.slice
+// (...)])` — and React Native's built-in Blob polyfill REJECTS that.
+// It throws "Creating blobs from 'ArrayBuffer' and 'ArrayBufferView'
+// ... not supported" (Expo SDK 56/57 made this the live path: the
+// global fetch is now expo/fetch, but Blob is still React Native's
+// polyfill, and expo/fetch's own Response.blob() throws the same way
+// on SDK 57 / RN 0.86 — the exact versions this app runs). So on the
+// phone NO chunk PUT was ever sent: the throw happened inside the
+// chunk try/catch, was misread as a network failure, the status query
+// correctly reported 0 bytes, and after 3 rounds the code threw the
+// stall message — hiding the real cause and reporting 0 bytes as if
+// the server were at fault. The fix: send the chunk as raw bytes
+// (an ArrayBuffer), which expo/fetch accepts and does not re-type,
+// and never construct a Blob in this module. Non-network errors are
+// also no longer swallowed into the stall message (see below).
 
 export const DRIVE_UPLOAD_CHUNK_BYTES = 1_048_576; // 1 MiB = 4 x 256 KiB
 export const DRIVE_UPLOAD_CHUNK_TIMEOUT_MS = 60_000; // per chunk, not per file
@@ -129,6 +147,38 @@ export function classifyResumableResponse(
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * True for errors that mean "the request never completed": a dropped
+ * connection, a DNS failure, a timeout/abort. Anything else thrown
+ * while sending a chunk (a programming error, a Blob-construction
+ * error, a bad argument) is NOT a network failure: it must surface
+ * with its own message instead of being re-labelled "stalled" after
+ * the status query reports 0 bytes. React Native's fetch throws
+ * TypeError("Network request failed") for a dropped connection, and
+ * the old single-PUT code saw "fetch failed: java.net
+ * .UnknownHostException ..." — both match below.
+ */
+export function isNetworkLikeError(error: unknown): boolean {
+  if (error instanceof Error && error.name === "AbortError") return true;
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return /network|fetch failed|failed to fetch|timeout|timed out|abort|econn|enotfound|eai_again|unknown host|socket hang up|connection/i.test(
+    message,
+  );
+}
+
+/** Stall error that names where the upload stopped and why. */
+function stalledError(
+  offset: number,
+  total: number,
+  attempts: number,
+  detail: string,
+): ResumableUploadError {
+  return new ResumableUploadError(
+    "failed",
+    `Google Drive upload stalled: the server confirmed no new bytes after ${attempts} attempts at byte ${offset} of ${total} (${detail}).`,
+  );
 }
 
 function fetchWithTimeout(
@@ -256,12 +306,12 @@ export async function uploadResumableBytes(options: {
   // offset) would re-send the same chunk forever, because the
   // per-chunk attempt counter resets each outer round.
   let noProgressRounds = 0;
-  const noteProgress = (nextOffset: number) => {
+  const noteProgress = (nextOffset: number, detail: string) => {
     if (nextOffset > offset) {
       offset = nextOffset;
       noProgressRounds = 0;
     } else if (++noProgressRounds >= maxChunkAttempts) {
-      throw new ResumableUploadError("failed", "Google Drive upload stalled: the server confirmed no new bytes.");
+      throw stalledError(offset, total, noProgressRounds, detail);
     }
   };
   while (offset < total) {
@@ -282,7 +332,16 @@ export async function uploadResumableBytes(options: {
               "Content-Length": String(chunk.contentLength),
               Authorization: `Bearer ${token}`,
             },
-            body: new Blob([bytes.slice(chunk.start, chunk.end)]),
+            // Raw bytes as an ArrayBuffer — NOT a Blob. React Native's
+            // Blob polyfill throws when built from bytes ("Creating
+            // blobs from 'ArrayBuffer' and 'ArrayBufferView' ... not
+            // supported"), which used to kill every chunk PUT before
+            // it was sent and surface as the "stalled: no new bytes"
+            // error. expo/fetch sends an ArrayBuffer body as-is and
+            // keeps our Content-Type header (it only re-types Blob
+            // bodies). bytes.slice() copies, so .buffer holds exactly
+            // this chunk's bytes.
+            body: bytes.slice(chunk.start, chunk.end).buffer,
           },
           chunkTimeoutMs,
         );
@@ -295,12 +354,21 @@ export async function uploadResumableBytes(options: {
           throw new ResumableUploadError("failed", "Google Drive did not confirm the backup upload.");
         }
         if (res.status === 308) {
-          const next = parseResumeOffset(res.headers.get("Range"), total);
+          const rangeHeader = res.headers.get("Range");
+          const next = parseResumeOffset(rangeHeader, total);
           if (next <= chunk.start) {
             // Server confirmed nothing new. Re-send this chunk unless
-            // the per-chunk attempts are spent.
+            // the per-chunk attempts are spent. A 308 with no Range
+            // header on the FIRST chunk is expected when nothing has
+            // arrived yet — it is only a stall after repeated
+            // no-progress attempts, never on the first one.
             if (chunkAttempts >= maxChunkAttempts) {
-              throw new ResumableUploadError("failed", "Google Drive upload stalled: the server confirmed no new bytes.");
+              throw stalledError(
+                chunk.start,
+                total,
+                chunkAttempts,
+                `chunk PUT answered 308${rangeHeader ? `, Range: ${rangeHeader}` : ", no Range header"}`,
+              );
             }
             await sleepImpl(1000 * chunkAttempts);
             continue;
@@ -329,7 +397,7 @@ export async function uploadResumableBytes(options: {
           // then continue from there instead of restarting the file.
           const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken);
           if (confirmed.complete && confirmed.fileId) return confirmed.fileId;
-          noteProgress(confirmed.offset);
+          noteProgress(confirmed.offset, `status check after HTTP ${res.status} confirmed byte ${confirmed.offset}`);
           chunkSettled = true;
           continue;
         }
@@ -341,6 +409,21 @@ export async function uploadResumableBytes(options: {
         );
       } catch (error) {
         if (error instanceof ResumableUploadError) throw error;
+        // A failure that is NOT a network failure (a programming
+        // error, a body-construction error, a bad argument) must
+        // surface with its own message. The old code treated every
+        // throw here as a dropped chunk: the status query then
+        // reported 0 bytes and, after 3 rounds, the stall message
+        // replaced the real cause — which is how a Blob-construction
+        // throw on the phone became "the server confirmed no new
+        // bytes" even though no bytes had ever been sent.
+        if (!isNetworkLikeError(error)) {
+          const message = error instanceof Error ? error.message : String(error ?? "unknown error");
+          throw new ResumableUploadError(
+            "failed",
+            `Google Drive backup upload failed at byte ${offset} of ${total} (chunk ${chunk.start}-${chunk.end - 1}): ${message.slice(0, 200)}`,
+          );
+        }
         // Network failure / abort (incl. the per-chunk timeout): ask
         // Drive what it already received and resume from there. If
         // the status query itself cannot reach Drive, retry this
@@ -350,7 +433,7 @@ export async function uploadResumableBytes(options: {
         try {
           const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken);
           if (confirmed.complete && confirmed.fileId) return confirmed.fileId;
-          noteProgress(confirmed.offset);
+          noteProgress(confirmed.offset, `status check after a network failure confirmed byte ${confirmed.offset}`);
           chunkSettled = true;
         } catch (statusError) {
           if (statusError instanceof ResumableUploadError) throw statusError;
