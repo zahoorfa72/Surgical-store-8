@@ -221,7 +221,7 @@ test("chunked upload classifies network errors instead of leaking the raw fetch 
   );
   const upload = read("frontend/src/drive-resumable-upload.ts");
   assert.ok(
-    upload.includes("queryResumableStatus(fetchImpl, uploadUrl, total, getToken)"),
+    upload.includes("queryResumableStatus(fetchImpl, uploadUrl, total, getToken, attemptController.signal)"),
     "a dropped chunk must ask Drive what it already has before retrying",
   );
 });
@@ -263,6 +263,122 @@ test("Drive popup shows when the stored error was recorded (offline.tsx)", () =>
     dotBlock.includes("if (value.at) setLastAt(value.at)"),
     "the last-update time must be kept for error/pending/uploading, not only backed_up",
   );
+});
+
+test("stuck-pending watchdog: a hung upload is cleared and retried, never stranded (auto-backup.ts)", () => {
+  // 2026-12-10: "Drive backup pending · 18 change(s)", Status:
+  // pending, Last update 7:32:53 PM, no error. One hung fetch (the
+  // folder check / session creation / token renewal had NO timeout)
+  // left driveUploading true forever, and every later attempt
+  // early-returned on `if (driveUploading) return;` — including the
+  // Retry button and the AppState/NetInfo recovery paths.
+  const auto = read("frontend/src/auto-backup.ts");
+  // The watchdog exists and uses the 10-minute attempt deadline.
+  assert.ok(auto.includes("export function resetStaleUpload"), "a resetStaleUpload watchdog must exist");
+  assert.match(
+    auto,
+    /now - uploadStartedAt <= DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS/,
+    "the watchdog must compare the attempt age against the deadline",
+  );
+  assert.ok(
+    auto.includes("uploadStartedAt = Date.now()"),
+    "the attempt start time must be recorded when an upload starts",
+  );
+  // Clearing a stale attempt must publish a timeout error and arm a retry.
+  const watchdog = auto.slice(auto.indexOf("export function resetStaleUpload"));
+  assert.ok(watchdog.includes('publishStatus(\n    "error"'), "the watchdog must publish a timeout error");
+  assert.match(watchdog, /armDriveRetryTimer\(\{ allowBackground: true \}\)/, "the watchdog must arm a retry");
+  // A late-settling hung attempt must not clear a newer attempt's flag.
+  assert.ok(auto.includes("uploadAttemptId"), "attempts must carry an id so a late finally cannot clobber a new attempt");
+  assert.match(
+    auto,
+    /if \(uploadAttemptId === myAttempt\) \{\s*driveUploading = false;/s,
+    "the upload finally must only clear the flag for its own attempt",
+  );
+  // The watchdog must be called from every path that can hit the
+  // stranded flag: the upload early-return, the retry timer armer,
+  // the AppState/NetInfo recovery path, and a periodic check.
+  const uploadFn = auto.slice(auto.indexOf("async function uploadLatestToDrive"));
+  assert.ok(uploadFn.includes("if (!resetStaleUpload()) return;"), "the upload early-return must clear a stale attempt first");
+  assert.ok(auto.includes("resetStaleUpload();\n  // A timer armed"), "armDriveRetryTimer must clear a stale flag before deciding");
+  assert.ok(auto.includes("const watchdogTimer = setInterval"), "a periodic watchdog must run while changes are pending");
+  assert.match(auto, /setInterval\(\(\) => \{\s*if \(driveDirty\) resetStaleUpload\(\);\s*\}, 60_000\)/s, "the watchdog must check every 60 s");
+  assert.ok(auto.includes("clearInterval(watchdogTimer)"), "the watchdog timer must be cleared on cleanup");
+});
+
+test("Retry backup always forces a fresh attempt when anything is pending (auto-backup.ts)", () => {
+  // The old retry did nothing unless the in-memory driveDirty flag
+  // was true — and that flag is restored asynchronously at module
+  // load, so tapping Retry right after launch could no-op.
+  const auto = read("frontend/src/auto-backup.ts");
+  const retryFn = auto.slice(auto.indexOf("export function retryAutomaticGoogleDriveBackup"));
+  assert.ok(!retryFn.includes("if (driveDirty) scheduleAutomaticGoogleDriveBackup"), "retry must not no-op on a false in-memory dirty flag");
+  assert.ok(retryFn.includes("resetStaleUpload()"), "retry must clear a stale in-flight flag first");
+  assert.ok(retryFn.includes("AsyncStorage.getItem(CHANGE_COUNT_KEY)"), "retry must re-read the persisted pending count");
+  assert.ok(retryFn.includes("void uploadLatestToDrive()"), "retry must call the upload directly, not the 7 s debounce");
+  // But reconnecting with nothing pending must not upload a duplicate.
+  assert.ok(retryFn.includes('if (!driveDirty && !driveUploading) return;'), "retry with nothing pending must still do nothing");
+});
+
+test("a new change must not overwrite 'uploading' with 'pending' (auto-backup.ts)", () => {
+  const auto = read("frontend/src/auto-backup.ts");
+  const scheduleFn = auto.slice(auto.indexOf("export function scheduleAutomaticGoogleDriveBackup"));
+  assert.match(
+    scheduleFn,
+    /if \(!driveUploading\) publishStatus\("pending"\)/,
+    "schedule must not publish pending while an upload is in flight",
+  );
+});
+
+test("last successful backup survives later changes (auto-backup.ts, offline.tsx)", () => {
+  // The old popup only showed the success time while status was
+  // "backed_up", so it read "Not recorded yet" the moment a new
+  // change arrived — even if a backup had succeeded an hour earlier.
+  const auto = read("frontend/src/auto-backup.ts");
+  assert.ok(auto.includes('const LAST_SUCCESS_KEY = "ssm.last-drive-backup-at"'), "the success time must have a stored key");
+  assert.ok(auto.includes("lastSuccessfulAt"), "the status record must carry the last success time");
+  assert.match(auto, /publishStatus\("backed_up"\)/, "a success must publish backed_up");
+  const completed = auto.slice(auto.indexOf("export function markAutomaticBackupCompleted"));
+  assert.ok(completed.includes("AsyncStorage.setItem(LAST_SUCCESS_KEY, lastSuccessfulAt)"), "completing a backup must persist the success time");
+  const status = auto.slice(auto.indexOf("export async function getAutomaticBackupStatus"));
+  assert.ok(status.includes("lastSuccessfulAt"), "getAutomaticBackupStatus must return the last success time");
+  assert.ok(status.includes("uploadStale"), "getAutomaticBackupStatus must report whether the in-flight upload is stale");
+  const offline = read("frontend/src/offline.tsx");
+  const dotBlock = offline.slice(offline.indexOf("function DriveBackupDot"));
+  assert.match(
+    dotBlock,
+    /Last successful backup: \{lastSuccessfulAt \?/,
+    "the popup must show the stored success time whenever one exists, not only when backed_up",
+  );
+  // Retry stays enabled for a stale upload, disabled only for a fresh one.
+  assert.ok(dotBlock.includes("(status === \"uploading\" && !uploadStale)"), "the Retry button must stay enabled for a stale upload");
+});
+
+test("Drive calls and token renewal are time-boxed, never hung forever (google-drive.ts)", () => {
+  // driveFetch (folder check / create, session creation) and the
+  // native token renewal had no timeout at all — one hung call
+  // stranded the whole backup with no error and no retry.
+  const drive = read("frontend/src/google-drive.ts");
+  assert.ok(drive.includes("DRIVE_FETCH_TIMEOUT_MS"), "Drive calls must have a timeout constant");
+  assert.match(drive, /fetch\(url, \{ \.\.\.init, headers, signal: fetchController\.signal \}\)/, "driveFetch must abort its fetch on timeout");
+  assert.ok(drive.includes("withTimeout("), "token renewal must race against a timeout");
+  assert.match(drive, /withTimeout\(\s*refreshNativeAccessToken\(/s, "native token renewal must be time-boxed");
+  assert.match(drive, /withTimeout(?:<[^>]+>)?\(\s*AuthSession\.refreshAsync\(/s, "OAuth refresh must be time-boxed");
+});
+
+test("backup JSON is compact, not pretty-printed (auto-backup.ts)", () => {
+  // Pretty-printing roughly doubles the upload size; on H+ every byte
+  // is minutes. Restore parses either form; backup_version is unchanged.
+  const auto = read("frontend/src/auto-backup.ts");
+  assert.ok(!auto.includes("}, null, 2)"), "no backup JSON must be pretty-printed");
+  assert.ok(auto.includes('backup_version:3') || auto.includes("backup_version: 3"), "backup_version must be unchanged");
+});
+
+test("a chunk Drive never confirms is reported as not accepted (drive-resumable-upload.ts)", () => {
+  const upload = read("frontend/src/drive-resumable-upload.ts");
+  assert.ok(upload.includes("did not accept the backup chunk"), "a 308 with no Range three times must surface as chunk-not-accepted, not a generic stall");
+  assert.ok(upload.includes("DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS"), "the uploader must have an attempt-level deadline");
+  assert.match(upload, /attemptTimeoutMs = DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS/, "the attempt deadline must default to 10 minutes");
 });
 
 test("backup uploads in chunks with resume, never one PUT with a whole-file timeout (google-drive.ts)", () => {

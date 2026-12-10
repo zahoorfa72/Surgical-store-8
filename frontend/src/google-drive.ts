@@ -17,6 +17,13 @@ import {
 } from "@/src/drive-resumable-upload";
 
 export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file";
+// Every Drive REST call gets this long to answer: the folder check,
+// folder create, and session creation used to hang forever on a flaky
+// connection, stranding the upload with no error and no retry.
+export const DRIVE_FETCH_TIMEOUT_MS = 30_000;
+// Same bound for a native token renewal / OAuth refresh: a hung
+// Google Sign-In SDK call must fail as a network error, never hang.
+export const DRIVE_TOKEN_TIMEOUT_MS = 30_000;
 const TOKEN_KEY = "ssm.google-drive.token.v2";
 const FOLDER_KEY = "ssm.google-drive.folder.v2";
 const BACKUP_NAME_PREFIX = "SurgicalStore-";
@@ -90,6 +97,30 @@ async function getNativeGoogleSignIn() {
     throw new Error("Native Google Drive sign-in is only used on Android.");
   }
   return import("@react-native-google-signin/google-signin");
+}
+
+/**
+ * Race a promise against a timeout. The native Google Sign-In SDK and
+ * the OAuth refresh have no timeout of their own: on a flaky connection
+ * they can hang forever, and the upload that waits on them hangs too.
+ * A timeout rejects with a "timed out" error, which classifyDriveError
+ * treats as a network failure — so the caller reports "could not be
+ * reached" and retries, instead of sitting at "pending" forever. The
+ * underlying call is not cancelled (there is no cancel API for it);
+ * only the wait is bounded.
+ */
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export async function connectGoogleDriveNative(webClientId: string): Promise<void> {
@@ -355,9 +386,13 @@ async function getAccessToken(forceRefresh = false): Promise<string | null> {
       if (!token.refreshToken) throw new Error(driveNotConfiguredMessage());
     } else {
       try {
-        const refreshed = await refreshNativeAccessToken(
-          webClientId,
-          forceRefresh ? { force: true, oldAccessToken: token.accessToken } : undefined,
+        const refreshed = await withTimeout(
+          refreshNativeAccessToken(
+            webClientId,
+            forceRefresh ? { force: true, oldAccessToken: token.accessToken } : undefined,
+          ),
+          DRIVE_TOKEN_TIMEOUT_MS,
+          "Google Drive login renewal",
         );
         if (refreshed) return refreshed;
       } catch (error) {
@@ -378,13 +413,27 @@ async function getAccessToken(forceRefresh = false): Promise<string | null> {
   if (!clientId) return null;
 
   try {
-    const refreshed = await AuthSession.refreshAsync(
-      {
-        clientId,
-        refreshToken: token.refreshToken,
-        scopes: [GOOGLE_DRIVE_SCOPE],
-      },
-      discovery,
+    // Explicit type argument: with the real expo-auth-session types
+    // this is TokenResponse; the annotation also keeps `refreshed`
+    // typed when the module cannot be resolved (an `any` argument
+    // would otherwise infer T as unknown).
+    const refreshed = await withTimeout<{
+      accessToken: string;
+      refreshToken?: string;
+      expiresIn?: number;
+      issuedAt?: number;
+      tokenType?: string;
+    }>(
+      AuthSession.refreshAsync(
+        {
+          clientId,
+          refreshToken: token.refreshToken,
+          scopes: [GOOGLE_DRIVE_SCOPE],
+        },
+        discovery,
+      ),
+      DRIVE_TOKEN_TIMEOUT_MS,
+      "Google Drive login refresh",
     );
     const next: GoogleDriveToken = {
       accessToken: refreshed.accessToken,
@@ -415,10 +464,24 @@ async function driveFetch(url: string, init: RequestInit = {}): Promise<Response
     throw new Error(driveLoginExpiredMessage());
   }
 
+  // 2026-12-10: this fetch had NO timeout at all. The folder check,
+  // folder create, and session creation could hang indefinitely on a
+  // flaky H+ connection — and the upload waiting on them never settled,
+  // so its finally never ran, the in-flight flag stayed true forever,
+  // and every later attempt (and the retry button) silently did
+  // nothing. A 30 s abort turns a hung Drive call into a network
+  // error the caller can report and retry.
+  const fetchController = new AbortController();
+  const fetchTimer = setTimeout(() => {
+    try {
+      fetchController.abort();
+    } catch {}
+  }, DRIVE_FETCH_TIMEOUT_MS);
+
   const request = (token: string) => {
     const headers = new Headers(init.headers);
     headers.set("Authorization", `Bearer ${token}`);
-    return fetch(url, { ...init, headers });
+    return fetch(url, { ...init, headers, signal: fetchController.signal });
   };
 
   // A fetch that throws (DNS failure, no route to Google, connection
@@ -438,8 +501,9 @@ async function driveFetch(url: string, init: RequestInit = {}): Promise<Response
     }
   };
 
-  let response = await safeRequest(accessToken);
-  if (response.status !== 401) return response;
+  try {
+    let response = await safeRequest(accessToken);
+    if (response.status !== 401) return response;
 
   // Google may revoke/expire an access token before the locally stored
   // expiry time. Force the native SDK / OAuth refresh once, then retry the
@@ -467,6 +531,9 @@ async function driveFetch(url: string, init: RequestInit = {}): Promise<Response
     throw new Error("Google Drive still rejects the refreshed login (401). Disconnect and reconnect Google Drive, then retry. Existing Drive backups have not been changed.");
   }
   return response;
+  } finally {
+    clearTimeout(fetchTimer);
+  }
 }
 
 /**
@@ -626,9 +693,10 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
     bytes = new TextEncoder().encode(json);
   }
 
-  // One resumable session, then the file goes up in 1 MiB chunks, each
-  // with its own 60 s timeout, resuming from the server-confirmed
-  // offset after any dropped chunk. There is deliberately NO whole-
+  // One resumable session, then the file goes up in 256 KiB chunks,
+  // each with its own 120 s timeout, resuming from the server-confirmed
+  // offset after any dropped chunk, with a 10-minute wall-clock
+  // deadline for the whole attempt. There is deliberately NO whole-
   // upload timeout any more: the old single-shot PUT with a 120 s
   // abort meant a backup that needs longer than 120 s on a slow
   // connection could never finish — every retry aborted at 120 s and

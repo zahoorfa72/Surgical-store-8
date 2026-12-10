@@ -25,12 +25,24 @@
 //     each with Content-Range; a dropped chunk is resumed from the
 //     last confirmed byte. Sessions stay valid for about a week.
 //
-// This module uploads in 1 MiB chunks (4 x 256 KiB), each with its own
-// 60 s timeout (not one timeout for the whole file), and resumes from
-// the server-confirmed offset after any dropped chunk, 308, or 5xx.
-// A 401 refreshes the token once and retries the chunk. A 404 on the
-// status query means the session is dead; the caller creates a fresh
-// session and retries once.
+// This module uploads in 256 KiB chunks (Google's minimum multiple),
+// each with its own 120 s timeout (not one timeout for the whole file),
+// and resumes from the server-confirmed offset after any dropped
+// chunk, 308, or 5xx. A 401 refreshes the token once and retries the
+// chunk. A 404 on the status query means the session is dead; the
+// caller creates a fresh session and retries once.
+//
+// 2026-12-10, "Drive backup pending · 18 change(s)", Status: pending,
+// Last update 7:32:53 PM, never one recorded success: the 1 MiB / 60 s
+// chunks above were too big for H+ (100-400 Kbps = 12-50 KB/s, so one
+// 1 MiB chunk needs 20-85 s and any dip past 60 s aborted it, then the
+// retry re-sent the same chunk and aborted again). Worse, nothing
+// except the chunk PUTs had any timeout at all — a hung folder check,
+// session creation, or token renewal could strand the upload forever
+// with no error and no retry (see auto-backup.ts watchdog). This
+// module now also has a 10-minute wall-clock deadline for one whole
+// upload attempt, sharing an AbortController with the in-flight chunk
+// fetch so a hung native request is actually cancelled.
 //
 // 2026-12-10, "Google Drive upload stalled: the server confirmed no new
 // bytes" (35 unuploaded changes, last update 9:14:26 AM, never one
@@ -50,10 +62,15 @@
 // and never construct a Blob in this module. Non-network errors are
 // also no longer swallowed into the stall message (see below).
 
-export const DRIVE_UPLOAD_CHUNK_BYTES = 1_048_576; // 1 MiB = 4 x 256 KiB
-export const DRIVE_UPLOAD_CHUNK_TIMEOUT_MS = 60_000; // per chunk, not per file
+export const DRIVE_UPLOAD_CHUNK_BYTES = 262_144; // 256 KiB = Google's minimum multiple
+export const DRIVE_UPLOAD_CHUNK_TIMEOUT_MS = 120_000; // per chunk, not per file
 export const DRIVE_UPLOAD_MAX_CHUNK_ATTEMPTS = 3;
 export const DRIVE_UPLOAD_STATUS_TIMEOUT_MS = 30_000;
+// Wall-clock deadline for one whole upload attempt. A hung native
+// request must never strand the upload forever: after this the attempt
+// fails with a network-classified timeout and the caller's retry timer
+// retries it with a fresh session.
+export const DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS = 600_000; // 10 minutes
 
 export type ResumableUploadErrorCode = "session-dead" | "auth" | "failed";
 
@@ -186,6 +203,12 @@ function fetchWithTimeout(
   url: string,
   init: Parameters<ResumableFetch>[1],
   timeoutMs: number,
+  // AbortSignal for the whole upload attempt (see
+  // DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS): aborting it cancels the
+  // in-flight chunk fetch instead of only rejecting the race, so a
+  // hung native request is actually cancelled. Do not rely on fetch
+  // honoring the signal alone — the caller also races the promise.
+  externalSignal?: AbortSignal | null,
 ): Promise<MinimalUploadResponse> {
   const controller = new AbortController();
   const timer = setTimeout(() => {
@@ -193,8 +216,18 @@ function fetchWithTimeout(
       controller.abort();
     } catch {}
   }, timeoutMs);
+  const onExternalAbort = () => {
+    try {
+      controller.abort();
+    } catch {}
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   return fetchImpl(url, { ...init, signal: controller.signal }).finally(() => {
     clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   });
 }
 
@@ -210,6 +243,7 @@ export async function queryResumableStatus(
   uploadUrl: string,
   total: number,
   getToken: ResumableGetToken,
+  externalSignal?: AbortSignal | null,
 ): Promise<{ complete: boolean; fileId?: string; offset: number }> {
   const runQuery = async (token: string | null): Promise<{ complete: boolean; fileId?: string; offset: number }> => {
     if (!token) {
@@ -227,6 +261,7 @@ export async function queryResumableStatus(
         },
       },
       DRIVE_UPLOAD_STATUS_TIMEOUT_MS,
+      externalSignal,
     );
     if (res.status === 200 || res.status === 201) {
       const body = (await res.json().catch(() => null)) as { id?: unknown } | null;
@@ -263,11 +298,14 @@ export async function queryResumableStatus(
 }
 
 /**
- * Upload `bytes` to a resumable session URL in 1 MiB chunks, resuming
+ * Upload `bytes` to a resumable session URL in 256 KiB chunks, resuming
  * from the server-confirmed offset after any dropped chunk. Returns
  * the Drive file id on success. Throws the raw network error (so the
  * caller can classify it) after the per-chunk attempts are exhausted,
  * or a ResumableUploadError for session-dead / auth / fatal failures.
+ * If the whole attempt runs longer than `attemptTimeoutMs` (default
+ * 10 min) it fails with a network-classified timeout instead of
+ * hanging forever.
  */
 export async function uploadResumableBytes(options: {
   uploadUrl: string;
@@ -277,6 +315,9 @@ export async function uploadResumableBytes(options: {
   chunkBytes?: number;
   chunkTimeoutMs?: number;
   maxChunkAttempts?: number;
+  // Wall-clock deadline for this whole attempt (default 10 min). A
+  // hung fetch must fail the attempt, never strand it forever.
+  attemptTimeoutMs?: number;
   sleepImpl?: (ms: number) => Promise<void>;
 }): Promise<string> {
   const {
@@ -287,8 +328,41 @@ export async function uploadResumableBytes(options: {
     chunkBytes = DRIVE_UPLOAD_CHUNK_BYTES,
     chunkTimeoutMs = DRIVE_UPLOAD_CHUNK_TIMEOUT_MS,
     maxChunkAttempts = DRIVE_UPLOAD_MAX_CHUNK_ATTEMPTS,
+    attemptTimeoutMs = DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS,
     sleepImpl = sleep,
   } = options;
+
+  // The attempt deadline: aborting the controller cancels the
+  // in-flight chunk fetch (wired through fetchWithTimeout) and the
+  // race below rejects with a network-classified timeout, so the
+  // caller reports "could not be reached" and retries — instead of
+  // the upload hanging forever with no error and no retry.
+  const attemptController = new AbortController();
+  const attemptTimer = setTimeout(() => {
+    try {
+      attemptController.abort();
+    } catch {}
+  }, attemptTimeoutMs);
+  const attemptTimeout = new Promise<never>((_resolve, reject) => {
+    attemptController.signal.addEventListener(
+      "abort",
+      () => {
+        reject(
+          new Error(
+            "Google Drive upload timed out — the connection is too slow to finish the backup. Your login is still saved and the backup will retry.",
+          ),
+        );
+      },
+      { once: true },
+    );
+  });
+  try {
+    return await Promise.race([runUpload(), attemptTimeout]);
+  } finally {
+    clearTimeout(attemptTimer);
+  }
+
+  async function runUpload(): Promise<string> {
   const total = bytes.length;
   if (total === 0) {
     throw new ResumableUploadError("failed", "Google Drive backup is empty.");
@@ -344,12 +418,13 @@ export async function uploadResumableBytes(options: {
             body: bytes.slice(chunk.start, chunk.end).buffer,
           },
           chunkTimeoutMs,
+          attemptController.signal,
         );
         if (res.status === 200 || res.status === 201) {
           const body = (await res.json().catch(() => null)) as { id?: unknown } | null;
           if (typeof body?.id === "string" && body.id) return body.id;
           // Drive accepted the bytes but gave no id: confirm via status.
-          const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken);
+          const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken, attemptController.signal);
           if (confirmed.complete && confirmed.fileId) return confirmed.fileId;
           throw new ResumableUploadError("failed", "Google Drive did not confirm the backup upload.");
         }
@@ -363,11 +438,14 @@ export async function uploadResumableBytes(options: {
             // arrived yet — it is only a stall after repeated
             // no-progress attempts, never on the first one.
             if (chunkAttempts >= maxChunkAttempts) {
-              throw stalledError(
-                chunk.start,
-                total,
-                chunkAttempts,
-                `chunk PUT answered 308${rangeHeader ? `, Range: ${rangeHeader}` : ", no Range header"}`,
+              // Drive answered 308 with no Range header three times:
+              // it is not confirming this chunk at all. Say that
+              // plainly — with the byte offset — instead of the
+              // generic stall text, so the popup names the real
+              // failure instead of blaming the server for 0 bytes.
+              throw new ResumableUploadError(
+                "failed",
+                `Google Drive did not accept the backup chunk at byte ${chunk.start} of ${total} (chunk PUT answered 308${rangeHeader ? `, Range: ${rangeHeader}` : ", no Range header"} ${chunkAttempts} times). Check the connection and retry the backup.`,
               );
             }
             await sleepImpl(1000 * chunkAttempts);
@@ -395,7 +473,7 @@ export async function uploadResumableBytes(options: {
         if (res.status === 429 || res.status >= 500) {
           // Retryable server error: ask Drive what it already has,
           // then continue from there instead of restarting the file.
-          const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken);
+          const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken, attemptController.signal);
           if (confirmed.complete && confirmed.fileId) return confirmed.fileId;
           noteProgress(confirmed.offset, `status check after HTTP ${res.status} confirmed byte ${confirmed.offset}`);
           chunkSettled = true;
@@ -431,7 +509,7 @@ export async function uploadResumableBytes(options: {
         // endless loop, and the caller's retry timer retries later.
         if (chunkAttempts >= maxChunkAttempts) throw error;
         try {
-          const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken);
+          const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken, attemptController.signal);
           if (confirmed.complete && confirmed.fileId) return confirmed.fileId;
           noteProgress(confirmed.offset, `status check after a network failure confirmed byte ${confirmed.offset}`);
           chunkSettled = true;
@@ -446,7 +524,8 @@ export async function uploadResumableBytes(options: {
   // The loop only exits when offset reaches total, which happens on a
   // 200/201 (returned above) or a 308 confirming the final byte. If
   // Drive confirmed everything via 308, verify it completed.
-  const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken);
+  const confirmed = await queryResumableStatus(fetchImpl, uploadUrl, total, getToken, attemptController.signal);
   if (confirmed.complete && confirmed.fileId) return confirmed.fileId;
   throw new ResumableUploadError("failed", "Google Drive did not confirm the backup upload.");
+  }
 }

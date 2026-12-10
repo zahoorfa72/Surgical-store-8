@@ -19,6 +19,7 @@ import assert from "node:assert/strict";
 import {
   DRIVE_UPLOAD_CHUNK_BYTES,
   DRIVE_UPLOAD_CHUNK_TIMEOUT_MS,
+  DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS,
   DRIVE_UPLOAD_MAX_CHUNK_ATTEMPTS,
   isNetworkLikeError,
   resumableChunkRange,
@@ -29,7 +30,7 @@ import {
 } from "../src/drive-resumable-upload.ts";
 
 const FILE_ID = "drive-file-123";
-const TOTAL = 2_500_000; // 2.5 MB backup: 3 chunks at 1 MiB
+const TOTAL = 2_500_000; // 2.5 MB backup: 10 chunks at 256 KiB
 
 function bytesOf(n) {
   const b = new Uint8Array(n);
@@ -125,20 +126,23 @@ function makeDriveServer(options = {}) {
   };
 }
 
-test("chunks are 1 MiB multiples of 256 KiB with correct Content-Range", () => {
-  assert.equal(DRIVE_UPLOAD_CHUNK_BYTES, 1_048_576);
+test("chunks are 256 KiB multiples with correct Content-Range, 120 s per chunk, 10 min attempt deadline", () => {
+  assert.equal(DRIVE_UPLOAD_CHUNK_BYTES, 262_144);
   assert.equal(DRIVE_UPLOAD_CHUNK_BYTES % 262_144, 0);
   const first = resumableChunkRange(0, TOTAL);
   assert.deepEqual(
     { start: first.start, end: first.end, contentRange: first.contentRange, contentLength: first.contentLength },
-    { start: 0, end: 1_048_576, contentRange: "bytes 0-1048575/2500000", contentLength: 1_048_576 },
+    { start: 0, end: 262_144, contentRange: "bytes 0-262143/2500000", contentLength: 262_144 },
   );
-  const last = resumableChunkRange(2_097_152, TOTAL);
-  assert.equal(last.contentRange, "bytes 2097152-2499999/2500000");
-  assert.equal(last.contentLength, 402_848);
-  // A chunk timeout is per chunk (60 s), not one timeout for the file.
-  assert.equal(DRIVE_UPLOAD_CHUNK_TIMEOUT_MS, 60_000);
+  const last = resumableChunkRange(2_359_296, TOTAL);
+  assert.equal(last.contentRange, "bytes 2359296-2499999/2500000");
+  assert.equal(last.contentLength, 140_704);
+  // A chunk timeout is per chunk (120 s), not one timeout for the file.
+  assert.equal(DRIVE_UPLOAD_CHUNK_TIMEOUT_MS, 120_000);
   assert.equal(DRIVE_UPLOAD_MAX_CHUNK_ATTEMPTS, 3);
+  // One whole attempt has a 10-minute wall-clock deadline: a hung
+  // fetch must fail the attempt, never strand it forever.
+  assert.equal(DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS, 600_000);
 });
 
 test("resume offset parses the 308 Range header, missing means 0", () => {
@@ -162,11 +166,11 @@ test("a 2.5 MB upload completes in chunks and returns the file id", async () => 
   });
   assert.equal(id, FILE_ID);
   assert.equal(server.confirmed, TOTAL);
-  // 3 chunk PUTs, each with its Content-Range; no chunk restarted.
+  // 10 chunk PUTs, each with its Content-Range; no chunk restarted.
   const puts = server.calls.filter((c) => c.headers["Content-Range"] && !c.headers["Content-Range"].startsWith("bytes */"));
-  assert.equal(puts.length, 3);
-  assert.equal(puts[0].headers["Content-Range"], "bytes 0-1048575/2500000");
-  assert.equal(puts[2].headers["Content-Range"], "bytes 2097152-2499999/2500000");
+  assert.equal(puts.length, 10);
+  assert.equal(puts[0].headers["Content-Range"], "bytes 0-262143/2500000");
+  assert.equal(puts[9].headers["Content-Range"], "bytes 2359296-2499999/2500000");
 });
 
 test("a dropped chunk resumes from the confirmed offset, never re-uploads confirmed bytes", async () => {
@@ -180,14 +184,14 @@ test("a dropped chunk resumes from the confirmed offset, never re-uploads confir
   });
   assert.equal(id, FILE_ID);
   assert.equal(server.confirmed, TOTAL);
-  // The chunk that failed (bytes 1048576-2097151) was sent again after
-  // the status query confirmed only the first 1 MiB — but the first
+  // The chunk that failed (bytes 262144-524287) was sent again after
+  // the status query confirmed only the first 256 KiB — but the first
   // chunk was never sent twice.
   const ranges = server.calls
     .map((c) => c.headers["Content-Range"])
     .filter((r) => r && !r.startsWith("bytes */"));
-  assert.equal(ranges.filter((r) => r === "bytes 0-1048575/2500000").length, 1);
-  assert.equal(ranges.filter((r) => r === "bytes 1048576-2097151/2500000").length, 2);
+  assert.equal(ranges.filter((r) => r === "bytes 0-262143/2500000").length, 1);
+  assert.equal(ranges.filter((r) => r === "bytes 262144-524287/2500000").length, 2);
   // A status query happened (the resume), not a restart from byte 0.
   assert.ok(server.calls.some((c) => c.headers["Content-Range"] === "bytes */2500000"));
 });
@@ -331,11 +335,12 @@ test("a non-network chunk error surfaces with its own message, not as 'stalled'"
   );
 });
 
-test("a genuine stall names the byte offset and the attempts", async () => {
+test("a chunk Drive never confirms is reported as not accepted, with the byte offset", async () => {
   // Fake Drive answers every chunk PUT with 308 and no Range header
   // (nothing received) and every status query the same way: after 3
   // no-progress attempts the upload must fail — but the message must
-  // say where it stopped, so the popup tells the truth.
+  // say Drive did not accept the chunk, with the byte offset, so the
+  // popup tells the truth instead of the generic stall text.
   const fetchImpl = async (url, init) => ({
     status: 308,
     ok: false,
@@ -354,11 +359,146 @@ test("a genuine stall names the byte offset and the attempts", async () => {
       }),
     (error) => {
       assert.ok(error instanceof ResumableUploadError);
-      assert.match(error.message, /stalled: the server confirmed no new bytes/);
+      assert.match(error.message, /did not accept the backup chunk/);
       assert.match(error.message, /byte 0 of 100/);
-      assert.match(error.message, /3 attempts/);
+      assert.match(error.message, /3 times/);
       assert.match(error.message, /no Range header/);
       return true;
     },
   );
+});
+
+/**
+ * Slow-network harness (2026-12-10: "Drive backup pending · 18
+ * change(s)", phone on H+). The fake server delivers each chunk at a
+ * fixed rate and honours the abort signal like a real fetch, so a
+ * chunk that outruns its timeout is really aborted. Time is scaled
+ * 100x to keep the test fast: 12.5 KB/s on H+ becomes 1.25 MB/s here,
+ * the old 60 s chunk timeout becomes 600 ms, the new 120 s timeout
+ * becomes 1200 ms. At 12.5 KB/s a 1 MiB chunk needs ~84 s (over the
+ * old 60 s timeout) while a 256 KiB chunk needs ~21 s.
+ */
+function makeSlowDriveServer(rateBytesPerSec) {
+  const received = new Uint8Array(TOTAL);
+  let confirmed = 0;
+  const fetchImpl = async (url, init) => {
+    const contentRange = init.headers?.["Content-Range"] ?? "";
+    if (contentRange.startsWith("bytes */")) {
+      if (confirmed >= TOTAL) return okResponse(FILE_ID);
+      return {
+        status: 308,
+        ok: false,
+        headers: headers({ range: confirmed > 0 ? `bytes=0-${confirmed - 1}` : undefined }),
+        text: async () => "",
+        json: async () => ({}),
+      };
+    }
+    const match = /bytes (\d+)-(\d+)\/(\d+)/.exec(contentRange);
+    const start = Number(match[1]);
+    const end = Number(match[2]);
+    const chunkBytes = end - start + 1;
+    // Deliver this chunk at the simulated rate; abort like real fetch.
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(resolve, (chunkBytes / rateBytesPerSec) * 1000);
+      const signal = init.signal;
+      if (signal) {
+        if (signal.aborted) {
+          clearTimeout(timer);
+          reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+        } else {
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(Object.assign(new Error("The operation was aborted"), { name: "AbortError" }));
+            },
+            { once: true },
+          );
+        }
+      }
+    });
+    const body = init.body;
+    let bytes;
+    if (body instanceof ArrayBuffer) bytes = new Uint8Array(body);
+    else if (ArrayBuffer.isView(body)) bytes = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    else throw new Error(`slow fake Drive server got an unsupported chunk body: ${typeof body}`);
+    received.set(bytes, start);
+    confirmed = Math.max(confirmed, end + 1);
+    if (confirmed >= TOTAL) return okResponse(FILE_ID);
+    return {
+      status: 308,
+      ok: false,
+      headers: headers({ range: `bytes=0-${confirmed - 1}` }),
+      text: async () => "",
+      json: async () => ({}),
+    };
+  };
+  return { fetchImpl, get confirmed() { return confirmed; }, get received() { return received; } };
+}
+
+test("on a slow H+ connection 256 KiB chunks complete where 1 MiB / 60 s chunks stall", async () => {
+  // New config (256 KiB, 120 s scaled to 1200 ms): the 2.5 MB upload
+  // completes, bytes exact.
+  const slow = makeSlowDriveServer(1_250_000); // 12.5 KB/s x100 scale
+  const id = await uploadResumableBytes({
+    uploadUrl: "https://upload.example/session",
+    bytes: bytesOf(TOTAL),
+    fetchImpl: slow.fetchImpl,
+    getToken: async () => "token-1",
+    chunkTimeoutMs: 1200,
+    sleepImpl: async () => {},
+  });
+  assert.equal(id, FILE_ID);
+  assert.equal(slow.confirmed, TOTAL);
+  assert.deepEqual(slow.received, bytesOf(TOTAL));
+
+  // Old config (1 MiB, 60 s scaled to 600 ms): every chunk outruns
+  // its timeout, Drive confirms 0 new bytes, and the upload fails
+  // with the stall error — the exact failure the phone kept hitting.
+  const slowOld = makeSlowDriveServer(1_250_000);
+  await assert.rejects(
+    () =>
+      uploadResumableBytes({
+        uploadUrl: "https://upload.example/session",
+        bytes: bytesOf(TOTAL),
+        fetchImpl: slowOld.fetchImpl,
+        getToken: async () => "token-1",
+        chunkBytes: 1_048_576,
+        chunkTimeoutMs: 600,
+        sleepImpl: async () => {},
+      }),
+    (error) => {
+      assert.ok(error instanceof ResumableUploadError);
+      assert.match(error.message, /stalled: the server confirmed no new bytes/);
+      return true;
+    },
+  );
+});
+
+test("a hung fetch fails the attempt at the deadline instead of hanging forever", async () => {
+  // A fetchImpl that never resolves and ignores the abort signal —
+  // the worst case a flaky connection can do. The 10-minute
+  // wall-clock deadline (500 ms here) must still reject with a
+  // network-classified timeout, so the caller can report it and
+  // retry, instead of the upload hanging forever with no error.
+  const fetchImpl = async () => new Promise(() => {});
+  const started = Date.now();
+  await assert.rejects(
+    () =>
+      uploadResumableBytes({
+        uploadUrl: "https://upload.example/session",
+        bytes: bytesOf(100),
+        fetchImpl,
+        getToken: async () => "token-1",
+        chunkTimeoutMs: 200,
+        attemptTimeoutMs: 500,
+        sleepImpl: async () => {},
+      }),
+    (error) => {
+      assert.match(error.message, /timed out/);
+      assert.equal(isNetworkLikeError(error), true);
+      return true;
+    },
+  );
+  assert.ok(Date.now() - started < 5000, "the deadline must fire promptly, not hang");
 });
