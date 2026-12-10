@@ -759,6 +759,14 @@ function DriveBackupDot({ online }: { online: boolean }) {
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<AutoBackupStatus>("idle");
   const [lastAt, setLastAt] = useState<string | null>(null);
+  // Last time a Drive backup actually succeeded, kept even after new
+  // changes arrive (2026-12-10: the popup read "Not recorded yet" the
+  // moment anything changed, because it only showed the time while
+  // status was "backed_up"). Whether the in-flight upload is stale
+  // (past the attempt deadline) — Retry stays enabled for a stale
+  // upload and disabled only for a fresh one.
+  const [lastSuccessfulAt, setLastSuccessfulAt] = useState<string | null>(null);
+  const [uploadStale, setUploadStale] = useState(false);
   const [pendingChanges, setPendingChanges] = useState(0);
   const [backupError, setBackupError] = useState<string | null>(null);
 
@@ -770,6 +778,8 @@ function DriveBackupDot({ online }: { online: boolean }) {
       setStatus(value.status);
       setPendingChanges(value.pendingChanges);
       setBackupError(value.error);
+      if (value.lastSuccessfulAt) setLastSuccessfulAt(value.lastSuccessfulAt);
+      setUploadStale(value.uploadStale);
       // Keep the last status-change time for every status, not just
       // "backed_up": the popup shows when this error was recorded, so
       // an old failure (e.g. 09:25) can never be mistaken for a fresh
@@ -828,7 +838,7 @@ function DriveBackupDot({ online }: { online: boolean }) {
             <Text style={styles.statusModalText}>Status: {status.replace("_", " ")}</Text>
             <Text style={styles.statusModalText}>Unuploaded changes: {pendingChanges}</Text>
             <Text style={styles.statusModalText}>
-              Last successful backup: {status === "backed_up" && lastAt ? new Date(lastAt).toLocaleString() : "Not recorded yet"}
+              Last successful backup: {lastSuccessfulAt ? new Date(lastSuccessfulAt).toLocaleString() : "Not recorded yet"}
             </Text>
             {status !== "backed_up" && lastAt && (
               <Text style={styles.statusModalText}>
@@ -842,9 +852,15 @@ function DriveBackupDot({ online }: { online: boolean }) {
             <View style={styles.statusModalActions}>
               <Pressable
                 testID="drive-backup-retry"
-                disabled={!online || status === "uploading" || status === "idle" || status === "backed_up"}
+                // Retry is enabled for pending/error and for a stale
+                // upload (past the attempt deadline) — a stuck upload
+                // used to leave the button disabled forever, so the
+                // user could not retry from the UI at all. It stays
+                // disabled only while a fresh upload is actually in
+                // flight, and when there is nothing to retry.
+                disabled={!online || status === "idle" || status === "backed_up" || (status === "uploading" && !uploadStale)}
                 onPress={() => { setOpen(false); retryAutomaticGoogleDriveBackup(); }}
-                style={[styles.statusPrimaryButton, (!online || status === "uploading" || status === "idle" || status === "backed_up") && styles.statusButtonDisabled]}
+                style={[styles.statusPrimaryButton, (!online || status === "idle" || status === "backed_up" || (status === "uploading" && !uploadStale)) && styles.statusButtonDisabled]}
               >
                 <Text style={styles.statusPrimaryText}>{status === "uploading" ? "Uploading…" : "Retry backup"}</Text>
               </Pressable>

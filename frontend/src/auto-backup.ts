@@ -14,6 +14,7 @@ import {
   shouldMarkDailyBackupComplete,
   driveUserFacingError,
 } from "@/src/drive-backup-policy";
+import { DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS } from "@/src/drive-resumable-upload";
 
 const PREFIX = "ssm.";
 const WHOLESALE_KEY = "surgical-store.wholesale.v1";
@@ -22,11 +23,17 @@ const AUTO_DIR_KEY = "ssm.auto-backup-dir";
 const AUTO_DIR = FileSystem.documentDirectory ? FileSystem.documentDirectory + "auto-backups/" : null;
 const SESSION_KEYS = new Set(["ssm.token", "ssm.user", "ssm.vault", "ssm.connectionmode.v2"]);
 const AUTO_STATUS_KEY = "ssm.auto-drive-backup-status.v1";
+const LAST_SUCCESS_KEY = "ssm.last-drive-backup-at";
 export type AutoBackupStatus = "idle" | "pending" | "uploading" | "backed_up" | "error";
 const CHANGE_COUNT_KEY = "ssm.auto-drive-backup-change-count.v1";
 let pendingChangeCount = 0;
 let driveDirty = false;
 let driveRevision = 0;
+// The last time a Drive backup actually succeeded. Kept in memory and
+// in AsyncStorage so the popup can show it even after new changes
+// arrive (the old popup only showed it while status was "backed_up",
+// so it read "Not recorded yet" the moment anything changed).
+let lastSuccessfulAt: string | null = null;
 
 function countCachedRows(value: unknown, depth = 0): number {
   if (depth > 12 || value == null) return 0;
@@ -136,6 +143,7 @@ async function readBackupStorage(): Promise<Record<string, string>> {
   return saved;
 }
 void AsyncStorage.getItem(CHANGE_COUNT_KEY).then((raw) => { const n = Number(raw ?? 0); if (Number.isFinite(n) && n > 0) { pendingChangeCount = n; driveDirty = true; } }).catch(() => {});
+void AsyncStorage.getItem(LAST_SUCCESS_KEY).then((raw: string | null) => { if (raw) lastSuccessfulAt = raw; }).catch(() => {});
 
 async function writeAutoBackup() {
   if (!AUTO_DIR) return;
@@ -147,7 +155,10 @@ async function writeAutoBackup() {
   const d = new Date();
   const pad=(n:number)=>String(n).padStart(2,"0");
   const stamp = `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}-06-00`;
-  const json = JSON.stringify({app:"surgical-store",backup_version:3,created_at:new Date().toISOString(),storage: saved}, null, 2);
+  // Compact JSON (no pretty-print): the pretty-printed backup roughly
+  // doubles the upload size, and on H+ every byte is minutes. Restore
+  // parses either form, and backup_version is unchanged.
+  const json = JSON.stringify({app:"surgical-store",backup_version:3,created_at:new Date().toISOString(),storage: saved});
   const selectedDir = await storage.getItem<string | null>(AUTO_DIR_KEY, null);
   if (selectedDir) {
     try {
@@ -200,6 +211,8 @@ async function buildBackupJson(): Promise<string> {
   // the correct recovery source to include in this snapshot.
   await persistLiveQueryCacheSafely();
   const saved = await readBackupStorage();
+  // Compact JSON (no pretty-print) — see writeAutoBackup: roughly
+  // halves the upload size on a slow connection.
   return JSON.stringify({
     app: "surgical-store",
     backup_version: 3,
@@ -210,6 +223,13 @@ async function buildBackupJson(): Promise<string> {
 
 let driveTimer: ReturnType<typeof setTimeout> | null = null;
 let driveUploading = false;
+// When the in-flight attempt started (Date.now()), or null when no
+// attempt is in flight. See resetStaleUpload below.
+let uploadStartedAt: number | null = null;
+// Monotonic id of the in-flight attempt. A hung attempt that settles
+// late must not clear a newer attempt's flag in its finally block:
+// the finally only clears when its id is still the current one.
+let uploadAttemptId = 0;
 // R1: backoff for a failed auto-upload. Starts at 30 s, doubles on each
 // consecutive failure, capped at 5 min. Reset on a successful upload so
 // the next failure starts again at 30 s.
@@ -219,7 +239,44 @@ function resetDriveRetryDelay() {
   driveRetryDelayMs = DRIVE_RETRY_INITIAL_MS;
 }
 
+/**
+ * Stuck-pending watchdog (2026-12-10: "Drive backup pending · 18
+ * change(s)", Status: pending, Last update 7:32:53 PM, no error).
+ *
+ * Root cause: nothing except the chunk PUTs had a timeout. If a folder
+ * check, session creation, or token renewal hung on a flaky H+
+ * connection, uploadLatestToDrive() never settled, its finally never
+ * ran, driveUploading stayed true forever, the retry timer was never
+ * armed, and every later attempt — including the Retry button and the
+ * AppState/NetInfo recovery paths — early-returned on
+ * `if (driveUploading) return;`. One hung fetch stranded the backup
+ * permanently, with no error shown and no way to retry from the UI.
+ *
+ * If an attempt has run longer than the attempt deadline, force the
+ * flag clear, publish a timeout error (the login is kept), and arm
+ * the retry timer — so a hung promise can never strand the flag.
+ * Returns true when it cleared a stale attempt.
+ */
+export function resetStaleUpload(now = Date.now()): boolean {
+  if (!driveUploading || uploadStartedAt === null) return false;
+  if (now - uploadStartedAt <= DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS) return false;
+  driveUploading = false;
+  uploadStartedAt = null;
+  // A late-settling hung attempt must not clear the next attempt's
+  // flag when its finally runs: bump the id so its finally no-ops.
+  uploadAttemptId += 1;
+  driveDirty = true;
+  publishStatus(
+    "error",
+    "Google Drive backup timed out — the connection is too slow to finish the backup. Your login is still saved and the backup will retry.",
+  );
+  armDriveRetryTimer({ allowBackground: true });
+  return true;
+}
+
 function armDriveRetryTimer(options?: { allowBackground?: boolean }) {
+  // A stale in-flight flag must never block a retry: clear it first.
+  resetStaleUpload();
   // A timer armed in the background still fires when the app returns to
   // the foreground; the upload itself re-checks AppState and re-arms if
   // the app is still backgrounded, so a backgrounded attempt is never
@@ -257,7 +314,11 @@ function publishStatus(status: AutoBackupStatus, error?: string) {
   // and keeps informative messages (e.g. the record-count block).
   const userError =
     status === "error" ? driveUserFacingError(error ?? "Google Drive upload failed") : null;
-  void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount, error: userError }));
+  // The last successful backup time rides in every status record, so
+  // the popup can show it even after new changes arrive (the old
+  // popup only showed it while status was "backed_up", so it read
+  // "Not recorded yet" the moment anything changed).
+  void AsyncStorage.setItem(AUTO_STATUS_KEY, JSON.stringify({ status, at, pendingChanges: pendingChangeCount, error: userError, lastSuccessfulAt }));
   statusListeners.forEach((listener) => listener(status));
 }
 
@@ -289,6 +350,11 @@ export function markAutomaticBackupCompleted() {
   if (driveTimer) clearTimeout(driveTimer);
   driveTimer = null;
   void AsyncStorage.setItem(CHANGE_COUNT_KEY, "0");
+  // Record the success where the popup can read it later: the auto
+  // path never wrote ssm.last-drive-backup-at before (only the manual
+  // path did), so the popup could never show a past success.
+  lastSuccessfulAt = new Date().toISOString();
+  void AsyncStorage.setItem(LAST_SUCCESS_KEY, lastSuccessfulAt);
   publishStatus("backed_up");
 }
 
@@ -300,7 +366,7 @@ export function subscribeAutomaticBackupStatus(listener: (status: AutoBackupStat
   return () => statusListeners.delete(listener);
 }
 
-export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupStatus; at: string | null; pendingChanges: number; error: string | null }> {
+export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupStatus; at: string | null; pendingChanges: number; error: string | null; lastSuccessfulAt: string | null; uploadStale: boolean }> {
   try {
     const raw = await AsyncStorage.getItem(AUTO_STATUS_KEY);
     const value = JSON.parse(raw || "{}");
@@ -309,8 +375,17 @@ export async function getAutomaticBackupStatus(): Promise<{ status: AutoBackupSt
       at: value?.at || null,
       pendingChanges: Number(value?.pendingChanges ?? pendingChangeCount) || 0,
       error: typeof value?.error === "string" ? value.error : null,
+      lastSuccessfulAt:
+        typeof value?.lastSuccessfulAt === "string" ? value.lastSuccessfulAt : lastSuccessfulAt,
+      // True only when an attempt has been in flight longer than the
+      // attempt deadline: the Retry button uses this to stay enabled
+      // for a stale upload while staying disabled for a fresh one.
+      uploadStale:
+        driveUploading &&
+        uploadStartedAt !== null &&
+        Date.now() - uploadStartedAt > DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS,
     };
-  } catch { return { status: "idle", at: null, pendingChanges: pendingChangeCount, error: null }; }
+  } catch { return { status: "idle", at: null, pendingChanges: pendingChangeCount, error: null, lastSuccessfulAt, uploadStale: false }; }
 }
 
 async function uploadLatestToDrive() {
@@ -324,8 +399,15 @@ async function uploadLatestToDrive() {
     armDriveRetryTimer({ allowBackground: true });
     return;
   }
-  if (driveUploading) return;
+  if (driveUploading) {
+    // A stale attempt (hung fetch, see resetStaleUpload) must not
+    // block this one: clear it and fall through to start fresh. A
+    // genuinely fresh upload still returns here, untouched.
+    if (!resetStaleUpload()) return;
+  }
   driveUploading = true;
+  uploadStartedAt = Date.now();
+  const myAttempt = ++uploadAttemptId;
   const revisionAtStart = driveRevision;
   publishStatus("uploading");
   try {
@@ -358,7 +440,13 @@ async function uploadLatestToDrive() {
     driveDirty = true;
     publishStatus("error", error instanceof Error ? error.message : String(error));
   } finally {
-    driveUploading = false;
+    // Only clear the flag if this attempt is still the current one:
+    // a hung attempt that settles after the watchdog cleared it (and
+    // a newer attempt started) must not clobber the new attempt.
+    if (uploadAttemptId === myAttempt) {
+      driveUploading = false;
+      uploadStartedAt = null;
+    }
     // R1: a failed upload (or no Drive connection) retries on a timer
     // with backoff, without needing a new edit. Successful uploads
     // clear driveDirty above, so this is a no-op for them. If another
@@ -370,11 +458,16 @@ async function uploadLatestToDrive() {
 }
 
 export function scheduleAutomaticGoogleDriveBackup(delayMs = 7000) {
+  // A stale in-flight flag must never block this change's upload.
+  resetStaleUpload();
   driveDirty = true;
   driveRevision += 1;
   pendingChangeCount += 1;
   void AsyncStorage.setItem(CHANGE_COUNT_KEY, String(pendingChangeCount));
-  publishStatus("pending");
+  // Do not publish "pending" while an upload is in flight: the old
+  // code overwrote "uploading" in the UI, so a change arriving during
+  // an upload made the popup read "pending" and look stuck.
+  if (!driveUploading) publishStatus("pending");
   if (driveTimer) clearTimeout(driveTimer);
   driveTimer = setTimeout(() => {
     driveTimer = null;
@@ -383,7 +476,38 @@ export function scheduleAutomaticGoogleDriveBackup(delayMs = 7000) {
 }
 
 export function retryAutomaticGoogleDriveBackup() {
-  if (driveDirty) scheduleAutomaticGoogleDriveBackup(7000);
+  // 2026-12-10: retry was a silent no-op in exactly the stuck case —
+  // it did nothing unless the in-memory driveDirty flag was true, and
+  // that flag is restored asynchronously at module load, so tapping
+  // Retry right after launch could no-op. Retry must always force a
+  // fresh attempt when there is anything to upload: clear a stale
+  // in-flight flag, re-read the persisted pending count (the
+  // in-memory flag may not be restored yet), reset the backoff, and
+  // call the upload directly instead of the 7 s debounce. If a
+  // genuinely fresh upload is in flight, uploadLatestToDrive returns
+  // early and nothing is disturbed. If nothing is pending and no
+  // upload is stuck, it still does nothing — reconnecting must not
+  // upload a duplicate backup.
+  const wasStale = resetStaleUpload();
+  if (driveTimer) clearTimeout(driveTimer);
+  driveTimer = null;
+  void AsyncStorage.getItem(CHANGE_COUNT_KEY)
+    .then((raw: string | null) => {
+      const n = Number(raw ?? 0);
+      if (Number.isFinite(n) && n > 0) {
+        pendingChangeCount = n;
+        driveDirty = true;
+      }
+      if (!driveDirty && !driveUploading) return;
+      resetDriveRetryDelay();
+      void uploadLatestToDrive();
+    })
+    .catch(() => {
+      if (driveDirty || wasStale) {
+        resetDriveRetryDelay();
+        void uploadLatestToDrive();
+      }
+    });
 }
 
 export async function runDailyAutoBackup(options?: { fromBackground?: boolean }) {
@@ -430,7 +554,18 @@ export function startDailyAutoBackup() {
     }
   })();
   const timer = setInterval(() => void runDailyAutoBackup(), 60_000);
+  // Stuck-pending watchdog: every 60 s, while changes are pending,
+  // check whether an upload attempt has been in flight longer than
+  // the attempt deadline. A hung fetch strands driveUploading forever
+  // (its finally never runs), so without this periodic check the only
+  // recovery would be another edit, an AppState change, or an app
+  // restart — none of which the user can rely on.
+  const watchdogTimer = setInterval(() => {
+    if (driveDirty) resetStaleUpload();
+  }, 60_000);
   const retryIfReady = () => {
+    // A stale in-flight flag must never block this recovery path.
+    resetStaleUpload();
     if (AppState.currentState !== "active" || !driveDirty || driveUploading) return;
     if (driveTimer) clearTimeout(driveTimer);
     driveTimer = setTimeout(() => {
@@ -446,6 +581,7 @@ export function startDailyAutoBackup() {
   });
   return () => {
     clearInterval(timer);
+    clearInterval(watchdogTimer);
     appStateSubscription.remove();
     networkSubscription();
   };

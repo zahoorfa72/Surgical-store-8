@@ -159,7 +159,10 @@ export default function BackupRestore() {
     void getAutomaticBackupStatus().then((value) => {
       if (active) {
         setAutoBackupStatus(value.status);
-        setLastAutoBackupAt(value.status === "backed_up" ? value.at : null);
+        // Show the last real success whenever one is recorded, not
+        // only while status is "backed_up" (2026-12-10: it read "Not
+        // recorded yet" the moment a new change arrived).
+        setLastAutoBackupAt(value.lastSuccessfulAt);
         setAutoBackupError(value.error);
       }
     });
@@ -167,7 +170,7 @@ export default function BackupRestore() {
       void getAutomaticBackupStatus().then((value) => {
         if (active) {
           setAutoBackupStatus(value.status);
-          if (value.status === "backed_up") setLastAutoBackupAt(value.at);
+          if (value.lastSuccessfulAt) setLastAutoBackupAt(value.lastSuccessfulAt);
           setAutoBackupError(value.error);
         }
       });
