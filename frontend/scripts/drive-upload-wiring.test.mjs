@@ -381,6 +381,110 @@ test("a chunk Drive never confirms is reported as not accepted (drive-resumable-
   assert.match(upload, /attemptTimeoutMs = DRIVE_UPLOAD_ATTEMPT_TIMEOUT_MS/, "the attempt deadline must default to 10 minutes");
 });
 
+test("single-file backup: one folder, one file, updated in place (google-drive.ts)", () => {
+  // 2026-12-11: the user's Drive had 13 separate "Surgical Store
+  // Backups" folders (Sep 28, Oct 18, Oct 20, Oct 27, Nov 4, Nov 22,
+  // Nov 24, Nov 25, Nov 28, Nov 30, Dec 3, Dec 4, Dec 8), each with
+  // its own backup file, because every upload created a new
+  // timestamped file — and the folder could be re-created too. The
+  // user confirmed: "one file — update the same file every time".
+  // From now on there is ONE folder and ONE file, updated in place.
+  const drive = read("frontend/src/google-drive.ts");
+
+  // The canonical file has one fixed name — no timestamp, no suffix.
+  assert.ok(
+    drive.includes('export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Backup.json"'),
+    "the canonical backup file must have one fixed name",
+  );
+  const uploadFn = drive.slice(drive.indexOf("export async function uploadBackupToGoogleDrive"));
+  assert.ok(
+    !uploadFn.includes("uniqueName"),
+    "the upload must never build a timestamped unique file name again",
+  );
+  assert.ok(
+    !uploadFn.includes("Date.now()"),
+    "the upload must never stamp a new file name per attempt",
+  );
+
+  // An existing file is UPDATED, not re-created: the Drive API's
+  // resumable-update path is PATCH on the file id. A missing file is
+  // created once, with POST on the collection URL.
+  assert.ok(
+    uploadFn.includes('method: isUpdate ? "PATCH" : "POST"'),
+    "an existing file must be updated with PATCH, a missing file created with POST",
+  );
+  assert.ok(
+    uploadFn.includes("upload/drive/v3/files/${encodeURIComponent(existingFileId"),
+    "the update session must address the existing file id",
+  );
+  assert.ok(
+    uploadFn.includes("getOrCreateBackupFile(folderId)"),
+    "the upload must resolve the canonical file before starting a session",
+  );
+  assert.ok(
+    uploadFn.includes("SecureStore.setItemAsync(FILE_KEY, fileId)"),
+    "the canonical file id must be persisted after a successful upload",
+  );
+  // The chunked uploader is unchanged: a failed mid-upload update
+  // leaves the previous revision intact, because Drive only commits
+  // a new revision when the final chunk returns 200/201.
+  assert.ok(
+    uploadFn.includes("uploadResumableBytes("),
+    "the update must still go through the chunked resumable uploader",
+  );
+
+  // Folder lookup: deterministic pick (most recently modified), and a
+  // failed search must NEVER fall through to creating a folder — that
+  // is how the 13 duplicates were made.
+  const findFolder = drive.slice(
+    drive.indexOf("async function findExistingBackupFolder"),
+    drive.indexOf("async function getOrCreateBackupFolder"),
+  );
+  assert.ok(findFolder.includes("orderBy=modifiedTime desc"), "the folder pick must be the most recently modified folder");
+  assert.ok(findFolder.includes("pageSize=100"), "the folder search must page widely enough to see all duplicates");
+  assert.ok(!findFolder.includes("} catch {") && !findFolder.includes("} catch ("), "a failed folder search must throw, not be caught and return null to trigger a create");
+  assert.ok(findFolder.includes("backup folder search failed"), "a failed folder search must name the real failure");
+
+  // File lookup: persisted id first, then exact-name search in the
+  // folder, then Drive-wide — and never a second file while the first
+  // still exists.
+  assert.ok(
+    drive.includes("async function getOrCreateBackupFile"),
+    "a canonical-file resolver must exist",
+  );
+  const fileFn = drive.slice(drive.indexOf("async function getOrCreateBackupFile"));
+  assert.ok(
+    drive.includes("name = '${DRIVE_BACKUP_FILE_NAME}'"),
+    "the file must be found by exact name, never by a timestamp pattern",
+  );
+  assert.ok(fileFn.includes("return cached"), "a verified persisted file id must be reused");
+  assert.ok(fileFn.includes("return inFolder"), "a file found in the folder must be reused");
+  assert.ok(fileFn.includes("return anywhere.id"), "a file found in another duplicate folder must be adopted, not duplicated");
+  assert.match(
+    fileFn,
+    /catch \{\s*return cached;\s*\}/,
+    "a failed file-id check must keep the cached file id, not delete it",
+  );
+  assert.ok(
+    fileFn.includes("await SecureStore.deleteItemAsync(FILE_KEY)"),
+    "only a Drive response showing the file is gone may drop the cached file id",
+  );
+  // First run (no file anywhere) and deleted file/folder: exactly one
+  // create, via the upload session — the resolver returns null and
+  // the upload creates it once.
+  assert.ok(fileFn.includes("return null;"), "no file anywhere must resolve to null so the upload creates it exactly once");
+  assert.ok(
+    drive.includes("await SecureStore.deleteItemAsync(FILE_KEY)"),
+    "disconnecting must clear the cached file id so a reconnect re-discovers it",
+  );
+
+  // Restore must try the single file first: it is updated in place,
+  // so its createdTime stays at its first creation while its
+  // modifiedTime is always the latest backup.
+  const listFn = drive.slice(drive.indexOf("export async function listGoogleDriveBackups"));
+  assert.ok(listFn.includes("orderBy=modifiedTime desc"), "the backup list must order by modified time so the updated single file is tried first");
+});
+
 test("backup uploads in chunks with resume, never one PUT with a whole-file timeout (google-drive.ts)", () => {
   // 2026-12-10: "uploading then says not upload retry". The old code
   // sent the whole JSON in one PUT with a 120 s abort; the JSON embeds

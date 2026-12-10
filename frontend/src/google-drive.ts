@@ -26,6 +26,22 @@ export const DRIVE_FETCH_TIMEOUT_MS = 30_000;
 export const DRIVE_TOKEN_TIMEOUT_MS = 30_000;
 const TOKEN_KEY = "ssm.google-drive.token.v2";
 const FOLDER_KEY = "ssm.google-drive.folder.v2";
+// Single-file backup (2026-12-11, user confirmed: "Yes, one file —
+// update the same file every time"). The user's Drive had 13 separate
+// "Surgical Store Backups" folders (Sep 28, Oct 18, Oct 20, Oct 27,
+// Nov 4, Nov 22, Nov 24, Nov 25, Nov 28, Nov 30, Dec 3, Dec 4, Dec 8
+// in the 2026-12-11 screenshot), each with its own backup file,
+// because every upload created a new timestamped file in a folder
+// that could itself be re-created. From now on there is ONE folder
+// and ONE file: every backup updates this same file in place, so its
+// Drive file id never changes and Drive keeps the version history.
+// The file always holds the FULL current backup (all data, all time),
+// never a delta, so overwriting it loses nothing that is still in
+// the app. This overrides the old rule that uploads create a new
+// timestamped file each time and never overwrite old Drive files.
+// The old folders/files are left untouched — nothing is deleted.
+export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Backup.json";
+const FILE_KEY = "ssm.google-drive.backup-file.v1";
 const BACKUP_NAME_PREFIX = "SurgicalStore-";
 const CLIENT_ID_KEY = "ssm.google-drive.client-id.v1";
 
@@ -204,6 +220,7 @@ export async function saveGoogleDriveToken(token: GoogleDriveToken): Promise<voi
 export async function clearGoogleDriveConnection(): Promise<void> {
   await SecureStore.deleteItemAsync(TOKEN_KEY);
   await SecureStore.deleteItemAsync(FOLDER_KEY);
+  await SecureStore.deleteItemAsync(FILE_KEY);
 }
 
 export type GoogleDriveConnectionCheck = {
@@ -555,18 +572,35 @@ export async function verifyGoogleDriveConnection(): Promise<void> {
 
 const BACKUP_FOLDER_NAME = "Surgical Store Backups";
 
+/**
+ * Find the one canonical backup folder.
+ *
+ * There are 13 duplicate "Surgical Store Backups" folders in the
+ * user's Drive (Sep 28 – Dec 8, 2026-12-11 screenshot) because the
+ * folder used to be re-created whenever the cached id was lost or a
+ * search failed. The pick must be deterministic: the most recently
+ * modified non-trashed folder with this name, first page of 100.
+ * This throws (never returns null) when the search itself fails:
+ * a failed search must surface as an error and retry later — it must
+ * NOT fall through to creating yet another folder, which is exactly
+ * how the duplicates were made. Returns null only when the search
+ * ran fine and no such folder exists.
+ */
 async function findExistingBackupFolder(): Promise<string | null> {
-  try {
-    const q = encodeURIComponent(`name = '${BACKUP_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
-    const res = await driveFetch(
-      `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=createdTime desc&fields=files(id,name,createdTime)&pageSize=20`,
+  const q = encodeURIComponent(`name = '${BACKUP_FOLDER_NAME}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`);
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,createdTime,modifiedTime)&pageSize=100`,
+  );
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Google Drive backup folder search failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`,
     );
-    if (!res.ok) return null;
-    const data = await res.json();
-    return Array.isArray(data?.files) && data.files.length ? String(data.files[0]?.id ?? "") || null : null;
-  } catch {
-    return null;
   }
+  const data = await res.json();
+  // Ordered by modifiedTime desc: the first is the most recently
+  // modified folder — the one the app last used.
+  return Array.isArray(data?.files) && data.files.length ? String(data.files[0]?.id ?? "") || null : null;
 }
 
 async function getOrCreateBackupFolder(): Promise<string> {
@@ -596,6 +630,9 @@ async function getOrCreateBackupFolder(): Promise<string> {
   // App data can be cleared while the Google Drive folder remains. Discover
   // the original app-created folder before creating another one, so backups
   // remain recoverable after reinstall / clear-data / fresh login.
+  // If the search itself throws, let it propagate: creating a folder
+  // when the search could not run is how the 13 duplicate folders
+  // were made. The upload fails with the real error and retries later.
   const discovered = await findExistingBackupFolder();
   if (discovered) {
     await SecureStore.setItemAsync(FOLDER_KEY, discovered);
@@ -627,6 +664,109 @@ async function getOrCreateBackupFolder(): Promise<string> {
   if (!folder?.id) throw new Error("Google Drive did not return a backup folder ID.");
   await SecureStore.setItemAsync(FOLDER_KEY, folder.id);
   return folder.id;
+}
+
+/**
+ * Find the single canonical backup file by exact name inside one
+ * folder. Throws when the search itself fails (same rule as the
+ * folder search: a failed search must not fall through to creating
+ * a second file). Returns null only when the search ran fine and no
+ * such file is in that folder.
+ */
+async function findBackupFileInFolder(folderId: string): Promise<string | null> {
+  const q = encodeURIComponent(
+    `name = '${DRIVE_BACKUP_FILE_NAME}' and '${folderId}' in parents and mimeType = 'application/json' and trashed = false`,
+  );
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,modifiedTime)&pageSize=10`,
+  );
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Google Drive backup file search failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+    );
+  }
+  const data = await res.json();
+  return Array.isArray(data?.files) && data.files.length ? String(data.files[0]?.id ?? "") || null : null;
+}
+
+/**
+ * Find the canonical backup file anywhere in Drive, whatever folder
+ * it ended up in (e.g. the cached folder was one of the 13 duplicates
+ * and the file lives in another one). Returns the file id and the id
+ * of the folder it actually lives in, so that folder becomes the
+ * canonical one. Throws when the search itself fails.
+ */
+async function findBackupFileAnywhere(): Promise<{ id: string; folderId: string } | null> {
+  const q = encodeURIComponent(
+    `name = '${DRIVE_BACKUP_FILE_NAME}' and mimeType = 'application/json' and trashed = false`,
+  );
+  const res = await driveFetch(
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,modifiedTime,parents)&pageSize=10`,
+  );
+  if (!res.ok) {
+    const detail = await res.text().catch(() => "");
+    throw new Error(
+      `Google Drive backup file search failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+    );
+  }
+  const data = await res.json();
+  if (!Array.isArray(data?.files)) return null;
+  for (const file of data.files) {
+    const id = String(file?.id ?? "");
+    const parents = Array.isArray(file?.parents) ? file.parents : [];
+    if (id && parents.length) return { id, folderId: String(parents[0]) };
+  }
+  return null;
+}
+
+/**
+ * Resolve the single canonical backup file, or null when it does not
+ * exist yet (the caller then creates it once, via the upload session).
+ *
+ * Order: the persisted file id (verified against Drive), then a search
+ * inside the canonical folder, then a Drive-wide search by exact name.
+ * Only a Drive response that positively shows the file is gone or
+ * wrong may drop the cached id — the same rule as the folder: a
+ * thrown error (network failure, expired login) means the check could
+ * not run at all, so keep the cached id and let the upload report the
+ * real problem. A second file is never created while the first still
+ * exists: every path above returns the existing id instead.
+ */
+async function getOrCreateBackupFile(folderId: string): Promise<string | null> {
+  const cached = await SecureStore.getItemAsync(FILE_KEY);
+  if (cached) {
+    let checkResponded = false;
+    try {
+      const check = await driveFetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(cached)}?fields=id,name,mimeType,trashed,parents`);
+      checkResponded = true;
+      if (check.ok) {
+        const data = await check.json();
+        if (data?.id && data?.mimeType === "application/json" && !data?.trashed) return cached;
+      }
+    } catch {
+      return cached;
+    }
+    if (checkResponded) await SecureStore.deleteItemAsync(FILE_KEY);
+  }
+
+  const inFolder = await findBackupFileInFolder(folderId);
+  if (inFolder) {
+    await SecureStore.setItemAsync(FILE_KEY, inFolder);
+    return inFolder;
+  }
+
+  // The file may live in one of the other duplicate folders (e.g.
+  // after the cached folder id was lost). Adopt it — and its folder —
+  // instead of creating a second file.
+  const anywhere = await findBackupFileAnywhere();
+  if (anywhere) {
+    await SecureStore.setItemAsync(FILE_KEY, anywhere.id);
+    await SecureStore.setItemAsync(FOLDER_KEY, anywhere.folderId);
+    return anywhere.id;
+  }
+
+  return null;
 }
 
 async function getBackupBusinessRecordCount(json: string): Promise<number> {
@@ -665,22 +805,38 @@ async function getBackupBusinessRecordCount(json: string): Promise<number> {
   return count;
 }
 
+/**
+ * Upload the full backup to Google Drive — into ONE file, updated in
+ * place (2026-12-11, user confirmed: "one file — update the same
+ * file every time").
+ *
+ * `filename` is legacy: callers pass the local/phone file name
+ * (e.g. "SurgicalStore-Auto-Backup.json"), which used to become the
+ * Drive file name with a timestamp appended — a new file on every
+ * upload. The Drive file is now always DRIVE_BACKUP_FILE_NAME, so
+ * the argument is ignored for Drive naming.
+ *
+ * The file always holds the FULL current backup (all data, all time),
+ * never a delta. A failed update cannot corrupt it: Drive only
+ * commits a new revision of an existing file when the resumable
+ * upload completes (final chunk 200/201) — an interrupted session
+ * leaves the previous version intact, and the retry timer retries
+ * with a fresh session for the same file id.
+ */
 export async function uploadBackupToGoogleDrive(json: string, filename: string): Promise<string> {
+  void filename;
   const recordCount = await getBackupBusinessRecordCount(json);
   if (recordCount <= 0) {
     throw new Error("Google Drive backup blocked: this phone currently has no readable business records or pending transactions. Your existing Drive backups were left untouched.");
   }
 
   const folderId = await getOrCreateBackupFolder();
-  // Resumable upload avoids the small multipart-upload ceiling and is the
-  // supported Drive API path for large backup snapshots.
-  const cleanName = filename.replace(/\.json$/i, "").replace(/[^a-zA-Z0-9._-]/g, "-");
-  const uniqueName = `${cleanName}-${new Date().toISOString().replace(/[:.]/g, "-")}-${Date.now()}.json`;
-  const metadata = {
-    name: uniqueName,
-    mimeType: "application/json",
-    parents: [folderId],
-  };
+  // The one canonical file, if it already exists (persisted id, or
+  // found by exact name in this folder or anywhere in Drive). Null
+  // on the very first backup after this change — or if the file was
+  // deleted on Drive — in which case the session below creates it
+  // exactly once. Never a second file while the first still exists.
+  const existingFileId = await getOrCreateBackupFile(folderId);
 
   // Byte length (not string length) matters for multi-byte characters.
   let byteLength: number;
@@ -702,18 +858,27 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   // connection could never finish — every retry aborted at 120 s and
   // restarted from byte 0 ("uploading, then not uploaded, retry").
   const createSession = async (): Promise<string> => {
-    const session = await driveFetch(
-      "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json; charset=UTF-8",
-          "X-Upload-Content-Type": "application/json",
-          "X-Upload-Content-Length": String(byteLength),
-        },
-        body: JSON.stringify(metadata),
+    // Update (file exists): PATCH the resumable-upload URL for that
+    // file id — the Drive API's update path. The session replaces the
+    // file's content with a new revision; the file id never changes.
+    // Create (no file yet): POST the collection URL with the folder
+    // as parent, exactly as before.
+    const isUpdate = !!existingFileId;
+    const sessionUrl = isUpdate
+      ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existingFileId as string)}?uploadType=resumable&fields=id,name,webViewLink`
+      : "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink";
+    const metadata = isUpdate
+      ? { name: DRIVE_BACKUP_FILE_NAME, mimeType: "application/json" }
+      : { name: DRIVE_BACKUP_FILE_NAME, mimeType: "application/json", parents: [folderId] };
+    const session = await driveFetch(sessionUrl, {
+      method: isUpdate ? "PATCH" : "POST",
+      headers: {
+        "Content-Type": "application/json; charset=UTF-8",
+        "X-Upload-Content-Type": "application/json",
+        "X-Upload-Content-Length": String(byteLength),
       },
-    );
+      body: JSON.stringify(metadata),
+    });
     if (!session.ok) {
       const detail = await session.text().catch(() => "");
       throw new Error(`Google Drive upload session failed (${session.status})${detail ? `: ${detail.slice(0, 300)}` : ""}`);
@@ -726,17 +891,26 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt += 1) {
     const uploadUrl = await createSession();
     try {
-      return await uploadResumableBytes({
+      const fileId = await uploadResumableBytes({
         uploadUrl,
         bytes,
         fetchImpl: fetch as never,
         getToken: (force?: boolean) => getAccessToken(force),
       });
+      // Persist the canonical file id (a create returns it for the
+      // first time; an update returns the same id). Later uploads
+      // then find it without searching.
+      if (fileId) await SecureStore.setItemAsync(FILE_KEY, fileId);
+      return fileId;
     } catch (error) {
       // The session itself expired (404 on the status query): the
       // session URL is dead, so one fresh session and one more try.
-      // Any other failure (network, auth, fatal) is reported as-is —
-      // the caller's retry timer retries it later with a new session.
+      // For an update the fresh session is for the same file id; for
+      // a create it is a fresh session whose file only materialises
+      // on completion, so a dead session can never leave a duplicate
+      // behind. Any other failure (network, auth, fatal) is reported
+      // as-is — the caller's retry timer retries it later with a new
+      // session.
       if (
         error instanceof ResumableUploadError &&
         error.code === "session-dead" &&
@@ -756,15 +930,20 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   throw new Error("Google Drive backup upload failed. Please retry the backup.");
 }
 
-export async function listGoogleDriveBackups(): Promise<Array<{ id: string; name: string; createdTime?: string; size?: string }>> {
+export async function listGoogleDriveBackups(): Promise<Array<{ id: string; name: string; createdTime?: string; modifiedTime?: string; size?: string }>> {
   // Search all app-created Surgical Store backup files, not only the cached
   // folder ID. This is important after Android clear-data / reinstall because
   // SecureStore and the cached folder ID may be gone while Drive data remains.
+  // Ordered by modifiedTime, not createdTime: the single canonical file
+  // (SurgicalStore-Backup.json, 2026-12-11) is updated in place, so its
+  // createdTime stays at its first creation while its modifiedTime is
+  // always the latest backup — restore must try it first. Old
+  // timestamped files are still listed, untouched, for restore.
   const q = encodeURIComponent(
     `trashed = false and mimeType = 'application/json' and name contains '${BACKUP_NAME_PREFIX}'`,
   );
   const res = await driveFetch(
-    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=createdTime desc&fields=files(id,name,createdTime,size,parents)&pageSize=100`,
+    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,createdTime,modifiedTime,size,parents)&pageSize=100`,
   );
   if (!res.ok) throw new Error(`Google Drive backup list failed (${res.status}).`);
   const data = await res.json();
