@@ -769,6 +769,7 @@ function DriveBackupDot({ online }: { online: boolean }) {
   const [uploadStale, setUploadStale] = useState(false);
   const [pendingChanges, setPendingChanges] = useState(0);
   const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupTarget, setBackupTarget] = useState<string>("");
 
   useEffect(() => {
     let active = true;
@@ -778,6 +779,7 @@ function DriveBackupDot({ online }: { online: boolean }) {
       setStatus(value.status);
       setPendingChanges(value.pendingChanges);
       setBackupError(value.error);
+      setBackupTarget(value.backupTarget);
       if (value.lastSuccessfulAt) setLastSuccessfulAt(value.lastSuccessfulAt);
       setUploadStale(value.uploadStale);
       // Keep the last status-change time for every status, not just
@@ -837,6 +839,9 @@ function DriveBackupDot({ online }: { online: boolean }) {
             <Text style={styles.statusModalState}>{label}</Text>
             <Text style={styles.statusModalText}>Status: {status.replace("_", " ")}</Text>
             <Text style={styles.statusModalText}>Unuploaded changes: {pendingChanges}</Text>
+            {!!backupTarget && (
+              <Text style={styles.statusModalText}>Drive file: {backupTarget}</Text>
+            )}
             <Text style={styles.statusModalText}>
               Last successful backup: {lastSuccessfulAt ? new Date(lastSuccessfulAt).toLocaleString() : "Not recorded yet"}
             </Text>

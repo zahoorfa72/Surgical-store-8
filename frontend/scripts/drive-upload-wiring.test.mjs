@@ -57,22 +57,17 @@ test("online purchase lands in the cache and schedules a backup (offline.tsx)", 
   );
 });
 
-test("a backgrounded upload attempt arms a retry instead of being dropped", () => {
+test("auto backup is not dropped just because the app backgrounded", () => {
   const auto = read("frontend/src/auto-backup.ts");
-  const fn = auto.slice(auto.indexOf("async function uploadLatestToDrive"));
-  assert.match(
-    fn,
-    /if \(AppState\.currentState !== "active"\) \{[^}]*armDriveRetryTimer\(\{ allowBackground: true \}\)/s,
-    "inactive uploadLatestToDrive must arm a retry timer",
-  );
+  const fn = auto.slice(auto.indexOf("async function uploadLatestToDrive"), auto.indexOf("export function scheduleAutomaticGoogleDriveBackup"));
+  assert.ok(!fn.includes('AppState.currentState !== "active"'), "auto upload must not bail solely on AppState (manual/daily already upload in background)");
+  assert.ok(auto.includes("armDriveRetryTimer({ allowBackground: true })"), "a failed background attempt must arm a retry");
 });
 
-test("manual Backup now records a failure and arms a retry", () => {
+test("manual Backup now uses the shared coordinator (failure publishes + retries there)", () => {
   const screen = read("frontend/app/backup-restore.tsx");
-  assert.ok(
-    screen.includes("noteDriveUploadFailed(e)"),
-    "manual backup failure must call noteDriveUploadFailed",
-  );
+  assert.ok(screen.includes('uploadDriveBackupNow(makeBackup, { source: "manual" })'), "manual must use the one coordinator, not bypass the lock");
+  assert.ok(!screen.includes("uploadBackupToGoogleDrive("), "manual must not call the Drive uploader directly");
 });
 
 test("resumable-upload status check sends an Authorization header", () => {
@@ -209,7 +204,7 @@ test("chunked upload classifies network errors instead of leaking the raw fetch 
   // The uploader re-throws the raw error and google-drive.ts maps
   // it at the upload boundary, where publishStatus() sanitises it.
   const drive = read("frontend/src/google-drive.ts");
-  const uploadFn = drive.slice(drive.indexOf("export async function uploadBackupToGoogleDrive"));
+  const uploadFn = drive.slice(drive.indexOf("async function uploadBackupToGoogleDriveOnce"));
   assert.match(
     uploadFn,
     /classifyDriveError\(error\) === "network"/,
@@ -299,10 +294,10 @@ test("stuck-pending watchdog: a hung upload is cleared and retried, never strand
   // stranded flag: the upload early-return, the retry timer armer,
   // the AppState/NetInfo recovery path, and a periodic check.
   const uploadFn = auto.slice(auto.indexOf("async function uploadLatestToDrive"));
-  assert.ok(uploadFn.includes("if (!resetStaleUpload()) return;"), "the upload early-return must clear a stale attempt first");
+  assert.ok(auto.includes("if (!resetStaleUpload()) return;"), "the upload early-return must clear a stale attempt first");
   assert.ok(auto.includes("resetStaleUpload();\n  // A timer armed"), "armDriveRetryTimer must clear a stale flag before deciding");
   assert.ok(auto.includes("const watchdogTimer = setInterval"), "a periodic watchdog must run while changes are pending");
-  assert.match(auto, /setInterval\(\(\) => \{\s*if \(driveDirty\) resetStaleUpload\(\);\s*\}, 60_000\)/s, "the watchdog must check every 60 s");
+  assert.match(auto, /setInterval\(\(\) => \{\s*if \(driveDirty \|\| driveUploading\) resetStaleUpload\(\);\s*\}, 60_000\)/s, "the watchdog must check every 60 s");
   assert.ok(auto.includes("clearInterval(watchdogTimer)"), "the watchdog timer must be cleared on cleanup");
 });
 
@@ -393,10 +388,10 @@ test("single-file backup: one folder, one file, updated in place (google-drive.t
 
   // The canonical file has one fixed name — no timestamp, no suffix.
   assert.ok(
-    drive.includes('export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Backup.json"'),
+    drive.includes('export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Single-Backup.json"'),
     "the canonical backup file must have one fixed name",
   );
-  const uploadFn = drive.slice(drive.indexOf("export async function uploadBackupToGoogleDrive"));
+  const uploadFn = drive.slice(drive.indexOf("async function uploadBackupToGoogleDriveOnce"));
   assert.ok(
     !uploadFn.includes("uniqueName"),
     "the upload must never build a timestamped unique file name again",
@@ -459,7 +454,8 @@ test("single-file backup: one folder, one file, updated in place (google-drive.t
   );
   assert.ok(fileFn.includes("return cached"), "a verified persisted file id must be reused");
   assert.ok(fileFn.includes("return inFolder"), "a file found in the folder must be reused");
-  assert.ok(fileFn.includes("return anywhere.id"), "a file found in another duplicate folder must be adopted, not duplicated");
+  assert.ok(!drive.includes("findBackupFileAnywhere"), "must not adopt a file from an old duplicate folder");
+  assert.ok(fileFn.includes("data.parents.includes(folderId)"), "cached file must live in the new single folder");
   assert.match(
     fileFn,
     /catch \{\s*return cached;\s*\}/,
@@ -522,4 +518,35 @@ test("backup uploads in chunks with resume, never one PUT with a whole-file time
     /catch \{\s*return cached;\s*\}/,
     "a failed folder check must keep the cached folder id, not delete it",
   );
+});
+
+test("one NEW folder/file, every path serialized through one coordinator", () => {
+  const drive = read("frontend/src/google-drive.ts");
+  const auto = read("frontend/src/auto-backup.ts");
+  const screen = read("frontend/app/backup-restore.tsx");
+  const offline = read("frontend/src/offline.tsx");
+  // Distinct names cannot collide with the 13 old folders/files.
+  assert.ok(drive.includes('export const DRIVE_BACKUP_FOLDER_NAME = "Surgical Store Single Backup"'));
+  assert.ok(drive.includes('export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Single-Backup.json"'));
+  assert.ok(drive.includes('"ssm.google-drive.single-folder.v1"'), "new folder id key forces a fresh folder after this fix");
+  assert.ok(drive.includes('"ssm.google-drive.single-file.v1"'), "new file id key forces a fresh file after this fix");
+  assert.ok(!drive.includes('const BACKUP_FOLDER_NAME = "Surgical Store Backups"'), "must not reuse an old duplicate folder");
+  // Drive-level queue: overlapping callers can never both create.
+  assert.ok(drive.includes("let driveUploadQueue"), "Drive uploads must be serialized");
+  assert.ok(drive.includes("driveUploadQueue.then(run, run)"), "second upload must wait for the first");
+  // Only auto-backup coordinator calls the Drive uploader.
+  assert.equal((auto.match(/uploadBackupToGoogleDrive\(/g) || []).length, 1, "exactly one upload call site, inside the coordinator");
+  assert.ok(auto.includes("export function uploadDriveBackupNow"), "shared coordinator must exist");
+  assert.ok(auto.includes('uploadDriveBackupNow(async () => json, { source: "daily" })'), "daily must use coordinator");
+  assert.ok(screen.includes('uploadDriveBackupNow(makeBackup, { source: "manual" })'), "manual must use coordinator");
+  assert.ok(!screen.includes("Creates a new dated backup"), "screen must not promise a new dated file");
+  // Auto reliability: capped debounce, no preflight abort, daily guard.
+  assert.ok(auto.includes("nextAutoBackupDelayMs(firstPendingAt, now, delayMs)"), "debounce must be capped from first pending change");
+  assert.ok(auto.includes("STILL attempt the upload"), "auto must not abort on preflight problem while manual succeeds");
+  assert.ok(auto.includes("if (dailyBackupRunning) return dailyBackupRunning;"), "daily must be single-flight");
+  assert.ok(auto.includes("DAILY_RETRY_MIN_INTERVAL_MS"), "failed daily must not rerun every minute");
+  assert.ok(auto.includes("const today = localDateStamp(now);"), "daily date must be local, not UTC");
+  // Popup proves which target/build is running.
+  assert.ok(offline.includes("Drive file: {backupTarget}"), "popup must show exact Drive folder/file");
+  assert.ok(auto.includes("backupBuild: DRIVE_BACKUP_BUILD_MARKER"), "status must carry build marker");
 });
