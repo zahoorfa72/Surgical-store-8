@@ -25,7 +25,11 @@ export const DRIVE_FETCH_TIMEOUT_MS = 30_000;
 // Google Sign-In SDK call must fail as a network error, never hang.
 export const DRIVE_TOKEN_TIMEOUT_MS = 30_000;
 const TOKEN_KEY = "ssm.google-drive.token.v2";
-const FOLDER_KEY = "ssm.google-drive.folder.v2";
+// Legacy keys are deliberately NOT reused: PR #68 adopted one of the
+// old duplicate folders, while the user now requires this fix to
+// create one NEW folder/file and then modify that same file forever.
+const LEGACY_FOLDER_KEY = "ssm.google-drive.folder.v2";
+const FOLDER_KEY = "ssm.google-drive.single-folder.v1";
 // Single-file backup (2026-12-11, user confirmed: "Yes, one file —
 // update the same file every time"). The user's Drive had 13 separate
 // "Surgical Store Backups" folders (Sep 28, Oct 18, Oct 20, Oct 27,
@@ -40,8 +44,12 @@ const FOLDER_KEY = "ssm.google-drive.folder.v2";
 // the app. This overrides the old rule that uploads create a new
 // timestamped file each time and never overwrite old Drive files.
 // The old folders/files are left untouched — nothing is deleted.
-export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Backup.json";
-const FILE_KEY = "ssm.google-drive.backup-file.v1";
+export const DRIVE_BACKUP_FOLDER_NAME = "Surgical Store Single Backup";
+export const DRIVE_BACKUP_FILE_NAME = "SurgicalStore-Single-Backup.json";
+export const DRIVE_BACKUP_TARGET_LABEL = `${DRIVE_BACKUP_FOLDER_NAME}/${DRIVE_BACKUP_FILE_NAME}`;
+export const DRIVE_BACKUP_BUILD_MARKER = "single-file-v2";
+const LEGACY_FILE_KEY = "ssm.google-drive.backup-file.v1";
+const FILE_KEY = "ssm.google-drive.single-file.v1";
 const BACKUP_NAME_PREFIX = "SurgicalStore-";
 const CLIENT_ID_KEY = "ssm.google-drive.client-id.v1";
 
@@ -221,6 +229,8 @@ export async function clearGoogleDriveConnection(): Promise<void> {
   await SecureStore.deleteItemAsync(TOKEN_KEY);
   await SecureStore.deleteItemAsync(FOLDER_KEY);
   await SecureStore.deleteItemAsync(FILE_KEY);
+  await SecureStore.deleteItemAsync(LEGACY_FOLDER_KEY);
+  await SecureStore.deleteItemAsync(LEGACY_FILE_KEY);
 }
 
 export type GoogleDriveConnectionCheck = {
@@ -570,7 +580,7 @@ export async function verifyGoogleDriveConnection(): Promise<void> {
   }
 }
 
-const BACKUP_FOLDER_NAME = "Surgical Store Backups";
+const BACKUP_FOLDER_NAME = DRIVE_BACKUP_FOLDER_NAME;
 
 /**
  * Find the one canonical backup folder.
@@ -619,7 +629,7 @@ async function getOrCreateBackupFolder(): Promise<string> {
       checkResponded = true;
       if (check.ok) {
         const data = await check.json();
-        if (data?.id && data?.mimeType === "application/vnd.google-apps.folder" && !data?.trashed) return cached;
+        if (data?.id && data?.name === BACKUP_FOLDER_NAME && data?.mimeType === "application/vnd.google-apps.folder" && !data?.trashed) return cached;
       }
     } catch {
       return cached;
@@ -691,41 +701,11 @@ async function findBackupFileInFolder(folderId: string): Promise<string | null> 
 }
 
 /**
- * Find the canonical backup file anywhere in Drive, whatever folder
- * it ended up in (e.g. the cached folder was one of the 13 duplicates
- * and the file lives in another one). Returns the file id and the id
- * of the folder it actually lives in, so that folder becomes the
- * canonical one. Throws when the search itself fails.
- */
-async function findBackupFileAnywhere(): Promise<{ id: string; folderId: string } | null> {
-  const q = encodeURIComponent(
-    `name = '${DRIVE_BACKUP_FILE_NAME}' and mimeType = 'application/json' and trashed = false`,
-  );
-  const res = await driveFetch(
-    `https://www.googleapis.com/drive/v3/files?q=${q}&orderBy=modifiedTime desc&fields=files(id,name,modifiedTime,parents)&pageSize=10`,
-  );
-  if (!res.ok) {
-    const detail = await res.text().catch(() => "");
-    throw new Error(
-      `Google Drive backup file search failed (${res.status})${detail ? `: ${detail.slice(0, 200)}` : ""}`,
-    );
-  }
-  const data = await res.json();
-  if (!Array.isArray(data?.files)) return null;
-  for (const file of data.files) {
-    const id = String(file?.id ?? "");
-    const parents = Array.isArray(file?.parents) ? file.parents : [];
-    if (id && parents.length) return { id, folderId: String(parents[0]) };
-  }
-  return null;
-}
-
-/**
  * Resolve the single canonical backup file, or null when it does not
  * exist yet (the caller then creates it once, via the upload session).
  *
- * Order: the persisted file id (verified against Drive), then a search
- * inside the canonical folder, then a Drive-wide search by exact name.
+ * Order: the persisted file id (verified against Drive), then an
+ * exact-name search inside the new canonical folder only.
  * Only a Drive response that positively shows the file is gone or
  * wrong may drop the cached id — the same rule as the folder: a
  * thrown error (network failure, expired login) means the check could
@@ -742,7 +722,7 @@ async function getOrCreateBackupFile(folderId: string): Promise<string | null> {
       checkResponded = true;
       if (check.ok) {
         const data = await check.json();
-        if (data?.id && data?.mimeType === "application/json" && !data?.trashed) return cached;
+        if (data?.id && data?.name === DRIVE_BACKUP_FILE_NAME && data?.mimeType === "application/json" && !data?.trashed && Array.isArray(data?.parents) && data.parents.includes(folderId)) return cached;
       }
     } catch {
       return cached;
@@ -756,16 +736,10 @@ async function getOrCreateBackupFile(folderId: string): Promise<string | null> {
     return inFolder;
   }
 
-  // The file may live in one of the other duplicate folders (e.g.
-  // after the cached folder id was lost). Adopt it — and its folder —
-  // instead of creating a second file.
-  const anywhere = await findBackupFileAnywhere();
-  if (anywhere) {
-    await SecureStore.setItemAsync(FILE_KEY, anywhere.id);
-    await SecureStore.setItemAsync(FOLDER_KEY, anywhere.folderId);
-    return anywhere.id;
-  }
-
+  // Deliberately do NOT search the whole Drive or adopt a file from
+  // an old duplicate folder. The canonical file must live in the new
+  // single folder above; otherwise this fix would keep modifying an
+  // old backup instead of creating the requested new folder/file.
   return null;
 }
 
@@ -823,7 +797,7 @@ async function getBackupBusinessRecordCount(json: string): Promise<number> {
  * leaves the previous version intact, and the retry timer retries
  * with a fresh session for the same file id.
  */
-export async function uploadBackupToGoogleDrive(json: string, filename: string): Promise<string> {
+async function uploadBackupToGoogleDriveOnce(json: string, filename: string): Promise<string> {
   void filename;
   const recordCount = await getBackupBusinessRecordCount(json);
   if (recordCount <= 0) {
@@ -832,7 +806,7 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
 
   const folderId = await getOrCreateBackupFolder();
   // The one canonical file, if it already exists (persisted id, or
-  // found by exact name in this folder or anywhere in Drive). Null
+  // found by exact name in the new single folder). Null
   // on the very first backup after this change — or if the file was
   // deleted on Drive — in which case the session below creates it
   // exactly once. Never a second file while the first still exists.
@@ -930,12 +904,29 @@ export async function uploadBackupToGoogleDrive(json: string, filename: string):
   throw new Error("Google Drive backup upload failed. Please retry the backup.");
 }
 
+// Every caller (manual, auto, daily, background, retry) is serialized
+// through this queue. Before this, manual and daily uploads bypassed
+// the auto-upload lock: overlapping attempts could both see "no file
+// yet" and both create one, and the daily interval could start a new
+// upload every minute while the previous was still running. Queueing
+// here makes duplicate creation impossible even if a caller overlaps.
+let driveUploadQueue: Promise<unknown> = Promise.resolve();
+export function uploadBackupToGoogleDrive(json: string, filename: string): Promise<string> {
+  const run = () => uploadBackupToGoogleDriveOnce(json, filename);
+  const result = driveUploadQueue.then(run, run);
+  driveUploadQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
 export async function listGoogleDriveBackups(): Promise<Array<{ id: string; name: string; createdTime?: string; modifiedTime?: string; size?: string }>> {
   // Search all app-created Surgical Store backup files, not only the cached
   // folder ID. This is important after Android clear-data / reinstall because
   // SecureStore and the cached folder ID may be gone while Drive data remains.
   // Ordered by modifiedTime, not createdTime: the single canonical file
-  // (SurgicalStore-Backup.json, 2026-12-11) is updated in place, so its
+  // (SurgicalStore-Single-Backup.json, 2026-12-11) is updated in place, so its
   // createdTime stays at its first creation while its modifiedTime is
   // always the latest backup — restore must try it first. Old
   // timestamped files are still listed, untouched, for restore.

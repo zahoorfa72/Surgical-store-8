@@ -8,6 +8,24 @@
 
 export const DRIVE_RETRY_INITIAL_MS = 30_000;
 export const DRIVE_RETRY_MAX_MS = 300_000;
+export const DRIVE_AUTO_BACKUP_MAX_WAIT_MS = 15_000;
+
+/**
+ * A change may be debounced briefly so several edits upload together,
+ * but repeated cache/API notifications must not keep pushing the
+ * 7-second timer forever. Manual backup is immediate; auto backup was
+ * often starved by this resetting while the app was busy, then the
+ * user backgrounded/killed it before the timer ever fired.
+ */
+export function nextAutoBackupDelayMs(
+  firstPendingAtMs: number | null,
+  nowMs: number,
+  requestedDelayMs: number,
+): number {
+  if (!firstPendingAtMs || !Number.isFinite(firstPendingAtMs)) return requestedDelayMs;
+  const deadline = firstPendingAtMs + DRIVE_AUTO_BACKUP_MAX_WAIT_MS;
+  return Math.max(0, Math.min(requestedDelayMs, deadline - nowMs));
+}
 
 /** Next retry delay after one more failure: double, capped at 5 minutes. */
 export function nextDriveRetryDelayMs(currentDelayMs: number): number {
@@ -66,6 +84,9 @@ const NON_BUSINESS_STORAGE_KEYS = new Set([
   "ssm.connectionmode.v2",
   "ssm.google-drive.token.v2",
   "ssm.google-drive.folder.v2",
+  "ssm.google-drive.backup-file.v1",
+  "ssm.google-drive.single-folder.v1",
+  "ssm.google-drive.single-file.v1",
   "ssm.google-drive.client-id.v1",
   "ssm.autoBackup.last",
   "ssm.auto-backup-dir",

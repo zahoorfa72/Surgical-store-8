@@ -9,6 +9,8 @@ import {
   DRIVE_RETRY_INITIAL_MS,
   DRIVE_RETRY_MAX_MS,
   nextDriveRetryDelayMs,
+  DRIVE_AUTO_BACKUP_MAX_WAIT_MS,
+  nextAutoBackupDelayMs,
   shouldMarkDailyBackupComplete,
   countRecordsInCache,
   countBusinessStorageKeys,
@@ -32,6 +34,16 @@ test("retry backoff starts at 30s, doubles, and caps at 5 minutes", () => {
   // Stays capped, never grows past 5 minutes.
   assert.equal(nextDriveRetryDelayMs(300_000), 300_000);
   assert.equal(nextDriveRetryDelayMs(999_999), 300_000);
+});
+
+test("auto-backup debounce cannot be reset forever", () => {
+  assert.equal(DRIVE_AUTO_BACKUP_MAX_WAIT_MS, 15_000);
+  assert.equal(nextAutoBackupDelayMs(null, 1_000, 7_000), 7_000);
+  assert.equal(nextAutoBackupDelayMs(1_000, 2_000, 7_000), 7_000);
+  // Repeated notifications at 10s/14s cannot push past first+15s.
+  assert.equal(nextAutoBackupDelayMs(1_000, 11_000, 7_000), 5_000);
+  assert.equal(nextAutoBackupDelayMs(1_000, 15_000, 7_000), 1_000);
+  assert.equal(nextAutoBackupDelayMs(1_000, 20_000, 7_000), 0);
 });
 
 test("daily backup is complete only when Drive actually got the upload", () => {
