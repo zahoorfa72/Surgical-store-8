@@ -16,7 +16,7 @@ import * as ImagePicker from "expo-image-picker";
 import * as DocumentPicker from "expo-document-picker";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { recognizeText, isSupported } from "expo-mlkit-ocr";
-import { extractText, getPageCount, isAvailable as isPdfTextExtractAvailable } from "expo-pdf-text-extract";
+import { extractTextFromPage, getPageCount, isAvailable as isPdfTextExtractAvailable } from "expo-pdf-text-extract";
 import PdfThumbnail from "react-native-pdf-thumbnail";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
@@ -46,7 +46,7 @@ function recognitionLines(result: any): string[] {
         x: Number(box?.x ?? 0),
         centerY: Number(box?.y ?? 0) + Number(box?.height ?? 0) / 2,
         height: Math.max(1, Number(box?.height ?? 1)),
-        hasBox: Number.isFinite(Number(box?.y)) && Number.isFinite(Number(box?.height)),
+        hasBox: !!box && [box.x, box.y, box.width, box.height].every((value: any) => typeof value === "number" && Number.isFinite(value)) && box.width > 0 && box.height > 0,
       };
     })
     .filter((line: any) => line.text && line.hasBox);
@@ -77,8 +77,16 @@ function recognitionLines(result: any): string[] {
       .flatMap((block: any) => (block?.lines ?? []).map((line: any) => String(line?.text ?? "")));
   }
 
+  const unpositionedLines = (result?.blocks ?? [])
+    .flatMap((block: any) => block?.lines ?? [])
+    .filter((line: any) => {
+      const box = line?.boundingBox;
+      return !box || ![box.x, box.y, box.width, box.height].every((value: any) => typeof value === "number" && Number.isFinite(value));
+    })
+    .map((line: any) => String(line?.text ?? "").trim())
+    .filter(Boolean);
   const textLines = positioned.length ? [] : String(result?.text ?? "").split(/\r?\n/);
-  return [...blockLines, ...textLines]
+  return [...blockLines, ...unpositionedLines, ...textLines]
     .map((line) => line.trim())
     .filter(Boolean)
     .filter((line, index, all) => {
@@ -322,7 +330,12 @@ export function OrderImageScannerModal({
     let aiApplied = false;
     if (uncertain.length) {
       const aiInputs = uncertain.map(({ parsed }) => `${parsed.quantity} x ${parsed.itemText}`);
-      const aiLines = await enhanceOrderLinesWithAI(aiInputs, products);
+      let aiLines: string[] = aiInputs;
+      try {
+        aiLines = await enhanceOrderLinesWithAI(aiInputs, products);
+      } catch {
+        // AI is optional; preserve the OCR and inventory matching results.
+      }
       for (let index = 0; index < uncertain.length; index++) {
         const candidate = uncertain[index];
         const aiLine = aiLines[index] ?? aiInputs[index];
@@ -396,10 +409,6 @@ export function OrderImageScannerModal({
 
   const pickPdf = async () => {
     try {
-      if (!isSupported()) {
-        Alert.alert("OCR unavailable", "On-device OCR is not supported on this device.");
-        return;
-      }
       if (!isPdfTextExtractAvailable()) {
         Alert.alert("PDF scan requires an app update", "PDF scanning needs the updated Android app build. Install the new APK after it is built.");
         return;
@@ -425,37 +434,73 @@ export function OrderImageScannerModal({
       if (!Number.isInteger(pageCount) || pageCount < 1) {
         throw new Error("The PDF does not contain readable pages.");
       }
+      setSourceLabel(`${asset.name || "PDF order"} • ${pageCount} pages`);
 
       const allLines: string[] = [];
+      const unreadablePages: number[] = [];
       let firstPageUri = "";
+
+      // Process every page independently. Digital pages use selectable PDF
+      // text; scanned pages use rendered-page OCR. Mixed PDFs are supported.
       for (let page = 0; page < pageCount; page++) {
-        setProcessingText(`Reading PDF page ${page + 1} of ${pageCount} with OCR…`);
-        const thumbnail = await PdfThumbnail.generate(asset.uri, page, {
-          maxWidth: 2200,
-          maxHeight: 3200,
-          quality: 90,
-        });
-        if (page === 0) {
-          firstPageUri = thumbnail.uri;
-          setImageUri(thumbnail.uri);
-        }
-        const pageResult = await recognizeText(thumbnail.uri);
-        allLines.push(...recognitionLines(pageResult));
-      }
+        const pageNumber = page + 1;
+        setProcessingText(`Reading PDF page ${pageNumber} of ${pageCount}…`);
 
-      // Some supplier PDFs contain embedded selectable text rather than a scanned
-      // page image. Keep OCR first, and use native PDF text only when OCR found no text.
-      if (allLines.length === 0) {
+        let embeddedLines: string[] = [];
         try {
-          const embeddedText = await extractText(asset.uri);
-          allLines.push(...embeddedText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean));
+          const pageText = await extractTextFromPage(asset.uri, pageNumber);
+          embeddedLines = pageText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
         } catch {
-          // A scanned/image-only PDF legitimately has no embedded text.
+          // Scanned pages may have no selectable text.
         }
+
+        let ocrLines: string[] = [];
+        if (isSupported()) {
+          try {
+            const thumbnail = await PdfThumbnail.generate(asset.uri, page, {
+              maxWidth: 2200,
+              maxHeight: 3200,
+              quality: 90,
+            });
+            if (!firstPageUri) {
+              firstPageUri = thumbnail.uri;
+              setImageUri(thumbnail.uri);
+            }
+            ocrLines = recognitionLines(await recognizeText(thumbnail.uri));
+          } catch {
+            // Keep any selectable text if page rendering/OCR is unavailable.
+          }
+        }
+
+        const embeddedRows = embeddedLines.filter((line) => parseOrderLine(line)).length;
+        const ocrRows = ocrLines.filter((line) => parseOrderLine(line)).length;
+        const chosenLines = embeddedRows > ocrRows
+          ? embeddedLines
+          : ocrRows > embeddedRows
+            ? ocrLines
+            : embeddedRows > 0
+              ? embeddedLines
+              : embeddedLines.length >= ocrLines.length
+                ? embeddedLines
+                : ocrLines;
+
+        if (chosenLines.length) allLines.push(...chosenLines);
+        else unreadablePages.push(pageNumber);
       }
 
-      setProcessingText("Matching OCR rows with inventory…");
-      await processOcrLines(allLines, firstPageUri, asset.name || "PDF order");
+      if (!allLines.length) {
+        throw new Error(`No readable text was found in any of the ${pageCount} PDF pages. The PDF may be password-protected, damaged, or too blurry to scan.`);
+      }
+
+      setProcessingText(`Matching rows found across ${pageCount} PDF page(s) with inventory…`);
+      await processOcrLines(allLines, firstPageUri, `${asset.name || "PDF order"} • ${pageCount} pages`);
+
+      if (unreadablePages.length) {
+        Alert.alert(
+          "Some PDF pages could not be read",
+          `Processed readable pages. Could not read page(s): ${unreadablePages.join(", ")}. Scan those pages as images to add their items.`,
+        );
+      }
     } catch (error: any) {
       Alert.alert(
         "Could not read PDF",
