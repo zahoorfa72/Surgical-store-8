@@ -15,7 +15,7 @@ import { TransactionDateField } from "@/src/components/date-calendar";
 import { makeStyles, useTheme } from "@/src/theme";
 import { storage } from "@/src/utils/storage";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
-import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 
 type Line = { id: string; name: string; quantity: number; unit_cost: number; batch_number: string; expiry_date: string; non_expiring: boolean };
 
@@ -136,7 +136,7 @@ export default function Purchase() {
   const total = lines.reduce((sum, line) => sum + line.quantity * Math.max(0, Number(line.unit_cost ?? 0)), 0);
   const supplierName = suppliers?.find((s) => s.id === supplierId)?.name ?? "No supplier";
   const filteredSuppliers = useMemo(
-    () => fuzzyFilter(suppliers ?? [], supplierSearch ?? "", [(s: any) => s.name, (s: any) => s.phone, (s: any) => s.address]),
+    () => nameSearchFilter(suppliers ?? [], supplierSearch ?? "", [(s: any) => s.name, (s: any) => s.phone, (s: any) => s.address]),
     [suppliers, supplierSearch],
   );
 

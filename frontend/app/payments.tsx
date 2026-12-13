@@ -17,7 +17,8 @@ import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, mo
 import { makeStyles, useTheme } from "@/src/theme";
 import { getHiddenSupplierIds, useFakeFinanceDisplay, fakePurchaseNetTotal, fakePaymentAmount, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { addAppNotification } from "@/src/notification-center";
-import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
+import { groupLedgerByParty } from "@/src/utils/ledger-groups";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
 
 function sanitizeNonNegativeAmount(value: string): string {
@@ -105,8 +106,18 @@ export default function Payments() {
   const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
   const [partyDropdownOpen, setPartyDropdownOpen] = useState(false);
   const [partyDropdownSearch, setPartyDropdownSearch] = useState("");
-  const [collapsedPartyGroups, setCollapsedPartyGroups] = useState<Set<string>>(new Set());
-  useEffect(() => { setSelectedPartyId(null); setPartyDropdownSearch(""); }, [tab]);
+  // Ledger dropdown sections start COLLAPSED (one card per supplier /
+  // customer, same card style as the Purchases supplier sections);
+  // tapping a card opens
+  // only that party's entries. Selecting a party in the top dropdown
+  // forces that party's section open.
+  const [expandedLedgerGroups, setExpandedLedgerGroups] = useState<Set<string>>(new Set());
+  const toggleLedgerGroup = (key: string) => setExpandedLedgerGroups((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  useEffect(() => { setSelectedPartyId(null); setPartyDropdownSearch(""); setExpandedLedgerGroups(new Set()); }, [tab]);
   const [historyFromDate, setHistoryFromDate] = useState("");
   const [historyToDate, setHistoryToDate] = useState("");
   const setTransferOpen = draftFieldSetter(setPaymentDraft, "transferOpen");
@@ -139,7 +150,9 @@ export default function Payments() {
   );
   const selectedParty = allVisibleParties.find((p) => p.id === selectedPartyId) ?? null;
   const dropdownParties = useMemo(
-    () => fuzzyFilter(allVisibleParties, partyDropdownSearch, [(x: any) => x.name, (x: any) => x.phone, (x: any) => x.address]),
+    // Same party-search rule as Purchases: typing "Mansoor" must not also
+    // list other names that merely look similar to the fuzzy matcher.
+    () => nameSearchFilter(allVisibleParties, partyDropdownSearch, [(x: any) => x.name, (x: any) => x.phone, (x: any) => x.address]),
     [allVisibleParties, partyDropdownSearch],
   );
   const visiblePartyIds = useMemo(() => new Set(visibleParties.map((p) => p.id)), [visibleParties]);
@@ -357,19 +370,35 @@ export default function Payments() {
   ));
   // Group each party's payment history so every supplier/customer is shown
   // separately, and refunds are clearly labelled.
-  const paymentsByParty = (() => {
-    const groups: Record<string, { name: string; rows: Payment[] }> = {};
-    for (const p of recentPayments) {
-      const key = p.party_id || p.party_name || "—";
-      (groups[key] ||= { name: p.party_name || "—", rows: [] }).rows.push(p);
-    }
-    return Object.values(groups).sort((a, b) => a.name.localeCompare(b.name));
-  })();
   const isRefundKind = (k: string) => k === "supplier_refund" || k === "customer_refund";
+  const paymentsByParty = groupLedgerByParty(
+    recentPayments,
+    (p) => p.party_id,
+    (p) => p.party_name,
+    (p) => {
+      const amt = fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : Number(p.amount ?? 0);
+      return isRefundKind(p.kind) ? -amt : amt;
+    },
+  );
   // Supplier purchases are payable ledger entries. They create the supplier
   // balance when purchased; only a recorded Pay entry settles/cuts cash.
   const supplierPurchases = safePurchases
     .filter((p) => isSupplier && p.supplier_id && visiblePartyIds.has(p.supplier_id));
+  // Purchase payable ledger grouped by supplier for dropdown sections.
+  // Amount per row is the same net (after returns) the flat list showed,
+  // so group totals preserve every entry and amount exactly.
+  const payableBySupplier = groupLedgerByParty(
+    supplierPurchases,
+    (p) => p.supplier_id,
+    (p) => p.supplier_name,
+    (p) => {
+      const refunded = refundByPurchase[p.id] ?? 0;
+      const net = fakeFinanceDisplay
+        ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
+        : Math.max(0, Number(p.total ?? 0) - refunded);
+      return fakeFinanceDisplay ? fakeDisplayAmount(net) : net;
+    },
+  );
 
   const refundBySale = useMemo(() => {
     const totals: Record<string, number> = {};
@@ -540,29 +569,49 @@ export default function Payments() {
           }}
           ListFooterComponent={
             <View style={{ marginTop: 20, gap: 8 }}>
-              {isSupplier && supplierPurchases.length > 0 && (
+              {isSupplier && payableBySupplier.length > 0 && (
                 <>
                   <Text style={styles.sectionTitle}>Purchase payable ledger</Text>
-                  {supplierPurchases.map((p) => {
-                    const refunded = refundByPurchase[p.id] ?? 0;
-                    const net = fakeFinanceDisplay
-                      ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
-                      : Math.max(0, Number(p.total ?? 0) - refunded);
+                  {payableBySupplier.map((group) => {
+                    const groupKey = `payable-${group.id}`;
+                    const expanded = expandedLedgerGroups.has(groupKey) || selectedPartyId === group.id;
                     return (
-                      <View key={`purchase-payable-${p.id}`} style={styles.ledgerRow}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.ledgerName}>{p.supplier_name}</Text>
-                          <Text style={styles.ledgerMeta}>
-                            {p.ref_no} · {formatDate(p.created_at)}
-                            {refunded > 0 ? ` · returned ${money(fakeFinanceDisplay ? fakeDisplayAmount(refunded) : refunded)}` : " · Purchase added to supplier balance"}
-                          </Text>
-                        </View>
-                        <View style={{ alignItems: "flex-end" }}>
-                          <Text style={styles.ledgerAmt}>{money(fakeFinanceDisplay ? fakeDisplayAmount(net) : net)}</Text>
-                          {refunded > 0 && (
-                            <Text style={styles.ledgerStruck}>{money(fakeFinanceDisplay ? fakeDisplayAmount(p.total) : p.total)}</Text>
-                          )}
-                        </View>
+                      <View key={groupKey} style={{ gap: 6 }} testID={`payable-supplier-${group.name}`}>
+                        <Pressable
+                          style={styles.ledgerGroupHeader}
+                          testID={`payable-supplier-dropdown-${group.id}`}
+                          onPress={() => toggleLedgerGroup(groupKey)}
+                        >
+                          <View style={styles.ledgerGroupIcon}>
+                            <MaterialDesignIcons name="domain" size={16} color={colors.brandPrimary} />
+                          </View>
+                          <Text style={styles.ledgerGroupName} numberOfLines={1}>{group.name} ({group.rows.length})</Text>
+                          <Text style={styles.ledgerAmt}>{money(group.total)}</Text>
+                          <MaterialDesignIcons name={expanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                        </Pressable>
+                        {expanded && group.rows.map((p) => {
+                          const refunded = refundByPurchase[p.id] ?? 0;
+                          const net = fakeFinanceDisplay
+                            ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
+                            : Math.max(0, Number(p.total ?? 0) - refunded);
+                          return (
+                            <View key={`purchase-payable-${p.id}`} style={styles.ledgerRow}>
+                              <View style={{ flex: 1 }}>
+                                <Text style={styles.ledgerName}>{p.supplier_name}</Text>
+                                <Text style={styles.ledgerMeta}>
+                                  {p.ref_no} · {formatDate(p.created_at)}
+                                  {refunded > 0 ? ` · returned ${money(fakeFinanceDisplay ? fakeDisplayAmount(refunded) : refunded)}` : " · Purchase added to supplier balance"}
+                                </Text>
+                              </View>
+                              <View style={{ alignItems: "flex-end" }}>
+                                <Text style={styles.ledgerAmt}>{money(fakeFinanceDisplay ? fakeDisplayAmount(net) : net)}</Text>
+                                {refunded > 0 && (
+                                  <Text style={styles.ledgerStruck}>{money(fakeFinanceDisplay ? fakeDisplayAmount(p.total) : p.total)}</Text>
+                                )}
+                              </View>
+                            </View>
+                          );
+                        })}
                       </View>
                     );
                   })}
@@ -571,20 +620,24 @@ export default function Payments() {
               {paymentsByParty.length > 0 && (
               <>
                 <Text style={styles.sectionTitle}>Recent {isSupplier ? "payments" : "receipts"} by {isSupplier ? "supplier" : "customer"}</Text>
-                {paymentsByParty.map((group) => (
-                  <View key={`grp-${group.name}`} style={{ gap: 6 }} testID={`party-payments-${group.name}`}>
+                {paymentsByParty.map((group) => {
+                  const groupKey = `payments-${group.id}`;
+                  const expanded = expandedLedgerGroups.has(groupKey) || selectedPartyId === group.id;
+                  return (
+                  <View key={groupKey} style={{ gap: 6 }} testID={`party-payments-${group.name}`}>
                     <Pressable
-                      style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
-                      onPress={() => setCollapsedPartyGroups((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(group.name)) next.delete(group.name); else next.add(group.name);
-                        return next;
-                      })}
+                      style={styles.ledgerGroupHeader}
+                      testID={`party-payments-dropdown-${group.id}`}
+                      onPress={() => toggleLedgerGroup(groupKey)}
                     >
-                      <Text style={styles.partyGroupName}>{group.name} ({group.rows.length})</Text>
-                      <MaterialDesignIcons name={collapsedPartyGroups.has(group.name) ? "chevron-down" : "chevron-up"} size={20} color={colors.muted} />
+                      <View style={styles.ledgerGroupIcon}>
+                        <MaterialDesignIcons name={isSupplier ? "domain" : "account"} size={16} color={colors.brandPrimary} />
+                      </View>
+                      <Text style={styles.ledgerGroupName} numberOfLines={1}>{group.name} ({group.rows.length})</Text>
+                      <Text style={[styles.ledgerAmt, group.total < 0 && { color: colors.error }]}>{group.total < 0 ? "-" : ""}{money(Math.abs(group.total))}</Text>
+                      <MaterialDesignIcons name={expanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
                     </Pressable>
-                    {!collapsedPartyGroups.has(group.name) && group.rows.map((p) => {
+                    {expanded && group.rows.map((p) => {
                       const refund = isRefundKind(p.kind);
                       return (
                         <View key={p.id} style={styles.ledgerRow} testID={`payment-${p.id}`}>
@@ -623,7 +676,8 @@ export default function Payments() {
                       );
                     })}
                   </View>
-                ))}
+                  );
+                })}
               </>
               )}
               {!isSupplier && safeBalanceTransfers.length > 0 && (
@@ -1056,6 +1110,9 @@ const useStyles = makeStyles((colors) => ({
   ledgerAmt: { fontSize: 15, fontWeight: "800", color: colors.brandPrimary },
   ledgerStruck: { fontSize: 11, color: colors.muted, textDecorationLine: "line-through", marginTop: 1 },
   partyGroupName: { fontSize: 13, fontWeight: "800", color: colors.onSurfaceSecondary, marginTop: 8 },
+  ledgerGroupHeader: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: colors.surfaceSecondary, borderRadius: 12, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 12, paddingVertical: 10 },
+  ledgerGroupIcon: { width: 30, height: 30, borderRadius: 8, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center" },
+  ledgerGroupName: { flex: 1, fontSize: 14, fontWeight: "800", color: colors.onSurface },
   dropdownField: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 10, paddingHorizontal: 14, height: 48, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
   dropdownText: { flex: 1, fontSize: 15, color: colors.onSurface },
   dropdownSearchWrap: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 12, paddingHorizontal: 14, height: 48, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },

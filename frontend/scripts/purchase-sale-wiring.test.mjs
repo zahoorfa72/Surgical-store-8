@@ -22,7 +22,7 @@ test("purchase picker selection survives going back (persisted in draft)", () =>
 test("supplier search exists in the purchase supplier picker", () => {
   const src = read("frontend/app/purchase.tsx");
   assert.match(src, /testID="purchase-supplier-search"/);
-  assert.match(src, /fuzzyFilter\(suppliers \?\? \[\], supplierSearch/);
+  assert.match(src, /nameSearchFilter\(suppliers \?\? \[\], supplierSearch/);
   assert.match(src, /filteredSuppliers\.map/);
 });
 
@@ -38,7 +38,7 @@ test("customer and supplier payments dropdowns filter to one party", () => {
   assert.match(src, /payments-supplier-dropdown/);
   assert.match(src, /payments-customer-dropdown/);
   assert.match(src, /selectedPartyId \? allVisibleParties\.filter/);
-  assert.match(src, /collapsedPartyGroups/);
+  assert.match(src, /expandedLedgerGroups/);
 });
 
 test("edit purchase adding products applies a delta when the lot is partly used", () => {

@@ -14,7 +14,7 @@ import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTi
 import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportProfit } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
-import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 
 // Shared sales/receipt list used by the Receipts tab (cashier) and the
 // Sales history modal (staff). Admins get inline edit/delete.
@@ -71,7 +71,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
     const q = search.trim().toLowerCase();
     const d = date.trim();
     const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d);
-    const searchFiltered = fuzzyFilter(
+    const searchFiltered = nameSearchFilter(
       sales ?? [],
       q,
       [(s) => s.invoice_no, (s) => s.customer_name],

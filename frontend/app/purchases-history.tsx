@@ -14,7 +14,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { DateCalendar } from "@/src/components/date-calendar";
 import { getHiddenSupplierIds } from "@/src/utils/finance-display";
 import { useFakeFinanceDisplay, fakePurchaseTotal, fakePurchaseNetTotal } from "@/src/utils/finance-display";
-import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 
 export default function PurchasesHistory() {
   const styles = useStyles();
@@ -68,7 +68,7 @@ export default function PurchasesHistory() {
   }, [purchases, hiddenSupplierIds]);
   const selectedSupplier = supplierOptions.find((x) => x.id === supplierFilterId) ?? null;
   const dropdownSuppliers = useMemo(
-    () => fuzzyFilter(supplierOptions, supplierDropdownSearch, [(x) => x.name]),
+    () => nameSearchFilter(supplierOptions, supplierDropdownSearch, [(x) => x.name]),
     [supplierOptions, supplierDropdownSearch],
   );
 
@@ -76,7 +76,10 @@ export default function PurchasesHistory() {
     const q = search.trim().toLowerCase();
     const d = date.trim();
     const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d);
-    const searchFiltered = fuzzyFilter(
+    // Party search must show only the typed supplier: the old fuzzy
+    // threshold also matched "Mamo dadu" / "New app transfer" for
+    // "Mansoor", so every supplier section stayed on screen.
+    const searchFiltered = nameSearchFilter(
       (purchases ?? []).filter((p) => !(p.supplier_id && hiddenSupplierIds.includes(p.supplier_id)) && (!supplierFilterId || p.supplier_id === supplierFilterId)),
       q,
       [(p) => p.ref_no, (p) => p.supplier_name],
@@ -115,10 +118,23 @@ export default function PurchasesHistory() {
             ), 0)
           : data.reduce((s, p) => s + Number(p.total ?? 0), 0);
         const refunded = data.reduce((s, p) => s + (refundByPurchase[p.id] ?? 0), 0);
-        return { title, data, gross, refunded, net: Math.max(0, gross - refunded) };
+        return { title, data, count: data.length, gross, refunded, net: Math.max(0, gross - refunded) };
       })
       .sort((a, b) => a.title.localeCompare(b.title));
   }, [filtered, refundByPurchase, fakeFinanceDisplay, products]);
+
+  // A collapsed section must contribute NO rows to the SectionList.
+  // Returning null from renderItem still creates a list cell per hidden
+  // purchase, and the list gap then stacks into the very large empty
+  // gaps seen between supplier cards. Empty data = no cells = no gap.
+  const visibleSections = useMemo(
+    () => sections.map((section) => ({
+      ...section,
+      data: collapsedSuppliers.has(section.title) ? [] : section.data,
+    })),
+    [sections, collapsedSuppliers],
+  );
+  const filterActive = !!search.trim() || !!date.trim() || !!supplierFilterId;
 
   const doDelete = async () => {
     if (!toDelete) return;
@@ -157,7 +173,14 @@ export default function PurchasesHistory() {
           placeholderTextColor={colors.muted}
           value={search}
           onChangeText={setSearch}
+          autoCapitalize="none"
+          autoCorrect={false}
         />
+        {!!search && (
+          <Pressable testID="purchase-search-clear" hitSlop={8} onPress={() => setSearch("")}>
+            <MaterialDesignIcons name="close-circle" size={20} color={colors.muted} />
+          </Pressable>
+        )}
       </View>
       <Pressable style={styles.dateWrap} onPress={() => setCalendarOpen(true)}>
         <MaterialDesignIcons name="calendar" size={20} color={colors.brandPrimary} />
@@ -202,23 +225,25 @@ export default function PurchasesHistory() {
         <>
         <View style={styles.allSupplierCard} testID="all-suppliers-purchase-total">
           <View style={{ flex: 1 }}>
-            <Text style={styles.allSupplierLabel}>All suppliers</Text>
+            <Text style={styles.allSupplierLabel}>
+              {selectedSupplier ? selectedSupplier.name : search.trim() ? `Search: ${search.trim()}` : "All suppliers"}
+            </Text>
             <Text style={styles.allSupplierSub}>
-              {date.trim() ? "Total for selected date" : "Total purchases — all time"}
+              {filterActive ? "Total for shown purchases only" : "Total purchases — all time"}
             </Text>
           </View>
           <Text style={styles.allSupplierTotal}>{money(allSupplierTotal)}</Text>
         </View>
         <SectionList
-          sections={sections}
+          sections={visibleSections}
           keyExtractor={(p) => p.id}
           stickySectionHeadersEnabled={false}
           contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 96, gap: 10 }}
           ListEmptyComponent={
             <EmptyState
               icon="truck-outline"
-              title="No purchases yet"
-              message="Restock your products and they will appear here."
+              title={filterActive ? "No purchases match your search" : "No purchases yet"}
+              message={filterActive ? "Clear the search, date or supplier filter to see all purchases." : "Restock your products and they will appear here."}
               testID="purchases-empty"
             />
           }
@@ -235,7 +260,7 @@ export default function PurchasesHistory() {
               <View style={styles.supplierIcon}>
                 <MaterialDesignIcons name="domain" size={16} color={colors.brandPrimary} />
               </View>
-              <Text style={styles.supplierName} numberOfLines={1}>{section.title}</Text>
+              <Text style={styles.supplierName} numberOfLines={1}>{section.title} ({section.count})</Text>
               <View style={styles.supplierTotals}>
                 <Text style={styles.supplierNet} testID={`supplier-net-${section.title}`}>{money(section.net)}</Text>
                 {section.refunded > 0 && (
@@ -245,8 +270,7 @@ export default function PurchasesHistory() {
               <MaterialDesignIcons name={collapsedSuppliers.has(section.title) ? "chevron-down" : "chevron-up"} size={22} color={colors.muted} />
             </Pressable>
           )}
-          renderItem={({ item, section }) => {
-            if (collapsedSuppliers.has(section.title)) return null;
+          renderItem={({ item }) => {
             const canEdit = admin;
             const refunded = refundByPurchase[item.id] ?? 0;
             const realNet = Math.max(0, Number(item.total ?? 0) - refunded);
