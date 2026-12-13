@@ -77,3 +77,40 @@ export function fuzzyFilter<T>(
     .slice(0, limit)
     .map((row) => row.item);
 }
+
+/**
+ * Search for a named party / record (supplier, customer, purchase ref).
+ *
+ * Unlike fuzzyFilter above — tuned for product names, where near matches
+ * help — a party search must show ONLY the party the user typed. With the
+ * 0.42 fuzzy threshold, searching "Mansoor" also matched "Mamo dadu"
+ * (similarity 0.43) and "New app transfer" ("transfer" vs "mansoor" = 0.50),
+ * so the Purchases screen showed every supplier (user report 2026-12-14).
+ *
+ * Rules:
+ * 1. If any item contains every typed word (case-insensitive, partial
+ *    words count: "mans" finds "Mansoor"), return only those items.
+ * 2. Otherwise (likely a typo, e.g. "mansor"), return only close matches
+ *    (similarity >= 0.65).
+ * 3. Otherwise return nothing — the screen shows its empty message
+ *    instead of all names.
+ */
+export function nameSearchFilter<T>(
+  items: T[],
+  query: string,
+  fields: FuzzyField<T>[],
+): T[] {
+  const q = normalize(query);
+  if (!q) return items;
+  const tokens = q.split(" ").filter(Boolean);
+  const exact = items.filter((item) => {
+    const haystack = fields.map((field) => normalize(field(item))).join(" ");
+    return tokens.every((token) => haystack.includes(token));
+  });
+  if (exact.length) return exact;
+  return items
+    .map((item, index) => ({ item, index, score: fuzzyScore(q, item, fields) }))
+    .filter((row) => row.score >= 0.65)
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((row) => row.item);
+}
