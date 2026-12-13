@@ -7,6 +7,8 @@ from finance_math import (
     apply_customer_balance_transfers,
     calculate_finance_totals,
     signed_customer_balance_transfer,
+    edited_sale_totals,
+    purchase_edit_additions,
 )
 
 
@@ -164,3 +166,57 @@ class FinanceMathTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EditedSaleTotalsTests(unittest.TestCase):
+    def test_user_example_700_plus_300_then_edit_add_100_is_1100(self):
+        # Original: bill 700, previous balance 300 included => 1000.
+        original = edited_sale_totals(items_total=700, discount=0, prior_balance=300,
+            include_previous_balance=True, apply_customer_credit=False)
+        self.assertEqual(original["total"], 700)
+        self.assertEqual(original["previous_balance"], 300)
+        self.assertEqual(original["combined_due"], 1000)
+        # Edit: add products costing 100 => items 800, same 300 snapshot => 1100,
+        # even if the later ledger prior balance has since changed (e.g. paid).
+        edited = edited_sale_totals(items_total=800, discount=0, prior_balance=0,
+            include_previous_balance=True, apply_customer_credit=False,
+            saved_previous_balance=300, same_customer=True)
+        self.assertEqual(edited["total"], 800)
+        self.assertEqual(edited["previous_balance"], 300)
+        self.assertEqual(edited["combined_due"], 1100)
+
+    def test_edit_remove_products_and_no_previous_balance(self):
+        removed = edited_sale_totals(items_total=600, discount=0, prior_balance=300,
+            include_previous_balance=True, apply_customer_credit=False,
+            saved_previous_balance=300, same_customer=True)
+        self.assertEqual(removed["combined_due"], 900)
+        plain = edited_sale_totals(items_total=800, discount=0, prior_balance=300,
+            include_previous_balance=False, apply_customer_credit=False)
+        self.assertEqual(plain["previous_balance"], 0)
+        self.assertEqual(plain["combined_due"], 800)
+        # Editing twice keeps the same snapshot, never double-adds it.
+        twice = edited_sale_totals(items_total=900, discount=0, prior_balance=300,
+            include_previous_balance=True, apply_customer_credit=False,
+            saved_previous_balance=removed["previous_balance"], same_customer=True)
+        self.assertEqual(twice["combined_due"], 1200)
+
+
+class PurchaseEditAdditionsTests(unittest.TestCase):
+    def test_adding_another_product_is_only_the_addition(self):
+        old = [{"product_id": "a", "quantity": 10, "unit_cost": 5}]
+        new = old + [{"product_id": "b", "quantity": 3, "unit_cost": 7}]
+        self.assertEqual(purchase_edit_additions(old, new),
+                         [{"product_id": "b", "quantity": 3, "unit_cost": 7}])
+
+    def test_increasing_a_line_is_only_the_increase(self):
+        old = [{"product_id": "a", "quantity": 10, "unit_cost": 5}]
+        new = [{"product_id": "a", "quantity": 14, "unit_cost": 5}]
+        additions = purchase_edit_additions(old, new)
+        self.assertEqual(additions[0]["quantity"], 4)
+
+    def test_reducing_or_changing_original_line_is_rejected(self):
+        old = [{"product_id": "a", "quantity": 10, "unit_cost": 5}]
+        with self.assertRaises(ValueError):
+            purchase_edit_additions(old, [{"product_id": "a", "quantity": 8, "unit_cost": 5}])
+        with self.assertRaises(ValueError):
+            purchase_edit_additions(old, [{"product_id": "a", "quantity": 10, "unit_cost": 6}])

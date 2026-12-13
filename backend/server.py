@@ -48,12 +48,16 @@ try:
         apply_customer_balance_transfers,
         calculate_finance_totals,
         signed_customer_balance_transfer,
+        edited_sale_totals,
+        purchase_edit_additions,
     )
 except ImportError:
     from finance_math import (
         apply_customer_balance_transfers,
         calculate_finance_totals,
         signed_customer_balance_transfer,
+        edited_sale_totals,
+        purchase_edit_additions,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -429,6 +433,7 @@ class SaleIn(BaseModel):
     allow_negative_stock: bool = False  # explicit override: permit selling below zero stock
     apply_customer_credit: bool = True  # legacy clients keep existing behavior; UI asks admin first
     include_previous_balance: bool = False  # snapshot an existing positive customer balance onto the receipt
+    previous_balance: float = 0.0  # saved snapshot sent back on edit so it is kept exactly once
 
 
 # ----- Purchase models -----
@@ -2743,13 +2748,17 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
         total = round(max(0.0, subtotal - discount), 2)
         credit = bool(body.credit and body.customer_id)
         prior_customer_balance = await _customer_balance_before_edit(sale, body.customer_id)
-        credit_applied = round(min(total, max(0.0, -prior_customer_balance)), 2) if body.apply_customer_credit else 0.0
-        previous_balance = round(prior_customer_balance, 2) if (
-            (body.include_previous_balance and prior_customer_balance > 0) or
-            (body.apply_customer_credit and prior_customer_balance < 0)
-        ) else 0.0
-        amount_due = round(max(0.0, total - credit_applied), 2)
-        combined_due = round(max(0.0, previous_balance + total), 2) if previous_balance else amount_due
+        _totals = edited_sale_totals(
+            items_total=subtotal, discount=discount,
+            prior_balance=prior_customer_balance,
+            include_previous_balance=body.include_previous_balance,
+            apply_customer_credit=body.apply_customer_credit,
+            saved_previous_balance=float(sale.get("previous_balance", 0) or 0) or float(body.previous_balance or 0),
+            same_customer=str(sale.get("customer_id") or "") == str(body.customer_id or ""),
+        )
+        total = _totals["total"]; credit_applied = _totals["credit_applied"]
+        previous_balance = _totals["previous_balance"]; amount_due = _totals["amount_due"]
+        combined_due = _totals["combined_due"]
         old_cogs = float(sale.get("cogs", 0) or 0)
         customer_name = "Walk-in"
         if body.customer_id and ObjectId.is_valid(body.customer_id):
@@ -2856,13 +2865,17 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
     total = round(max(0.0, subtotal - discount), 2)
     credit = bool(body.credit and body.customer_id)
     prior_customer_balance = await _customer_balance_before_edit(sale, body.customer_id)
-    credit_applied = round(min(total, max(0.0, -prior_customer_balance)), 2) if body.apply_customer_credit else 0.0
-    previous_balance = round(prior_customer_balance, 2) if (
-        (body.include_previous_balance and prior_customer_balance > 0) or
-        (body.apply_customer_credit and prior_customer_balance < 0)
-    ) else 0.0
-    amount_due = round(max(0.0, total - credit_applied), 2)
-    combined_due = round(max(0.0, previous_balance + total), 2) if previous_balance else amount_due
+    _totals = edited_sale_totals(
+        items_total=subtotal, discount=discount,
+        prior_balance=prior_customer_balance,
+        include_previous_balance=body.include_previous_balance,
+        apply_customer_credit=body.apply_customer_credit,
+        saved_previous_balance=float(sale.get("previous_balance", 0) or 0) or float(body.previous_balance or 0),
+        same_customer=str(sale.get("customer_id") or "") == str(body.customer_id or ""),
+    )
+    total = _totals["total"]; credit_applied = _totals["credit_applied"]
+    previous_balance = _totals["previous_balance"]; amount_due = _totals["amount_due"]
+    combined_due = _totals["combined_due"]
 
     customer_name = "Walk-in"
     if body.customer_id and ObjectId.is_valid(body.customer_id):
@@ -3106,17 +3119,23 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
     if returned:
         raise HTTPException(status_code=400, detail="This purchase has supplier returns. Handle them before editing.")
 
-    # Validate the original purchase-specific lots before any inventory writes.
+    # Original purchase lots may be partly sold already. That must not block
+    # an edit that only ADDS products (or increases a line): such an edit is
+    # applied as a delta below. Reversing the whole lot is only required
+    # when an original line itself is reduced/changed.
     required_by_product: dict[str, float] = {}
     for old in purchase.get("items", []):
         required_by_product[old["product_id"]] = required_by_product.get(old["product_id"], 0.0) + float(old.get("quantity", 0) or 0)
+    full_lot_available = True
     for product_id, required in required_by_product.items():
         prod = await db.products.find_one({"_id": ObjectId(product_id), "deleted": {"$ne": True}})
         if not prod or float(prod.get("quantity", 0) or 0) + 1e-9 < required:
-            raise HTTPException(status_code=400, detail="Cannot edit purchase: stock has already been used")
+            full_lot_available = False
+            break
         layers = await _ensure_cost_layers(prod)
         if _purchase_lot_quantity(layers, purchase_id) + 1e-9 < required:
-            raise HTTPException(status_code=400, detail=f"Cannot edit purchase: {prod.get('name', 'Item')} original lot has already been used or cannot be reconciled. Other lots were left untouched.")
+            full_lot_available = False
+            break
 
     items = []
     total = 0.0
@@ -3165,6 +3184,38 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
 
     supplier = await db.parties.find_one({"_id": ObjectId(body.supplier_id), "deleted": {"$ne": True}})
     supplier_name = supplier.get("name", "—") if supplier else "—"
+
+    if not full_lot_available:
+        # Delta path: original lines unchanged, only additions/increases.
+        try:
+            additions = purchase_edit_additions(purchase.get("items", []), items)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Cannot edit purchase: stock from this purchase has already been used, so its original items cannot be reduced or changed. Adding other products is allowed. Other lots were left untouched.")
+        await db.purchases.update_one(
+            {"_id": ObjectId(purchase_id)},
+            {"$set": {
+                "items": items,
+                "supplier_id": body.supplier_id,
+                "supplier_name": supplier_name,
+                "total": round(total, 2),
+                "note": body.note,
+                "transaction_date": transaction_date,
+                "edited_at": now_iso(),
+            }},
+        )
+        for it in additions:
+            prod = await db.products.find_one({"_id": ObjectId(it["product_id"]), "deleted": {"$ne": True}})
+            if not prod:
+                continue
+            layers = await _ensure_cost_layers(prod)
+            layers = _append_cost_layer(layers, it["quantity"], it["unit_cost"], purchase_id, it.get("batch_number", ""), it.get("expiry_date"), it.get("non_expiring", False))
+            await db.products.update_one(
+                {"_id": ObjectId(it["product_id"])},
+                {"$inc": {"quantity": it["quantity"]},
+                 "$set": {"purchase_price": it["unit_cost"], "cost_layers": layers, "updated_at": now_iso()}},
+            )
+        updated = await db.purchases.find_one({"_id": ObjectId(purchase_id)})
+        return purchase_public(updated)
 
     # Reverse each product's original lot once. Duplicate lines for the same
     # product share a purchase_id; removing per line could subtract that lot twice.

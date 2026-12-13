@@ -15,6 +15,7 @@ import { TransactionDateField } from "@/src/components/date-calendar";
 import { makeStyles, useTheme } from "@/src/theme";
 import { storage } from "@/src/utils/storage";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { fuzzyFilter } from "@/src/utils/fuzzy-search";
 
 type Line = { id: string; name: string; quantity: number; unit_cost: number; batch_number: string; expiry_date: string; non_expiring: boolean };
 
@@ -40,16 +41,29 @@ export default function Purchase() {
     costText: {} as Record<string, string>,
     supplierId: null as string | null,
     transactionDate: todayIsoDate(),
+    // Picker selections live in the persistent draft too: going back from
+    // the picker, leaving the purchase screen, or backgrounding the app
+    // must never cut the products the user already selected.
+    selectedProductIds: [] as string[],
+    productSearch: "",
+    supplierSearch: "",
   }), []);
   const purchaseDraftKey = `ssm.form-draft.purchase.v1.${user?.id ?? "device"}.${editId ?? "new"}`;
   const [purchaseDraft, setPurchaseDraft, draftReady, draftRestored, clearPurchaseDraft] =
     usePersistentDraft(purchaseDraftKey, purchaseDraftInitial);
-  const { lines, costText, supplierId, transactionDate } = purchaseDraft;
+  const { lines, costText, supplierId, transactionDate, productSearch, supplierSearch } = purchaseDraft;
+  const selectedProductIds = useMemo(() => new Set(purchaseDraft.selectedProductIds ?? []), [purchaseDraft.selectedProductIds]);
   const setLines = draftFieldSetter(setPurchaseDraft, "lines");
   const setCostText = draftFieldSetter(setPurchaseDraft, "costText");
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(new Set());
-  const [productSearch, setProductSearch] = useState("");
+  const setSelectedProductIds = (next: Set<string> | ((prev: Set<string>) => Set<string>)) =>
+    setPurchaseDraft((current) => {
+      const prev = new Set(current.selectedProductIds ?? []);
+      const updated = typeof next === "function" ? (next as (p: Set<string>) => Set<string>)(prev) : next;
+      return { ...current, selectedProductIds: [...updated] };
+    });
+  const setProductSearch = draftFieldSetter(setPurchaseDraft, "productSearch");
+  const setSupplierSearch = draftFieldSetter(setPurchaseDraft, "supplierSearch");
   const [productCreateOpen, setProductCreateOpen] = useState(false);
   const [newProductName, setNewProductName] = useState("");
   const [newProductBarcode, setNewProductBarcode] = useState("");
@@ -121,6 +135,10 @@ export default function Purchase() {
   const lineIds = useMemo(() => new Set(lines.map((l) => l.id)), [lines]);
   const total = lines.reduce((sum, line) => sum + line.quantity * Math.max(0, Number(line.unit_cost ?? 0)), 0);
   const supplierName = suppliers?.find((s) => s.id === supplierId)?.name ?? "No supplier";
+  const filteredSuppliers = useMemo(
+    () => fuzzyFilter(suppliers ?? [], supplierSearch ?? "", [(s: any) => s.name, (s: any) => s.phone, (s: any) => s.address]),
+    [suppliers, supplierSearch],
+  );
 
   const createSupplier = async () => {
     const name = newSupplierName.trim();
@@ -270,6 +288,9 @@ export default function Purchase() {
         await queryClient.invalidateQueries({ queryKey: qk.products });
         await queryClient.invalidateQueries({ queryKey: qk.purchases });
         await queryClient.invalidateQueries({ queryKey: qk.purchase(editId!) });
+        await queryClient.invalidateQueries({ queryKey: qk.parties("supplier") });
+        await queryClient.invalidateQueries({ queryKey: qk.payments() });
+        await queryClient.invalidateQueries({ queryKey: ["report"] });
         await clearPurchaseDraft();
         toast("Purchase updated", "success");
         router.back();
@@ -405,7 +426,7 @@ export default function Purchase() {
       {/* Product picker */}
       <Modal visible={pickerOpen} animationType="slide" onRequestClose={() => setPickerOpen(false)}>
         <View style={styles.root}>
-          <ScreenHeader title="Add products" subtitle="Select multiple items at once" topInset={insets.top} onBack={() => { setSelectedProductIds(new Set()); setProductSearch(""); setPickerOpen(false); }} />
+          <ScreenHeader title="Add products" subtitle="Select multiple items at once" topInset={insets.top} onBack={() => setPickerOpen(false)} />
           <View style={styles.searchWrap}><MaterialDesignIcons name="magnify" size={20} color={colors.muted} /><TextInput testID="purchase-product-search" style={styles.searchInput} placeholder="Search product, category or SKU" placeholderTextColor={colors.muted} value={productSearch} onChangeText={setProductSearch} /><Pressable onPress={() => setProductSearch("")} hitSlop={8}><MaterialDesignIcons name="close-circle" size={18} color={colors.muted} /></Pressable></View>
           <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 90, gap: 8 }}>            <Pressable
               testID="create-product-from-purchase"
@@ -441,6 +462,11 @@ export default function Purchase() {
           </ScrollView>
           <View style={[styles.pickerBottom, { paddingBottom: insets.bottom + 10 }]}>
             <Text style={styles.selectionText}>{selectedProductIds.size} selected</Text>
+            {selectedProductIds.size > 0 && (
+              <Pressable testID="clear-purchase-selection" hitSlop={8} onPress={() => setSelectedProductIds(new Set())}>
+                <Text style={{ color: colors.error, fontWeight: "800", fontSize: 13 }}>Clear</Text>
+              </Pressable>
+            )}
             <Pressable style={styles.addSelectedBtn} onPress={addSelectedProducts}>
               <MaterialDesignIcons name="plus" size={20} color={colors.onBrandPrimary} />
               <Text style={styles.saveText}>Add selected</Text>
@@ -472,7 +498,8 @@ export default function Purchase() {
       {/* Supplier picker */}
       <Modal visible={supplierPickerOpen} animationType="slide" onRequestClose={() => setSupplierPickerOpen(false)}>
         <View style={styles.root}>
-          <ScreenHeader title="Select supplier" topInset={insets.top} onBack={() => setSupplierPickerOpen(false)} />
+          <ScreenHeader title="Select supplier" subtitle="Search by name, phone or address" topInset={insets.top} onBack={() => setSupplierPickerOpen(false)} />
+          <View style={styles.searchWrap}><MaterialDesignIcons name="magnify" size={20} color={colors.muted} /><TextInput testID="purchase-supplier-search" style={styles.searchInput} placeholder="Search supplier" placeholderTextColor={colors.muted} value={supplierSearch ?? ""} onChangeText={setSupplierSearch} autoCapitalize="none" autoCorrect={false} />{!!(supplierSearch ?? "").trim() && <Pressable testID="clear-supplier-search" onPress={() => setSupplierSearch("")} hitSlop={8}><MaterialDesignIcons name="close-circle" size={18} color={colors.muted} /></Pressable>}</View>
           <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 8 }}>
             <Pressable
               testID="create-supplier-button"
@@ -486,15 +513,17 @@ export default function Purchase() {
               <Text style={styles.pickName}>No supplier</Text>
               {!supplierId && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
             </Pressable>
-            {(suppliers ?? []).map((s) => (
-              <Pressable key={s.id} testID={`supplier-${s.id}`} style={styles.pickRow} onPress={() => { setSupplierId(s.id); setSupplierPickerOpen(false); }}>
+            {filteredSuppliers.map((s) => (
+              <Pressable key={s.id} testID={`supplier-${s.id}`} style={styles.pickRow} onPress={() => { setSupplierId(s.id); setSupplierSearch(""); setSupplierPickerOpen(false); }}>
                 <Text style={styles.pickName}>{s.name}</Text>
                 {supplierId === s.id && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
               </Pressable>
             ))}
-            {(!suppliers || suppliers.length === 0) && (
+            {(!suppliers || suppliers.length === 0) ? (
               <Text style={styles.hint}>No suppliers yet. Add them in More → Suppliers.</Text>
-            )}
+            ) : filteredSuppliers.length === 0 ? (
+              <Text style={styles.hint}>No supplier matches "{(supplierSearch ?? "").trim()}". Clear the search or create a new supplier.</Text>
+            ) : null}
           </ScrollView>
         </View>
       </Modal>

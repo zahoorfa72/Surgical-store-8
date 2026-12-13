@@ -89,6 +89,10 @@ export default function SaleEdit() {
       setCustomerId(sale.customer_id ?? null);
       setCredit(Boolean(sale.credit && sale.customer_id));
       setApplyCustomerCredit(Number(sale.credit_applied ?? 0) > 0);
+      // A previous balance already included on this sale (e.g. 300 on a 700
+      // bill = 1000) stays included on edit, so adding 100 of products
+      // gives 1100 -- it is not asked again and not dropped on confirm.
+      setIncludePreviousBalance(Number(sale.previous_balance ?? 0) > 0);
       setAllowNegativeStock(Boolean(sale.allow_negative_stock));
       setPrefilled(true);
     }
@@ -118,11 +122,15 @@ export default function SaleEdit() {
       ? (sale?.credit ? Number(sale?.total ?? 0) : Number(sale?.credit_applied ?? 0))
       : 0)
     : 0;
+  const savedPreviousBalance = customerId && customerId === sale?.customer_id ? Math.max(0, Number(sale?.previous_balance ?? 0)) : 0;
+  const effectivePreviousBalance = includePreviousBalance
+    ? (savedPreviousBalance > 0 ? savedPreviousBalance : Math.max(0, balanceBeforeEditedSale))
+    : 0;
   const customerCreditAvailable = Math.max(0, -balanceBeforeEditedSale);
   const customerCreditApplied = applyCustomerCredit ? Math.min(total, customerCreditAvailable) : 0;
 
   useEffect(() => {
-    if (!admin || !prefilled || !customerId || !selectedCustomer || balancePromptedFor === customerId) return;
+    if (!admin || !prefilled || !customerId || !selectedCustomer || balancePromptedFor === customerId || savedPreviousBalance > 0) return;
     setBalancePromptedFor(customerId);
     const balance = balanceBeforeEditedSale;
     if (balance === 0) return;
@@ -189,6 +197,7 @@ export default function SaleEdit() {
           discount: discountNum,
           apply_customer_credit: applyCustomerCredit,
           include_previous_balance: includePreviousBalance,
+          previous_balance: effectivePreviousBalance,
         },
       });
       let balanceAdjustmentApplied = false;
@@ -249,6 +258,16 @@ export default function SaleEdit() {
           <View style={{ flex: 1 }}><Text style={styles.customerText}>Sell on credit</Text><Text style={{ color: colors.muted, fontSize: 12 }}>{credit ? "This sale adds to the customer outstanding balance" : "This sale is not marked as credit"}</Text></View>
           {!admin && <Text style={{ color: colors.muted, fontSize: 11 }}>Admin only</Text>}
         </Pressable>
+
+        {savedPreviousBalance > 0 && (
+          <Pressable testID="edit-include-previous-balance-toggle" style={styles.customerRow} onPress={() => setIncludePreviousBalance((value) => !value)}>
+            <MaterialDesignIcons name={includePreviousBalance ? "checkbox-marked" : "checkbox-blank-outline"} size={22} color={includePreviousBalance ? colors.brandPrimary : colors.muted} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.customerText}>Include previous balance {money(savedPreviousBalance)} in this bill</Text>
+              <Text style={{ color: colors.muted, fontSize: 12 }}>Combined amount due updates with every product change. Shown once, not charged twice.</Text>
+            </View>
+          </Pressable>
+        )}
 
         <Pressable
           testID="edit-allow-negative-stock-toggle"
@@ -337,15 +356,15 @@ export default function SaleEdit() {
             <Text style={styles.totalBold}>Total payable</Text>
             <Text style={styles.totalBold}>{money(total)}</Text>
           </View>
-          {includePreviousBalance && balanceBeforeEditedSale > 0 && (
+          {effectivePreviousBalance > 0 && (
             <>
               <View style={styles.totalRow}>
                 <Text style={styles.totalLabel}>Previous outstanding balance</Text>
-                <Text style={styles.totalValue}>{money(balanceBeforeEditedSale)}</Text>
+                <Text style={styles.totalValue}>{money(effectivePreviousBalance)}</Text>
               </View>
               <View style={styles.totalRow}>
                 <Text style={styles.totalBold}>Combined amount due</Text>
-                <Text style={styles.totalBold}>{money(balanceBeforeEditedSale + total)}</Text>
+                <Text style={styles.totalBold}>{money(effectivePreviousBalance + total)}</Text>
               </View>
             </>
           )}

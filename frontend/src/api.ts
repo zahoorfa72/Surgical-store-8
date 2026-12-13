@@ -1060,6 +1060,23 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         const oldCredit = !!oldSale.credit;
         const oldCustomer = oldSale.customer_id;
         const newCustomer = body.customer_id;
+        // Previous balance already included on this sale is a snapshot
+        // (700 bill + 300 previous = 1000). Editing items to 800 must give
+        // combined 1100, not leave the old combined_due at 1000.
+        const partiesBeforeEdit = (queryClient.getQueryData<any[]>(["parties", "customer"]) ?? []);
+        const newCustomerRow = newCustomer ? partiesBeforeEdit.find((p: any) => p.id === newCustomer) : null;
+        const balanceBeforeEdit = newCustomer
+          ? Number(newCustomerRow?.balance ?? 0) - (oldCustomer === newCustomer ? (oldCredit ? Number(oldSale.total ?? 0) : Number(oldSale.credit_applied ?? 0)) : 0)
+          : 0;
+        const savedPreviousBalance = oldCustomer === newCustomer ? Math.max(0, Number(oldSale.previous_balance ?? 0)) : 0;
+        const previousBalance = body.include_previous_balance
+          ? (savedPreviousBalance > 0 ? savedPreviousBalance : Math.max(0, Number(body.previous_balance ?? balanceBeforeEdit) || 0))
+          : (body.apply_customer_credit && balanceBeforeEdit < 0 ? balanceBeforeEdit : 0);
+        const creditApplied = body.apply_customer_credit
+          ? Math.round(Math.min(total, Math.max(0, -balanceBeforeEdit)) * 100) / 100
+          : 0;
+        const amountDue = Math.max(0, Math.round((total - creditApplied) * 100) / 100);
+        const combinedDue = previousBalance ? Math.max(0, Math.round((total + previousBalance) * 100) / 100) : amountDue;
         if (oldCredit && oldCustomer) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===oldCustomer?{...p,balance:Number(p.balance??0)-Number(oldSale.total??0)}:p));
         if (credit && newCustomer) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===newCustomer?{...p,balance:Number(p.balance??0)+total}:p));
         // Keep the selected customer's name in the optimistic/offline sale too.
@@ -1076,6 +1093,10 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           subtotal,
           discount,
           total,
+          credit_applied: creditApplied,
+          amount_due: amountDue,
+          previous_balance: previousBalance,
+          combined_due: combinedDue,
           cogs: Math.round(newCogsExact * 100) / 100,
           profit: Math.round((total - Math.round(newCogsExact * 100) / 100) * 100) / 100,
           credit,
@@ -1198,6 +1219,35 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
       if (oldPurchase) {
         const oldItems=oldPurchase.items??[];
         const newItems=(body.items??[]).map((it:any)=>{const p=products.find((x:any)=>x.id===it.product_id); const qty=Number(it.quantity??0),cost=Number(it.unit_cost??0); return {...it,name:p?.name??"Item",line_total:qty*cost};});
+        // If part of the original lot was already sold, reversing it would
+        // throw and block the whole edit -- even when the user only ADDED
+        // another product. In that case apply only the additions/increases
+        // as a stock delta; reducing/changing an original line still errors.
+        const lotKey = (x:any) => [x.product_id, Number(x.unit_cost||0), String(x.batch_number??"").trim(), String(x.expiry_date??"").trim(), !!x.non_expiring].join("|");
+        const remainingByKey = new Map<string, number>();
+        for (const ni of newItems) remainingByKey.set(lotKey(ni), (remainingByKey.get(lotKey(ni)) ?? 0) + Number(ni.quantity || 0));
+        let additionsOnly = true;
+        for (const oi of oldItems) {
+          const left = (remainingByKey.get(lotKey(oi)) ?? 0) - Number(oi.quantity || 0);
+          if (left < -1e-9) additionsOnly = false;
+          remainingByKey.set(lotKey(oi), Math.max(0, left));
+        }
+        const additionItems: any[] = [];
+        if (additionsOnly) {
+          for (const ni of newItems) {
+            const qty = Math.min(Number(ni.quantity || 0), Math.max(0, remainingByKey.get(lotKey(ni)) ?? 0));
+            if (qty > 1e-9) { additionItems.push({ ...ni, quantity: qty }); remainingByKey.set(lotKey(ni), (remainingByKey.get(lotKey(ni)) ?? 0) - qty); }
+          }
+        }
+        const fullLotAvailable = products.every((p:any) => {
+          const oldQty = oldItems.filter((x:any)=>x.product_id===p.id).reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
+          if (!oldQty) return true;
+          const lotQty = ensureCostLayers(p).filter((l:any)=>String(l.purchase_id??"")===String(id)).reduce((a:number,l:any)=>a+Number(l.quantity||0),0);
+          return lotQty + 1e-9 >= oldQty && Number(p.quantity ?? 0) + 1e-9 >= oldQty;
+        });
+        if (!fullLotAvailable && !additionsOnly) {
+          throw new Error("Cannot edit purchase: stock from this purchase has already been used, so its original items cannot be reduced or changed. Adding other products is allowed.");
+        }
         queryClient.setQueryData<any[]>(["products"],rows=>(rows??[]).map((p:any)=>{
           const oldForProduct=oldItems.filter((x:any)=>x.product_id===p.id);
           const newForProduct=newItems.filter((x:any)=>x.product_id===p.id);
@@ -1205,6 +1255,17 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           let layers=ensureCostLayers(p);
           const oldQty=oldForProduct.reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
           const newQty=newForProduct.reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
+          if (!fullLotAvailable) {
+            // Delta only: untouched original lot stays exactly as it is.
+            let addedQty = 0;
+            for(const ni of additionItems.filter((x:any)=>x.product_id===p.id)) {
+              layers = appendCostLayer(layers, Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+              addedQty += Number(ni.quantity || 0);
+            }
+            if (!addedQty) return p;
+            const nextQty = Number(p.quantity ?? 0) + addedQty;
+            return {...p,quantity:nextQty,cost_layers:ensureCostLayers({ ...p, quantity: nextQty, cost_layers: layers }),purchase_price:Number(newForProduct[newForProduct.length-1]?.unit_cost ?? p.purchase_price)};
+          }
           layers = removePurchaseLot(layers, oldQty, id);
           for(const ni of newForProduct) layers = appendCostLayer(layers, Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
           const nextQty = Math.max(0, Number(p.quantity ?? 0) + newQty - oldQty);

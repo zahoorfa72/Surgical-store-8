@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Pressable, SectionList, Text, TextInput, View } from "react-native";
+import { Modal, Pressable, ScrollView, SectionList, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
 import { useQueryClient } from "@tanstack/react-query";
@@ -37,6 +37,12 @@ export default function PurchasesHistory() {
   const [toDelete, setToDelete] = useState<Purchase | null>(null);
   const [busy, setBusy] = useState(false);
   const [hiddenSupplierIds, setHiddenSupplierIds] = useState<string[]>([]);
+  // Supplier dropdown: "All suppliers" or one supplier; selecting a supplier
+  // shows only that supplier's purchases. Sections also collapse/expand.
+  const [supplierFilterId, setSupplierFilterId] = useState<string | null>(null);
+  const [supplierDropdownOpen, setSupplierDropdownOpen] = useState(false);
+  const [supplierDropdownSearch, setSupplierDropdownSearch] = useState("");
+  const [collapsedSuppliers, setCollapsedSuppliers] = useState<Set<string>>(new Set());
   useEffect(() => { void getHiddenSupplierIds().then(setHiddenSupplierIds); }, []);
 
   // Total refunded per purchase, from the purchase-returns cache (works both
@@ -50,12 +56,28 @@ export default function PurchasesHistory() {
     return m;
   }, [purchaseReturns]);
 
+  const supplierOptions = useMemo(() => {
+    const byId = new Map<string, { id: string; name: string; count: number }>();
+    for (const p of purchases ?? []) {
+      if (!p.supplier_id || hiddenSupplierIds.includes(p.supplier_id)) continue;
+      const row = byId.get(p.supplier_id) ?? { id: p.supplier_id, name: p.supplier_name || "—", count: 0 };
+      row.count += 1;
+      byId.set(p.supplier_id, row);
+    }
+    return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [purchases, hiddenSupplierIds]);
+  const selectedSupplier = supplierOptions.find((x) => x.id === supplierFilterId) ?? null;
+  const dropdownSuppliers = useMemo(
+    () => fuzzyFilter(supplierOptions, supplierDropdownSearch, [(x) => x.name]),
+    [supplierOptions, supplierDropdownSearch],
+  );
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const d = date.trim();
     const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d);
     const searchFiltered = fuzzyFilter(
-      (purchases ?? []).filter((p) => !(p.supplier_id && hiddenSupplierIds.includes(p.supplier_id))),
+      (purchases ?? []).filter((p) => !(p.supplier_id && hiddenSupplierIds.includes(p.supplier_id)) && (!supplierFilterId || p.supplier_id === supplierFilterId)),
       q,
       [(p) => p.ref_no, (p) => p.supplier_name],
     );
@@ -63,7 +85,7 @@ export default function PurchasesHistory() {
       const matchesDate = !validDate || transactionDateIso(p.transaction_date, p.created_at) === d;
       return matchesDate;
     });
-  }, [purchases, search, date, hiddenSupplierIds]);
+  }, [purchases, search, date, hiddenSupplierIds, supplierFilterId]);
 
   // Group purchases by supplier so each supplier is shown separately, each with
   // its own net (after supplier returns) subtotal.
@@ -143,6 +165,36 @@ export default function PurchasesHistory() {
         {!!date && <Pressable onPress={(e) => { e.stopPropagation(); setDate(""); }}><Text style={styles.clearDate}>Clear</Text></Pressable>}
       </Pressable>
       <DateCalendar visible={calendarOpen} initialIso={date} onSelect={setDate} onClose={() => setCalendarOpen(false)} />
+      <Pressable testID="purchase-supplier-dropdown" style={styles.dateWrap} onPress={() => setSupplierDropdownOpen(true)}>
+        <MaterialDesignIcons name="domain" size={20} color={colors.brandPrimary} />
+        <Text style={styles.searchInput}>{selectedSupplier ? `Supplier: ${selectedSupplier.name}` : "Supplier: All suppliers"}</Text>
+        <MaterialDesignIcons name="chevron-down" size={22} color={colors.muted} />
+      </Pressable>
+      <Modal visible={supplierDropdownOpen} animationType="slide" onRequestClose={() => setSupplierDropdownOpen(false)}>
+        <View style={styles.root}>
+          <ScreenHeader title="Select supplier" subtitle="Show purchases of one supplier" topInset={insets.top} onBack={() => setSupplierDropdownOpen(false)} />
+          <View style={styles.searchWrap}>
+            <MaterialDesignIcons name="magnify" size={20} color={colors.muted} />
+            <TextInput testID="purchase-supplier-dropdown-search" style={styles.searchInput} placeholder="Search supplier" placeholderTextColor={colors.muted} value={supplierDropdownSearch} onChangeText={setSupplierDropdownSearch} autoCapitalize="none" autoCorrect={false} />
+          </View>
+          <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 8 }}>
+            <Pressable testID="purchase-supplier-all" style={styles.supplierHeader} onPress={() => { setSupplierFilterId(null); setSupplierDropdownSearch(""); setSupplierDropdownOpen(false); }}>
+              <Text style={styles.supplierName}>All suppliers</Text>
+              {!supplierFilterId && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+            </Pressable>
+            {dropdownSuppliers.map((supplier) => (
+              <Pressable key={supplier.id} testID={`purchase-supplier-option-${supplier.id}`} style={styles.supplierHeader} onPress={() => { setSupplierFilterId(supplier.id); setSupplierDropdownSearch(""); setSupplierDropdownOpen(false); }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.supplierName}>{supplier.name}</Text>
+                  <Text style={styles.sub}>{supplier.count} purchase(s)</Text>
+                </View>
+                {supplierFilterId === supplier.id && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+              </Pressable>
+            ))}
+            {dropdownSuppliers.length === 0 && <Text style={styles.sub}>No supplier matches your search.</Text>}
+          </ScrollView>
+        </View>
+      </Modal>
 
       {isLoading ? (
         <Loader />
@@ -171,7 +223,15 @@ export default function PurchasesHistory() {
             />
           }
           renderSectionHeader={({ section }) => (
-            <View style={styles.supplierHeader} testID={`supplier-group-${section.title}`}>
+            <Pressable
+              style={styles.supplierHeader}
+              testID={`supplier-group-${section.title}`}
+              onPress={() => setCollapsedSuppliers((prev) => {
+                const next = new Set(prev);
+                if (next.has(section.title)) next.delete(section.title); else next.add(section.title);
+                return next;
+              })}
+            >
               <View style={styles.supplierIcon}>
                 <MaterialDesignIcons name="domain" size={16} color={colors.brandPrimary} />
               </View>
@@ -182,9 +242,11 @@ export default function PurchasesHistory() {
                   <Text style={styles.supplierRefund}>refund -{money(section.refunded)}</Text>
                 )}
               </View>
-            </View>
+              <MaterialDesignIcons name={collapsedSuppliers.has(section.title) ? "chevron-down" : "chevron-up"} size={22} color={colors.muted} />
+            </Pressable>
           )}
-          renderItem={({ item }) => {
+          renderItem={({ item, section }) => {
+            if (collapsedSuppliers.has(section.title)) return null;
             const canEdit = admin;
             const refunded = refundByPurchase[item.id] ?? 0;
             const realNet = Math.max(0, Number(item.total ?? 0) - refunded);

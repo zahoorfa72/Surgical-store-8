@@ -17,6 +17,7 @@ import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, mo
 import { makeStyles, useTheme } from "@/src/theme";
 import { getHiddenSupplierIds, useFakeFinanceDisplay, fakePurchaseNetTotal, fakePaymentAmount, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { addAppNotification } from "@/src/notification-center";
+import { fuzzyFilter } from "@/src/utils/fuzzy-search";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
 
 function sanitizeNonNegativeAmount(value: string): string {
@@ -99,6 +100,13 @@ export default function Payments() {
   const [receiptPhotos, setReceiptPhotos] = useState<Record<string, string>>({});
   const [hiddenSupplierIds, setHiddenSupplierIds] = useState<string[]>([]);
   const [historyParty, setHistoryParty] = useState<Party | null>(null);
+  // Customer / supplier dropdown: selecting one party shows only that
+  // party's payments (and, for suppliers, only their purchases).
+  const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
+  const [partyDropdownOpen, setPartyDropdownOpen] = useState(false);
+  const [partyDropdownSearch, setPartyDropdownSearch] = useState("");
+  const [collapsedPartyGroups, setCollapsedPartyGroups] = useState<Set<string>>(new Set());
+  useEffect(() => { setSelectedPartyId(null); setPartyDropdownSearch(""); }, [tab]);
   const [historyFromDate, setHistoryFromDate] = useState("");
   const [historyToDate, setHistoryToDate] = useState("");
   const setTransferOpen = draftFieldSetter(setPaymentDraft, "transferOpen");
@@ -124,7 +132,16 @@ export default function Payments() {
   const pickReceiptPhoto = async () => { const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], allowsEditing: true, quality: 0.55, base64: true, exif: false }); if (result.canceled) return; const asset = result.assets[0]; if (!asset?.base64) { toast("Could not read the receipt photo", "error"); return; } if (asset.base64.length > 4_000_000) { toast("Photo is too large. Please choose a smaller receipt photo.", "error"); return; } setReceiptPhoto("data:image/jpeg;base64," + asset.base64); };
   const removeReceiptPhoto = () => setReceiptPhoto(null);
 
-  const visibleParties = useMemo(() => isSupplier ? safeParties.filter((p) => !hiddenSupplierIds.includes(p.id)) : safeParties, [parties, isSupplier, hiddenSupplierIds]);
+  const allVisibleParties = useMemo(() => isSupplier ? safeParties.filter((p) => !hiddenSupplierIds.includes(p.id)) : safeParties, [parties, isSupplier, hiddenSupplierIds]);
+  const visibleParties = useMemo(
+    () => selectedPartyId ? allVisibleParties.filter((p) => p.id === selectedPartyId) : allVisibleParties,
+    [allVisibleParties, selectedPartyId],
+  );
+  const selectedParty = allVisibleParties.find((p) => p.id === selectedPartyId) ?? null;
+  const dropdownParties = useMemo(
+    () => fuzzyFilter(allVisibleParties, partyDropdownSearch, [(x: any) => x.name, (x: any) => x.phone, (x: any) => x.address]),
+    [allVisibleParties, partyDropdownSearch],
+  );
   const visiblePartyIds = useMemo(() => new Set(visibleParties.map((p) => p.id)), [visibleParties]);
   const fakeSupplierBalanceById = useMemo(() => {
     const result: Record<string, number> = {};
@@ -417,6 +434,38 @@ export default function Payments() {
         onBack={() => router.back()}
       />
       <ChipRow options={TABS as any} value={tab} onChange={setTab} testIDPrefix="payments-tab" />
+      <Pressable testID={isSupplier ? "payments-supplier-dropdown" : "payments-customer-dropdown"} style={styles.dropdownField} onPress={() => setPartyDropdownOpen(true)}>
+        <MaterialDesignIcons name={isSupplier ? "domain" : "account"} size={20} color={colors.brandPrimary} />
+        <Text style={styles.dropdownText}>
+          {selectedParty ? `${isSupplier ? "Supplier" : "Customer"}: ${selectedParty.name}` : isSupplier ? "Supplier: All suppliers" : "Customer: All customers"}
+        </Text>
+        <MaterialDesignIcons name="chevron-down" size={22} color={colors.muted} />
+      </Pressable>
+      <Modal visible={partyDropdownOpen} animationType="slide" onRequestClose={() => setPartyDropdownOpen(false)}>
+        <View style={styles.root}>
+          <ScreenHeader title={isSupplier ? "Select supplier" : "Select customer"} subtitle={isSupplier ? "Show payments of one supplier" : "Show payments of one customer"} topInset={insets.top} onBack={() => setPartyDropdownOpen(false)} />
+          <View style={styles.dropdownSearchWrap}>
+            <MaterialDesignIcons name="magnify" size={20} color={colors.muted} />
+            <TextInput testID="payments-party-dropdown-search" style={styles.dropdownText} placeholder={isSupplier ? "Search supplier" : "Search customer"} placeholderTextColor={colors.muted} value={partyDropdownSearch} onChangeText={setPartyDropdownSearch} autoCapitalize="none" autoCorrect={false} />
+          </View>
+          <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 8 }}>
+            <Pressable testID="payments-party-all" style={styles.row} onPress={() => { setSelectedPartyId(null); setPartyDropdownSearch(""); setPartyDropdownOpen(false); }}>
+              <Text style={styles.name}>{isSupplier ? "All suppliers" : "All customers"}</Text>
+              {!selectedPartyId && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+            </Pressable>
+            {dropdownParties.map((party) => (
+              <Pressable key={party.id} testID={`payments-party-option-${party.id}`} style={styles.row} onPress={() => { setSelectedPartyId(party.id); setPartyDropdownSearch(""); setPartyDropdownOpen(false); }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.name}>{party.name}</Text>
+                  {!!party.phone && <Text style={styles.hint}>{party.phone}</Text>}
+                </View>
+                {selectedPartyId === party.id && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+              </Pressable>
+            ))}
+            {dropdownParties.length === 0 && <Text style={styles.hint}>No {isSupplier ? "supplier" : "customer"} matches your search.</Text>}
+          </ScrollView>
+        </View>
+      </Modal>
 
       {isLoading ? (
         <Loader />
@@ -524,8 +573,18 @@ export default function Payments() {
                 <Text style={styles.sectionTitle}>Recent {isSupplier ? "payments" : "receipts"} by {isSupplier ? "supplier" : "customer"}</Text>
                 {paymentsByParty.map((group) => (
                   <View key={`grp-${group.name}`} style={{ gap: 6 }} testID={`party-payments-${group.name}`}>
-                    <Text style={styles.partyGroupName}>{group.name}</Text>
-                    {group.rows.map((p) => {
+                    <Pressable
+                      style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}
+                      onPress={() => setCollapsedPartyGroups((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(group.name)) next.delete(group.name); else next.add(group.name);
+                        return next;
+                      })}
+                    >
+                      <Text style={styles.partyGroupName}>{group.name} ({group.rows.length})</Text>
+                      <MaterialDesignIcons name={collapsedPartyGroups.has(group.name) ? "chevron-down" : "chevron-up"} size={20} color={colors.muted} />
+                    </Pressable>
+                    {!collapsedPartyGroups.has(group.name) && group.rows.map((p) => {
                       const refund = isRefundKind(p.kind);
                       return (
                         <View key={p.id} style={styles.ledgerRow} testID={`payment-${p.id}`}>
@@ -997,6 +1056,9 @@ const useStyles = makeStyles((colors) => ({
   ledgerAmt: { fontSize: 15, fontWeight: "800", color: colors.brandPrimary },
   ledgerStruck: { fontSize: 11, color: colors.muted, textDecorationLine: "line-through", marginTop: 1 },
   partyGroupName: { fontSize: 13, fontWeight: "800", color: colors.onSurfaceSecondary, marginTop: 8 },
+  dropdownField: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 10, paddingHorizontal: 14, height: 48, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
+  dropdownText: { flex: 1, fontSize: 15, color: colors.onSurface },
+  dropdownSearchWrap: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 12, paddingHorizontal: 14, height: 48, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
   kindLine: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
   kindTag: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 },
   kindTagPay: { backgroundColor: colors.brandSecondary },
