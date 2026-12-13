@@ -159,3 +159,74 @@ def apply_customer_balance_transfers(
         result[source_id] = round(result.get(source_id, 0.0) - signed_amount, 2)
         result[destination_id] = round(result.get(destination_id, 0.0) + signed_amount, 2)
     return result
+
+
+def edited_sale_totals(*, items_total: float, discount: float, prior_balance: float,
+                       include_previous_balance: bool, apply_customer_credit: bool,
+                       saved_previous_balance: float = 0.0, same_customer: bool = True) -> dict[str, float]:
+    """Totals for an edited sale.
+
+    A previous balance already shown on the saved sale is a snapshot (for
+    example 300 on a 700 bill = 1000 combined). Editing the items to 800 must
+    keep that same 300 snapshot, giving 1100 -- it must not be recomputed
+    from a later ledger balance (payments since then would shrink it) and it
+    must not be charged a second time. Only a sale that did not already
+    include a previous balance snapshots the current prior balance.
+    """
+    total = round(max(0.0, float(items_total or 0.0) - max(0.0, float(discount or 0.0))), 2)
+    saved = round(float(saved_previous_balance or 0.0), 2)
+    prior = round(float(prior_balance or 0.0), 2)
+    credit_applied = round(min(total, max(0.0, -prior)), 2) if apply_customer_credit else 0.0
+    if include_previous_balance and same_customer and saved > 0:
+        previous_balance = saved
+    elif include_previous_balance and prior > 0:
+        previous_balance = prior
+    elif apply_customer_credit and prior < 0:
+        previous_balance = prior
+    else:
+        previous_balance = 0.0
+    amount_due = round(max(0.0, total - credit_applied), 2)
+    combined_due = round(max(0.0, previous_balance + total), 2) if previous_balance else amount_due
+    return {
+        "total": total,
+        "credit_applied": credit_applied,
+        "previous_balance": previous_balance,
+        "amount_due": amount_due,
+        "combined_due": combined_due,
+    }
+
+
+def purchase_edit_additions(old_items, new_items) -> list[dict[str, Any]]:
+    """Return only the added/increased lines of a purchase edit, or raise.
+
+    Adding another product (or increasing a line) must work even when part
+    of the original purchase lot has already been sold. That is only safe
+    when every original line is still present unchanged (same product, cost,
+    batch and expiry, at least the same quantity); the caller then applies
+    just these additions to stock instead of reversing the whole lot.
+    """
+    def key(item):
+        return (
+            str(item.get("product_id") or ""),
+            round(float(item.get("unit_cost", 0) or 0), 8),
+            str(item.get("batch_number") or "").strip(),
+            str(item.get("expiry_date") or "").strip(),
+            bool(item.get("non_expiring", False)),
+        )
+    remaining = {}
+    for item in new_items:
+        remaining[key(item)] = remaining.get(key(item), 0.0) + float(item.get("quantity", 0) or 0)
+    for item in old_items:
+        k = key(item)
+        qty = float(item.get("quantity", 0) or 0)
+        if remaining.get(k, 0.0) + 1e-9 < qty:
+            raise ValueError("original purchase line changed")
+        remaining[k] = remaining.get(k, 0.0) - qty
+    additions = []
+    for item in new_items:
+        k = key(item)
+        qty = min(float(item.get("quantity", 0) or 0), max(0.0, remaining.get(k, 0.0)))
+        if qty > 1e-9:
+            additions.append({**item, "quantity": qty})
+            remaining[k] -= qty
+    return additions
