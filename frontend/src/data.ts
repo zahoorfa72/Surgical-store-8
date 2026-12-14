@@ -5,7 +5,7 @@
 import { useQuery } from "@tanstack/react-query";
 import NetInfo from "@react-native-community/netinfo";
 
-import { apiRequest, getConnectionMode, getSettings, StoreSettings } from "@/src/api";
+import { apiRequest, getConnectionMode, getSettings, hasPendingWrites, StoreSettings } from "@/src/api";
 import { queryClient } from "@/src/query-client";
 import {
   Budget, CustomerBalanceTransfer, CustomerRow, DayClose, Expense, ExpenseBucket, Party, PartyType,
@@ -15,6 +15,10 @@ import { AppUser } from "@/src/api";
 import { notifyLowStock } from "@/src/low-stock-notifications";
 import { storage } from "@/src/utils/storage";
 import { getTrashEntries } from "@/src/trash";
+import {
+  dayCloseNetCollected, effectiveDiscountTotal, inventoryValue as inventoryValueOf,
+  netProfitFromGross, remainingBalanceFromReport, roundMoneyHalfUp, unitsSoldNet,
+} from "@/src/utils/report-math";
 
 export const qk = {
   products: ["products"] as const,
@@ -48,8 +52,21 @@ async function localOrFetch<T>(key: readonly unknown[], fetcher: () => Promise<T
     return (queryClient.getQueryData<T>(key) ?? fallback) as T;
   }
   if (!(await online())) return (queryClient.getQueryData<T>(key) ?? fallback) as T;
+  // Never let a server refetch overwrite pending optimistic deltas: the
+  // server does not have them yet, so its stock/balances/history would
+  // erase unsynced sales, purchases and edits (and a Drive backup taken
+  // in that window would store the inconsistent state). Serve the local
+  // cache until the queues drain; sync then invalidates and refetches.
+  const cached = queryClient.getQueryData<T>(key);
+  if (cached !== undefined && await hasPendingWrites()) return cached;
   try {
-    return await fetcher();
+    const fetched = await fetcher();
+    // A write queued while the fetch was in flight must not be wiped by
+    // the now-stale response either.
+    if (cached !== undefined && await hasPendingWrites()) {
+      return (queryClient.getQueryData<T>(key) ?? cached) as T;
+    }
+    return fetched;
   } catch {
     return (queryClient.getQueryData<T>(key) ?? fallback) as T;
   }
@@ -266,43 +283,38 @@ function localReport(range: string): ReportSummary {
   const purchaseGross = purchases.reduce((n, p) => n + Number(p.total ?? 0), 0);
   const purchaseReturnsTotal = purchaseReturns.reduce((n, r) => n + Number(r.refund_total ?? 0), 0);
   const purchaseTotal = purchaseGross - purchaseReturnsTotal;
-  const inventoryValue = products.reduce((n, p) => {
-    const onHand = Math.max(0, Number(p.quantity ?? 0));
-    if (!onHand) return n;
-    const layers = Array.isArray((p as any).cost_layers) ? (p as any).cost_layers : [];
-    const validLayers = layers.filter((layer: any) =>
-      Number.isFinite(Number(layer.quantity)) && Number(layer.quantity) > 0 &&
-      Number.isFinite(Number(layer.unit_cost)) && Number(layer.unit_cost) >= 0
-    );
-    // Cost layers determine weighted-average unit cost, while the current
-    // product quantity is authoritative for how many units remain on hand.
-    const layerQuantity = validLayers.reduce((sum: number, layer: any) => sum + Number(layer.quantity), 0);
-    const weightedUnitCost = layerQuantity > 0
-      ? validLayers.reduce((sum: number, layer: any) => sum + Number(layer.quantity) * Number(layer.unit_cost), 0) / layerQuantity
-      : Number(p.purchase_price ?? 0);
-    const unitCost = Number.isFinite(weightedUnitCost) && weightedUnitCost >= 0
-      ? weightedUnitCost
-      : Math.max(0, Number(p.purchase_price ?? 0));
-    return n + onHand * unitCost;
-  }, 0);
+  const inventoryValue = inventoryValueOf(products as any);
 
   return {
-    range, revenue, gross_revenue: grossRevenue, returns_total: returnsTotal, returns_count: returns.length,
-    cogs_goods: cogsGoods, cogs_expenses: cogsExpenses, cogs_total: cogsGoods + cogsExpenses,
-    personal_expenses: personal, gross_profit: grossProfit, gross_profit_before_lost_stock: grossProfitBeforeLostStock, lost_stock_gross_profit_transfer: lostStockGrossProfitTransfer, lost_stock_remaining_balance_addition: lostStockGrossProfitTransfer, lost_stock_transfers: lostStockTransfers, operating_expenses: operating, lost_products_cost: lostProductsCost, profit_products_value: profitProductsValue, lost_products_net_profit_deduction: lostProductsNetProfitDeduction, profit_products_net_profit_addition: profitProductsNetProfitAddition, lost_products_net_profit_details: lostProductsNetProfitDetails, profit_products_net_profit_details: profitProductsNetProfitDetails,
-    total_expenses: cogsExpenses + operating + personal + lostProductsNetProfitDeduction,
-    supplier_payments: supplierPayments, customer_receipts: customerReceipts,
+    range, revenue: roundMoneyHalfUp(revenue), gross_revenue: roundMoneyHalfUp(grossRevenue),
+    discount_total: effectiveDiscountTotal(sales),
+    returns_total: roundMoneyHalfUp(returnsTotal), returns_count: returns.length,
+    cogs_goods: roundMoneyHalfUp(cogsGoods), cogs_expenses: roundMoneyHalfUp(cogsExpenses), cogs_total: roundMoneyHalfUp(cogsGoods + cogsExpenses),
+    personal_expenses: roundMoneyHalfUp(personal), gross_profit: roundMoneyHalfUp(grossProfit), gross_profit_before_lost_stock: grossProfitBeforeLostStock, lost_stock_gross_profit_transfer: lostStockGrossProfitTransfer, lost_stock_remaining_balance_addition: lostStockGrossProfitTransfer, lost_stock_transfers: lostStockTransfers, operating_expenses: roundMoneyHalfUp(operating), lost_products_cost: lostProductsCost, profit_products_value: profitProductsValue, lost_products_net_profit_deduction: lostProductsNetProfitDeduction, profit_products_net_profit_addition: profitProductsNetProfitAddition, lost_products_net_profit_details: lostProductsNetProfitDetails, profit_products_net_profit_details: profitProductsNetProfitDetails,
+    total_expenses: roundMoneyHalfUp(cogsExpenses + operating + personal + lostProductsNetProfitDeduction),
+    supplier_payments: roundMoneyHalfUp(supplierPayments), customer_receipts: roundMoneyHalfUp(customerReceipts),
+    supplier_refunds: roundMoneyHalfUp(supplierRefunds), customer_refunds: roundMoneyHalfUp(customerRefunds),
     net_profit_adjustment: netProfitAdjustment,
     remaining_balance_adjustment: remainingBalanceAdjustment,
-    // Remaining Balance excludes operating expenses; they reduce Net Profit instead.
-    // Preserve the other agreed balance components and budget attribution.
-    remaining_balance:
-      revenue - grossProfit - supplierPayments - cogsExpenses + supplierRefunds
-      + openingBudgetForRange + Number(budget.monthly_amount ?? 0) + remainingBalanceAdjustment,
-
-    units_sold: sales.reduce((n, s) => n + s.items.reduce((m, i) => m + Number(i.quantity ?? 0), 0), 0),
-    net_profit: grossProfit - cogsExpenses - personal - operating - lostProductsNetProfitDeduction + profitProductsNetProfitAddition + netProfitAdjustment,
-    transactions: sales.length, purchase_total: purchaseTotal, purchase_gross: purchaseGross, purchase_returns_total: purchaseReturnsTotal, inventory_value: inventoryValue,
+    // Expense buckets mirror backend/finance_math.py exactly (online =
+    // offline): COGS expenses route to Remaining Balance only, operating
+    // reduces both Net Profit and Remaining Balance, personal Net Profit.
+    // Old offline code deducted COGS from Net Profit and omitted operating
+    // from Remaining Balance, so the same period disagreed online/offline.
+    remaining_balance: remainingBalanceFromReport({
+      revenue, grossProfit, supplierPayments, operatingExpenses: operating,
+      cogsExpenses, supplierRefunds, openingBudget: openingBudgetForRange,
+      monthlyBudget: Number(budget.monthly_amount ?? 0),
+      remainingBalanceAdjustment,
+    }),
+    units_sold: unitsSoldNet(sales, returns),
+    net_profit: netProfitFromGross({
+      grossProfit, operatingExpenses: operating, personalExpenses: personal,
+      lostDeduction: lostProductsNetProfitDeduction,
+      profitAddition: profitProductsNetProfitAddition,
+      netProfitAdjustment,
+    }),
+    transactions: sales.length, purchase_total: roundMoneyHalfUp(purchaseTotal), purchase_gross: roundMoneyHalfUp(purchaseGross), purchase_returns_total: roundMoneyHalfUp(purchaseReturnsTotal), inventory_value: inventoryValue,
     product_count: products.length,
     low_stock: products.filter(p => Number(p.quantity ?? 0) <= Number(p.low_stock_threshold ?? 0)),
   };
@@ -386,7 +398,9 @@ export function useReport(range: string, enabled = true) {
       await loadLocalStockAdjustments();
       return localReport(range);
     }
-    if (!(await online())) {
+    if (!(await online()) || await hasPendingWrites()) {
+      // Pending writes are only in the local cache; a server report
+      // would silently exclude them.
       await loadLocalStockAdjustments();
       return localReport(range);
     }
@@ -421,8 +435,67 @@ export function useReturns() {
 export function usePurchaseReturns() {
   return useQuery({ queryKey: qk.purchaseReturns, queryFn: () => localOrFetch(qk.purchaseReturns, () => apiRequest<any[]>("/purchase-returns"), []) });
 }
+function localDayClose(range: string, user: { id?: string; name?: string; role?: string } | null): DayClose {
+  const sales = (queryClient.getQueryData<Sale[]>(qk.sales) ?? [])
+    .filter((s) => inRange(s.transaction_date ?? s.created_at, range));
+  const payments = (queryClient.getQueryData<Payment[]>(qk.payments()) ?? [])
+    .filter((p) => inRange(p.created_at, range));
+  const returns = (queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? [])
+    .filter((r) => inRange(r.created_at, range));
+  // Offline rows carry no cashier/user name; on a single device they belong
+  // to the signed-in user. Named rows match by cashier id or user name.
+  const mine = (cashierId?: string, name?: string) =>
+    (!cashierId && !name) || cashierId === user?.id || (!!name && name === user?.name);
+  const summarize = (saleRows: Sale[], paymentRows: Payment[], returnRows: ReturnRecord[]) => ({
+    transactions: saleRows.length,
+    units: unitsSoldNet(saleRows, returnRows),
+    gross_sales: roundMoneyHalfUp(saleRows.reduce((n, s) => n + Number(s.total ?? 0), 0)),
+    discount: effectiveDiscountTotal(saleRows),
+    cash_sales: roundMoneyHalfUp(saleRows.filter((s) => !s.credit)
+      .reduce((n, s) => n + Math.max(0, Number(s.amount_due ?? (Number(s.total ?? 0) - Number(s.credit_applied ?? 0)))), 0)),
+    receipts: roundMoneyHalfUp(paymentRows.filter((p) => p.kind === "receive")
+      .reduce((n, p) => n + Number(p.amount ?? 0), 0)),
+    refunds: roundMoneyHalfUp(paymentRows.filter((p) => p.kind === "customer_refund")
+      .reduce((n, p) => n + Number(p.amount ?? 0), 0)),
+    net_collected: dayCloseNetCollected(saleRows, paymentRows),
+  });
+  const me = {
+    user_name: user?.name ?? "", range,
+    ...summarize(
+      sales.filter((s) => mine((s as any).cashier_id, s.cashier_name)),
+      payments.filter((p) => mine(undefined, p.user_name)),
+      returns.filter((r) => mine(undefined, r.user_name)),
+    ),
+  };
+  let byUser: DayClose["by_user"] = null;
+  if (user?.role === "admin" || user?.role === "partner") {
+    const names = new Set<string>([
+      ...sales.map((s) => s.cashier_name || user?.name || "Unknown"),
+      ...payments.map((p) => p.user_name || user?.name || "Unknown"),
+    ]);
+    byUser = [...names].map((name) => ({
+      user_name: name,
+      ...summarize(
+        sales.filter((s) => (s.cashier_name || user?.name || "Unknown") === name),
+        payments.filter((p) => (p.user_name || user?.name || "Unknown") === name),
+        returns.filter((r) => (r.user_name || user?.name || "Unknown") === name),
+      ),
+    })).sort((a, b) => b.gross_sales - a.gross_sales);
+  }
+  return { me, by_user: byUser };
+}
+
 export function useDayClose(range: string) {
-  return useQuery({ queryKey: qk.dayClose(range), queryFn: () => { const tzOffsetMinutes = new Date().getTimezoneOffset(); return localOrFetch(qk.dayClose(range), () => apiRequest<DayClose>(`/reports/day-close?range=${range}&tz_offset_minutes=${tzOffsetMinutes}`), { me: { user_name: "", transactions: 0, units: 0, gross_sales: 0, discount: 0, range }, by_user: null }); } });
+  return useQuery({ queryKey: qk.dayClose(range), queryFn: async () => {
+    const user = await storage.getItem<any>("ssm.user", null).catch(() => null);
+    if ((await getConnectionMode()) === "offline" || !(await online())) return localDayClose(range, user);
+    try {
+      const tzOffsetMinutes = new Date().getTimezoneOffset();
+      return await apiRequest<DayClose>(`/reports/day-close?range=${range}&tz_offset_minutes=${tzOffsetMinutes}`);
+    } catch {
+      return localDayClose(range, user);
+    }
+  }});
 }
 export function useInventoryUsage(range: "month" | "year" | "all") {
   return useQuery({

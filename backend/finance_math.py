@@ -5,7 +5,28 @@ adjustments are not finance entries. A row can affect only the target field(s)
 explicitly named by accounting_target.
 """
 import math
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Iterable, Mapping
+
+
+def money_round(value: float) -> float:
+    """Round money to 2dp half-up, matching the JS epsilon-safe half-up.
+
+    Python round() is banker's rounding on the binary float, so
+    round(2.675, 2) == 2.67 while the app shows Rs2.68. Decimal(str(...))
+    with ROUND_HALF_UP plus a 1e-9 epsilon (for computed sums a hair below
+    a half-cent, e.g. 1.0049999999999999) aligns both sides:
+    2.675 -> 2.68, 1.005 -> 1.01, -2.675 -> -2.68.
+    Half-up was chosen over banker's rounding (flagged to user).
+    """
+    try:
+        v = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(v):
+        return 0.0
+    epsilon = Decimal("1e-9") if v >= 0 else Decimal("-1e-9")
+    return float((Decimal(str(v)) + epsilon).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _amount(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
@@ -34,66 +55,66 @@ def calculate_finance_totals(
     # reapply a transfer after its stock transaction has been undone.
     stock_adjustments = [row for row in stock_adjustments if row.get("deleted") is not True]
 
-    gross_revenue = round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales), 2)
-    sales_revenue = round(sum(_amount(row, "total") for row in sales), 2)
-    returns_total = round(sum(_amount(row, "refund_total") for row in returns), 2)
-    returns_cogs = round(sum(_amount(row, "refund_cogs") for row in returns), 2)
-    revenue = round(sales_revenue - returns_total, 2)
+    gross_revenue = money_round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales))
+    sales_revenue = money_round(sum(_amount(row, "total") for row in sales))
+    returns_total = money_round(sum(_amount(row, "refund_total") for row in returns))
+    returns_cogs = money_round(sum(_amount(row, "refund_cogs") for row in returns))
+    revenue = money_round(sales_revenue - returns_total)
+    # Effective discount given (stored discount above subtotal floors total
+    # at 0, so gross - billed is the discount actually given).
+    discount_total = money_round(max(0.0, gross_revenue - sales_revenue))
 
-    gross_profit = round(
+    gross_profit = money_round(
         sum(_amount(row, "profit") for row in sales)
-        - sum(_amount(row, "refund_profit") for row in returns),
-        2,
+        - sum(_amount(row, "refund_profit") for row in returns)
     )
-    cogs_goods = round(
-        sum(_amount(row, "cogs") for row in sales) - returns_cogs,
-        2,
+    cogs_goods = money_round(
+        sum(_amount(row, "cogs") for row in sales) - returns_cogs
     )
-    cogs_expenses = round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "cogs"), 2)
-    operating_expenses = round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "operating"), 2)
-    personal_expenses = round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "personal"), 2)
-    total_expenses = round(cogs_expenses + operating_expenses + personal_expenses, 2)
+    cogs_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "cogs"))
+    operating_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "operating"))
+    personal_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "personal"))
+    total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
-    supplier_payments = round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "pay"), 2)
-    customer_receipts = round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "receive"), 2)
-    supplier_refunds = round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "supplier_refund"), 2)
-    customer_refunds = round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "customer_refund"), 2)
+    supplier_payments = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "pay"))
+    customer_receipts = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "receive"))
+    supplier_refunds = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "supplier_refund"))
+    customer_refunds = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "customer_refund"))
 
     # Ignore legacy/corrupted values in the destination not selected by the row.
-    net_profit_adjustment = round(sum(
+    net_profit_adjustment = money_round(sum(
         _amount(row, "net_profit_adjustment")
         for row in stock_adjustments
         if row.get("accounting_target", "none") in ("net_profit", "both", "split_50_50", "net_profit_to_remaining_balance")
-    ), 2)
-    remaining_balance_adjustment = round(sum(
+    ))
+    remaining_balance_adjustment = money_round(sum(
         _amount(row, "remaining_balance_adjustment")
         for row in stock_adjustments
         if row.get("accounting_target", "none") in ("remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance")
-    ), 2)
+    ))
 
     # COGS expenses are routed to Remaining Balance, not Net Profit.
     # Operating and personal expenses both reduce Net Profit.
-    net_profit = round(
-        gross_profit - operating_expenses - personal_expenses + net_profit_adjustment,
-        2,
+    net_profit = money_round(
+        gross_profit - operating_expenses - personal_expenses + net_profit_adjustment
     )
 
     # Store formula:
     # Net Sales - Gross Profit - Supplier Payments - Operating Expenses
     # - COGS Expenses + Supplier Refunds + both budget amounts.
     # Keep the two expense buckets in this formula exactly once.
-    remaining_balance = round(
+    remaining_balance = money_round(
         revenue - gross_profit - supplier_payments - operating_expenses - cogs_expenses
         + supplier_refunds
         + float(opening_purchase_budget or 0.0)
         + float(monthly_expenses_budget or 0.0)
-        + remaining_balance_adjustment,
-        2,
+        + remaining_balance_adjustment
     )
 
     return {
         "gross_revenue": gross_revenue,
         "sales_revenue": sales_revenue,
+        "discount_total": discount_total,
         "returns_total": returns_total,
         "returns_cogs": returns_cogs,
         "revenue": revenue,
@@ -128,8 +149,8 @@ def signed_customer_balance_transfer(source_balance: float, requested_amount: fl
         raise ValueError("Transfer amount and source balance must be valid numbers")
     if not math.isfinite(source) or not math.isfinite(requested):
         raise ValueError("Transfer amount and source balance must be valid numbers")
-    amount = round(requested, 2)
-    available = round(abs(source), 2)
+    amount = money_round(requested)
+    available = money_round(abs(source))
     if amount <= 0:
         raise ValueError("Transfer amount must be greater than zero")
     if available <= 0:
@@ -145,7 +166,7 @@ def apply_customer_balance_transfers(
 ) -> dict[str, float]:
     """Apply immutable source-to-destination customer balance ledger entries."""
     result = {
-        str(party_id): round(_amount({"balance": balance}, "balance"), 2)
+        str(party_id): money_round(_amount({"balance": balance}, "balance"))
         for party_id, balance in balances.items()
     }
     for transfer in transfers:
@@ -153,11 +174,11 @@ def apply_customer_balance_transfers(
         destination_id = str(transfer.get("to_party_id") or "")
         if not source_id or not destination_id or source_id == destination_id:
             continue
-        signed_amount = round(_amount(transfer, "balance_amount"), 2)
+        signed_amount = money_round(_amount(transfer, "balance_amount"))
         if signed_amount == 0:
             continue
-        result[source_id] = round(result.get(source_id, 0.0) - signed_amount, 2)
-        result[destination_id] = round(result.get(destination_id, 0.0) + signed_amount, 2)
+        result[source_id] = money_round(result.get(source_id, 0.0) - signed_amount)
+        result[destination_id] = money_round(result.get(destination_id, 0.0) + signed_amount)
     return result
 
 
@@ -173,10 +194,10 @@ def edited_sale_totals(*, items_total: float, discount: float, prior_balance: fl
     must not be charged a second time. Only a sale that did not already
     include a previous balance snapshots the current prior balance.
     """
-    total = round(max(0.0, float(items_total or 0.0) - max(0.0, float(discount or 0.0))), 2)
-    saved = round(float(saved_previous_balance or 0.0), 2)
-    prior = round(float(prior_balance or 0.0), 2)
-    credit_applied = round(min(total, max(0.0, -prior)), 2) if apply_customer_credit else 0.0
+    total = money_round(max(0.0, float(items_total or 0.0) - capped_discount(items_total, discount)))
+    saved = money_round(float(saved_previous_balance or 0.0))
+    prior = money_round(float(prior_balance or 0.0))
+    credit_applied = money_round(min(total, max(0.0, -prior))) if apply_customer_credit else 0.0
     if include_previous_balance and same_customer and saved > 0:
         previous_balance = saved
     elif include_previous_balance and prior > 0:
@@ -185,8 +206,8 @@ def edited_sale_totals(*, items_total: float, discount: float, prior_balance: fl
         previous_balance = prior
     else:
         previous_balance = 0.0
-    amount_due = round(max(0.0, total - credit_applied), 2)
-    combined_due = round(max(0.0, previous_balance + total), 2) if previous_balance else amount_due
+    amount_due = money_round(max(0.0, total - credit_applied))
+    combined_due = money_round(max(0.0, previous_balance + total)) if previous_balance else amount_due
     return {
         "total": total,
         "credit_applied": credit_applied,
@@ -230,3 +251,100 @@ def purchase_edit_additions(old_items, new_items) -> list[dict[str, Any]]:
             additions.append({**item, "quantity": qty})
             remaining[k] -= qty
     return additions
+
+
+def _finite(value: Any, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def capped_discount(subtotal: float, discount: float) -> float:
+    """Discount actually stored on a bill: never below 0, never above the
+    subtotal. Typing Rs1,500 discount on a Rs1,000 bill already floored the
+    total at 0, but storing 1,500 corrupted later refund/report math."""
+    return round(min(max(0.0, _finite(subtotal)), max(0.0, _finite(discount))), 2)
+
+
+def price_lot_segments(
+    lines: Iterable[Mapping[str, Any]],
+    *,
+    already_returned_qty: float,
+    return_qty: float,
+    price_key: str = "unit_price",
+) -> list[dict[str, Any]]:
+    """Allocate a return across the original bill lines in order.
+
+    Duplicate lines for one product at different prices are separate price
+    lots: sale lines 5 @ Rs100 + 5 @ Rs200 with 4 already returned, returning
+    3 more is 1 @ 100 + 2 @ 200 = Rs500 gross. Using only the first line's
+    price gave Rs300 and only the last gave Rs600. Each segment keeps the
+    source line's fields (batch/expiry/cost layers) with its own quantity.
+    """
+    skip = max(0.0, _finite(already_returned_qty))
+    remaining = max(0.0, _finite(return_qty))
+    segments: list[dict[str, Any]] = []
+    for line in lines:
+        if remaining <= 1e-9:
+            break
+        line_qty = max(0.0, _finite(line.get("quantity")))
+        skipped = min(line_qty, skip)
+        skip -= skipped
+        take = min(line_qty - skipped, remaining)
+        if take > 1e-9:
+            price = max(0.0, _finite(line.get(price_key)))
+            segments.append({
+                **dict(line),
+                "quantity": take,
+                price_key: price,
+                "gross_line_total": round(take * price, 2),
+            })
+            remaining -= take
+    if remaining > 1e-6:
+        raise ValueError("Return quantity exceeds the quantity on the original bill")
+    return segments
+
+
+def discounted_return_refund(
+    *,
+    gross_refund: float,
+    subtotal: float,
+    total: float,
+    prior_refund_total: float = 0.0,
+    completes_bill: bool = False,
+) -> float:
+    """Net refund for returned goods from a discounted bill.
+
+    The bill discount is spread proportionally over the bill: a Rs1,000 bill
+    with Rs100 discount was paid at Rs900, so a full return refunds Rs900
+    (not Rs1,000) and a half return refunds Rs450. The refund is capped at
+    the bill total not yet refunded, and the return that completes the bill
+    trues up rounding so all refunds together equal the bill total exactly.
+    """
+    bill_subtotal = max(0.0, _finite(subtotal))
+    bill_total = max(0.0, _finite(total))
+    prior = max(0.0, _finite(prior_refund_total))
+    remaining_net = round(max(0.0, bill_total - prior), 2)
+    if completes_bill:
+        return remaining_net
+    if bill_subtotal <= 1e-9:
+        return 0.0
+    ratio = min(1.0, bill_total / bill_subtotal)
+    return round(min(remaining_net, max(0.0, _finite(gross_refund)) * ratio), 2)
+
+
+def allocate_net_refund(gross_amounts: Iterable[float], net_total: float) -> list[float]:
+    """Split a net refund across return lines proportionally to their gross
+    amounts, with the last line truing up rounding so parts sum exactly."""
+    gross = [max(0.0, _finite(amount)) for amount in gross_amounts]
+    net = round(max(0.0, _finite(net_total)), 2)
+    if not gross:
+        return []
+    gross_total = sum(gross)
+    if gross_total <= 1e-9:
+        return [0.0] * len(gross)
+    parts = [round(net * amount / gross_total, 2) for amount in gross[:-1]]
+    parts.append(round(net - sum(parts), 2))
+    return parts

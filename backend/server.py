@@ -49,7 +49,12 @@ try:
         calculate_finance_totals,
         signed_customer_balance_transfer,
         edited_sale_totals,
+        money_round,
         purchase_edit_additions,
+        capped_discount,
+        price_lot_segments,
+        discounted_return_refund,
+        allocate_net_refund,
     )
 except ImportError:
     from finance_math import (
@@ -57,7 +62,12 @@ except ImportError:
         calculate_finance_totals,
         signed_customer_balance_transfer,
         edited_sale_totals,
+        money_round,
         purchase_edit_additions,
+        capped_discount,
+        price_lot_segments,
+        discounted_return_refund,
+        allocate_net_refund,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -242,6 +252,16 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+# The store's local timezone. Pakistan has no DST, so a fixed UTC+5 offset is
+# exact. Used where a client timezone was not supplied (budget month, dated
+# budget adjustments) instead of silently using the UTC calendar.
+STORE_TZ = timezone(timedelta(hours=5), "Asia/Karachi")
+
+
+def _store_today() -> str:
+    return datetime.now(STORE_TZ).date().isoformat()
+
+
 def normalize_transaction_date(value: Optional[str], fallback: Optional[str] = None) -> str:
     """Return a validated YYYY-MM-DD business date without changing the record timestamp."""
     raw = str(value or fallback or now_iso()).strip()[:10]
@@ -361,6 +381,13 @@ class ProductIn(BaseModel):
     sale_price: float = 0
     low_stock_threshold: float = 5
     expiry_date: Optional[str] = None
+    # Trash restore re-posts the deleted record including its original id,
+    # quantity and FIFO lots. Only honoured when the id matches a
+    # soft-deleted product (see create_product); a normal create still
+    # starts at quantity 0.
+    id: Optional[str] = None
+    quantity: Optional[float] = None
+    cost_layers: Optional[List[dict]] = None
 
 
 class ProductOut(ProductIn):
@@ -394,6 +421,7 @@ class PaymentIn(BaseModel):
     note: str = ""
     sale_id: Optional[str] = None
     purchase_id: Optional[str] = None
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not pay twice
 
 
 class CustomerBalanceTransferIn(BaseModel):
@@ -414,6 +442,7 @@ class OpeningBudgetTransactionIn(BaseModel):
     amount: float = Field(gt=0)
     date: str = Field(min_length=10, max_length=10)
     note: str = Field(default="", max_length=500)
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not add budget twice
 
 
 # ----- Sale models -----
@@ -474,6 +503,7 @@ class StockTransferIn(BaseModel):
     to_product_id: str
     quantity: float = Field(gt=0)
     reason: str = ""
+    client_id: Optional[str] = Field(default=None, max_length=160)
 
 
 
@@ -838,9 +868,11 @@ class ExpenseIn(BaseModel):
     title: str
     category: str = "Other"
     bucket: ExpenseBucket = ExpenseBucket.operating
-    amount: float
+    # A negative expense silently inflated profit/balance; reject it.
+    amount: float = Field(ge=0, allow_inf_nan=False)
     note: str = ""
     transaction_date: Optional[str] = None
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not spend twice
 
 
 # ----- Return / refund models -----
@@ -853,12 +885,14 @@ class ReturnIn(BaseModel):
     sale_id: str
     items: List[ReturnItemIn]
     reason: str = ""
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not restore stock/refund twice
 
 
 class PurchaseReturnIn(BaseModel):
     purchase_id: str
     items: List[ReturnItemIn]
     reason: str = ""
+    client_id: Optional[str] = Field(default=None, max_length=160)
 
 
 # ---------------------------------------------------------------------------
@@ -894,7 +928,7 @@ async def lifespan(app: FastAPI):
         await db.opening_budget_transactions.create_index("date")
         # Opening Purchase Budget is now a dated ledger. Clear the old single
         # amount once, but never touch purchase or other transaction records.
-        if await db.opening_budget_transactions.count_documents({}) == 0:
+        if not await db.opening_budget_transactions.find({}).to_list(1):
             await db.budget.update_one({"_id": "singleton"}, {"$set": {"opening_amount": 0.0}})
         await seed_user(ADMIN_EMAIL, "Administrator", ADMIN_PASSWORD, Role.admin)
         await seed_user(PARTNER_EMAIL, "Store Partner", PARTNER_PASSWORD, Role.partner)
@@ -1358,6 +1392,22 @@ async def create_product(body: ProductIn, _: Staff):
     if any(float(v) < 0 for v in (body.purchase_price, body.sale_price, body.low_stock_threshold)):
         raise HTTPException(status_code=400, detail="Product prices and stock threshold cannot be negative")
     barcode = body.barcode.strip()
+    # Trash restore: the record carries its original id. Product delete is
+    # a soft delete, so the original doc still holds the exact quantity
+    # and FIFO lots and all history points at this id. Un-delete it
+    # instead of creating a new product at quantity 0 (which zeroed the
+    # restored stock, e.g. deleted at 38 units restored as 0, and
+    # orphaned purchase/sales history under the old id).
+    if body.id and ObjectId.is_valid(body.id):
+        existing = await db.products.find_one({"_id": ObjectId(body.id)})
+        if existing:
+            if existing.get("deleted"):
+                await db.products.update_one(
+                    {"_id": ObjectId(body.id)},
+                    {"$set": {"deleted": False, "updated_at": now_iso()}},
+                )
+                existing["deleted"] = False
+            return product_public(existing)
     duplicate = await db.products.find_one({
         "$or": [
             {"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}},
@@ -1368,7 +1418,7 @@ async def create_product(body: ProductIn, _: Staff):
     if duplicate:
         return product_public(duplicate)
     ts = now_iso()
-    doc = body.model_dump()
+    doc = body.model_dump(exclude={"id", "quantity", "cost_layers"})
     doc.update({"name": name, "barcode": barcode, "category": body.category.strip() or _suggest_product_category(name), "quantity": 0.0, "deleted": False, "created_at": ts, "updated_at": ts})
     res = await db.products.insert_one(doc)
     doc["_id"] = res.inserted_id
@@ -1392,7 +1442,7 @@ async def update_product(product_id: str, body: ProductIn, _: Staff):
         duplicate = await db.products.find_one({"barcode": barcode, "deleted": {"$ne": True}})
         if duplicate and str(duplicate.get("_id")) != product_id:
             raise HTTPException(status_code=409, detail="A product with this barcode already exists")
-    update = body.model_dump()
+    update = body.model_dump(exclude={"id", "quantity", "cost_layers"})
     update.update({"name": name, "barcode": barcode, "category": body.category.strip() or _suggest_product_category(name), "updated_at": now_iso()})
     # Never overwrite quantity while editing product master data.
     await db.products.update_one({"_id": ObjectId(product_id)}, {"$set": update})
@@ -1553,7 +1603,7 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
     next_qty = current + delta
     ts = now_iso()
     await db.products.update_one({"_id": ObjectId(body.product_id)}, {"$set": {
-        "quantity": round(max(0, next_qty), 8), "cost_layers": layers, "updated_at": ts
+        "quantity": round(next_qty, 8), "cost_layers": layers, "updated_at": ts
     }})
     target_name, net_adjustment, balance_adjustment = _normalize_stock_accounting(
         body.accounting_target,
@@ -1578,7 +1628,7 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
     result = await db.inventory_adjustments.insert_one(row)
     row["id"] = oid(result.inserted_id)
     return {"ok": True, "adjustment": {k: row[k] for k in ("id", "product_id", "product_name", "delta", "reason", "adjustment_type", "date", "loss_cost", "cost_layers_used", "net_profit_adjustment", "remaining_balance_adjustment", "gross_profit_adjustment", "accounting_target", "client_id", "user_name", "created_at")},
-            "product": product_public({**product, "quantity": max(0, next_qty), "cost_layers": layers, "updated_at": ts})}
+            "product": product_public({**product, "quantity": next_qty, "cost_layers": layers, "updated_at": ts})}
 
 
 async def _reversed_inventory_adjustment_state(row: dict, product: dict) -> tuple[float, list]:
@@ -1612,7 +1662,7 @@ async def _reversed_inventory_adjustment_state(row: dict, product: dict) -> tupl
         next_qty = current - qty
     else:
         raise HTTPException(status_code=400, detail="Invalid zero-quantity stock adjustment")
-    return round(max(0.0, next_qty), 8), layers
+    return round(next_qty, 8), layers
 
 
 async def _reverse_inventory_adjustment_row(row: dict) -> None:
@@ -1840,6 +1890,10 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
 
 @api.post("/stock-transfers")
 async def create_stock_transfer(body: StockTransferIn, user: Staff):
+    if body.client_id:
+        existing_transfer = await db.stock_transfers.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_transfer:
+            return {"ok": True, "quantity": float(existing_transfer.get("quantity", 0) or 0)}
     if not ObjectId.is_valid(body.from_product_id) or not ObjectId.is_valid(body.to_product_id):
         raise HTTPException(status_code=404, detail="Product not found")
     if body.from_product_id == body.to_product_id:
@@ -1903,7 +1957,7 @@ async def create_stock_transfer(body: StockTransferIn, user: Staff):
         "quantity": round(float(target.get("quantity", 0)) + qty, 8), "cost_layers": [*target_layers, *moved_layers], "updated_at": ts
     }})
     await db.stock_transfers.insert_one({
-        "from_product_id": body.from_product_id, "to_product_id": body.to_product_id, "quantity": qty,
+        "from_product_id": body.from_product_id, "to_product_id": body.to_product_id, "quantity": qty, "client_id": body.client_id,
         "reason": body.reason.strip(), "user_id": oid(user["_id"]), "user_name": user.get("name", ""),
         "created_at": ts, "deleted": False,
     })
@@ -2071,6 +2125,7 @@ def payment_public(d: dict) -> dict:
         "sale_id": d.get("sale_id"),
         "purchase_id": d.get("purchase_id"),
         "bill_ref": d.get("bill_ref", ""),
+        "client_id": d.get("client_id"),
     }
 
 
@@ -2134,8 +2189,33 @@ async def _validate_bill_payment_link(
     return ref
 
 
+async def _linked_bill_payments(*, sale_id: Optional[str] = None, purchase_id: Optional[str] = None) -> list:
+    """Payments allocated to one bill. Deleting/reassigning that bill while
+    these exist strands them: Rs1,000 credit sale + Rs1,000 received, delete
+    the sale and the customer balance becomes a phantom -Rs1,000 credit."""
+    query: dict = {"deleted": {"$ne": True}}
+    if sale_id:
+        query["sale_id"] = sale_id
+    if purchase_id:
+        query["purchase_id"] = purchase_id
+    if not sale_id and not purchase_id:
+        return []
+    return await db.payments.find(query).to_list(None)
+
+
+def _linked_payments_total(rows: list) -> float:
+    return round(sum(
+        float(row.get("amount", 0) or 0) + float(row.get("adjustment", 0) or 0)
+        for row in rows
+    ), 2)
+
+
 @api.post("/payments", status_code=201)
 async def create_payment(body: PaymentIn, user: Staff):
+    if body.client_id:
+        existing_payment = await db.payments.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_payment:
+            return payment_public(existing_payment)
     if not ObjectId.is_valid(body.party_id):
         raise HTTPException(status_code=404, detail="Party not found")
     party = await db.parties.find_one({"_id": ObjectId(body.party_id), "deleted": {"$ne": True}})
@@ -2164,6 +2244,7 @@ async def create_payment(body: PaymentIn, user: Staff):
         "sale_id": body.sale_id,
         "purchase_id": body.purchase_id,
         "bill_ref": bill_ref,
+        "client_id": body.client_id,
         "user_name": user.get("name", user["email"]),
         "deleted": False,
         "created_at": now_iso(),
@@ -2288,6 +2369,7 @@ def opening_budget_public(doc: dict) -> dict:
         "amount": round(float(doc.get("amount", 0) or 0), 2),
         "date": doc.get("date", ""),
         "note": doc.get("note", ""),
+        "client_id": doc.get("client_id"),
         "created_at": doc.get("created_at", ""),
         "updated_at": doc.get("updated_at", doc.get("created_at", "")),
     }
@@ -2316,6 +2398,10 @@ async def list_opening_budget_transactions(_: Staff):
 
 @api.post("/opening-budget-transactions")
 async def create_opening_budget_transaction(body: OpeningBudgetTransactionIn, _: AdminOnly):
+    if body.client_id:
+        existing = await db.opening_budget_transactions.find_one({"client_id": body.client_id})
+        if existing:
+            return opening_budget_public(existing)
     try:
         parsed_date = datetime.strptime(body.date, "%Y-%m-%d")
     except ValueError:
@@ -2325,6 +2411,7 @@ async def create_opening_budget_transaction(body: OpeningBudgetTransactionIn, _:
         "amount": round(float(body.amount), 2),
         "date": parsed_date.strftime("%Y-%m-%d"),
         "note": body.note.strip(),
+        "client_id": body.client_id,
         "created_at": now,
         "updated_at": now,
     }
@@ -2361,23 +2448,49 @@ async def delete_opening_budget_transaction(transaction_id: str, _: AdminOnly):
         parsed_id = ObjectId(transaction_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid transaction ID")
-    result = await db.opening_budget_transactions.delete_one({"_id": parsed_id})
+    result = await db.opening_budget_transactions.delete_many({"_id": parsed_id})
     if not result.deleted_count:
         raise HTTPException(status_code=404, detail="Opening budget transaction not found")
     await _save_opening_budget_total()
     return {"ok": True}
 
 
+async def _enforce_opening_budget_cap(new_total: float, exclude_purchase_id: Optional[str] = None) -> None:
+    """The opening purchase budget cap that purchase EDIT already enforced,
+    applied identically on purchase CREATE. Before, creating a purchase
+    could spend past the cap and only a later edit was blocked."""
+    # Ledger total, but never below a legacy singleton value that predates
+    # the ledger (the old edit-time cap read the singleton).
+    budget_doc = await db.budget.find_one({"_id": "singleton"})
+    opening_budget = max(
+        await _opening_budget_total(),
+        float((budget_doc or {}).get("opening_amount", 0) or 0),
+    )
+    if opening_budget <= 0:
+        return
+    query: dict = {"deleted": {"$ne": True}}
+    if exclude_purchase_id:
+        query["_id"] = {"$ne": ObjectId(exclude_purchase_id)}
+    purchase_docs = await db.purchases.find(query).to_list(None)
+    already_spent = sum(float(doc.get("total", 0) or 0) for doc in purchase_docs)
+    if already_spent + float(new_total or 0) > opening_budget + 0.0001:
+        raise HTTPException(status_code=400, detail=f"Purchase exceeds remaining opening budget of {max(0.0, opening_budget - already_spent):.2f}")
+
+
 @api.get("/budget")
-async def get_budget(_: Staff):
+async def get_budget(_: Staff, tz_offset_minutes: int = Query(-300, ge=-840, le=840)):
+    # Default tz is Asia/Karachi (JS getTimezoneOffset() = -300). The month
+    # boundary was UTC, so on the 1st in Pakistan the budget still showed
+    # last month until 05:00 local, and future-dated expenses counted too.
     doc = await db.budget.find_one({"_id": "singleton"})
     monthly = doc.get("monthly_amount", 0.0) if doc else 0.0
     opening_transactions = await list_opening_budget_transactions(_)
     opening = round(sum(float(row.get("amount", 0) or 0) for row in opening_transactions), 2)
-    start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    start = range_start("month", tz_offset_minutes)
+    end = range_end("month", tz_offset_minutes)
     month_expenses = await db.expenses.find({
         "deleted": {"$ne": True},
-        **transaction_date_query(start, None, 0),
+        **transaction_date_query(start, end, tz_offset_minutes),
     }).to_list(None)
     spent = round(sum(e.get("amount", 0) for e in month_expenses), 2)
     purchase_docs = await db.purchases.find({"deleted": {"$ne": True}}).to_list(None)
@@ -2388,8 +2501,26 @@ async def get_budget(_: Staff):
 @api.put("/budget")
 async def set_budget(body: BudgetIn, _: AdminOnly):
     values = {"monthly_amount": round(max(0.0, body.monthly_amount), 2)}
-    # Opening budget changes must be made through the dated transaction ledger.
     await db.budget.update_one({"_id": "singleton"}, {"$set": values}, upsert=True)
+    if body.opening_amount is not None:
+        # The Expenses screen edits the opening budget here; this used to be
+        # silently dropped. Apply the difference as a dated ledger
+        # adjustment (negative when reduced) so the edit is real and
+        # auditable in the Opening Budget list, never silently ignored.
+        target = round(max(0.0, float(body.opening_amount)), 2)
+        current = await _opening_budget_total()
+        delta = round(target - current, 2)
+        if abs(delta) >= 0.005:
+            now = now_iso()
+            await db.opening_budget_transactions.insert_one({
+                "amount": delta,
+                "date": _store_today(),
+                "note": "Opening budget adjustment",
+                "client_id": None,
+                "created_at": now,
+                "updated_at": now,
+            })
+            await _save_opening_budget_total()
     return await get_budget(_)
 
 
@@ -2499,6 +2630,8 @@ async def create_sale(body: SaleIn, user: AnyUser):
             raise HTTPException(status_code=400, detail="Product not found in cart")
         if it.quantity <= 0:
             raise HTTPException(status_code=400, detail=f"Quantity must be > 0 for {p['name']}")
+        if not float(it.unit_price) >= 0:
+            raise HTTPException(status_code=400, detail=f"Unit price cannot be negative for {p['name']}")
         available = float(p.get("quantity", 0) or 0)
         if it.quantity > available and not body.allow_negative_stock:
             raise HTTPException(status_code=400, detail=f"Only {available:g} of {p['name']} in stock")
@@ -2526,7 +2659,7 @@ async def create_sale(body: SaleIn, user: AnyUser):
             "line_total": line_total,
         })
 
-    discount = max(0.0, body.discount)
+    discount = capped_discount(subtotal, body.discount)
     total = round(max(0.0, subtotal - discount), 2)
     profit = round(total - cogs, 2)
 
@@ -2612,6 +2745,9 @@ async def delete_sale(sale_id: str, _: AdminOnly):
     sale = await db.sales.find_one({"_id": ObjectId(sale_id)})
     if not sale or sale.get("deleted"):
         raise HTTPException(status_code=404, detail="Sale not found")
+    linked_payments = await _linked_bill_payments(sale_id=sale_id)
+    if linked_payments:
+        raise HTTPException(status_code=400, detail=f"Cannot delete sale: {len(linked_payments)} payment(s) totalling Rs {_linked_payments_total(linked_payments):.2f} are linked to this bill. Delete/reverse those payments first, otherwise the customer keeps a phantom credit.")
     returned = await _sale_returned_map(sale_id)
     # Restore only units still out, using their exact original FIFO lots.
     returned_remaining = dict(returned)
@@ -2756,7 +2892,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 "line_total": line_total,
             })
             used_quantity_by_product[it.product_id] = used_quantity_by_product.get(it.product_id, 0.0) + float(it.quantity)
-        discount = max(0.0, body.discount)
+        discount = capped_discount(subtotal, body.discount)
         total = round(max(0.0, subtotal - discount), 2)
         credit = bool(body.credit and body.customer_id)
         prior_customer_balance = await _customer_balance_before_edit(sale, body.customer_id)
@@ -2771,6 +2907,13 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
         total = _totals["total"]; credit_applied = _totals["credit_applied"]
         previous_balance = _totals["previous_balance"]; amount_due = _totals["amount_due"]
         combined_due = _totals["combined_due"]
+        linked_payments = await _linked_bill_payments(sale_id=sale_id)
+        if linked_payments:
+            paid_total = _linked_payments_total(linked_payments)
+            if str(body.customer_id or "") != str(sale.get("customer_id") or "") or not credit:
+                raise HTTPException(status_code=400, detail=f"Cannot change the customer on a sale with linked payments (Rs {paid_total:.2f} received) or make it a cash sale. Delete/reverse those payments first.")
+            if paid_total > amount_due + 0.004:
+                raise HTTPException(status_code=400, detail=f"Sale amount due cannot be reduced below the Rs {paid_total:.2f} already received on this bill. Delete/reverse the payment first.")
         old_cogs = float(sale.get("cogs", 0) or 0)
         customer_name = "Walk-in"
         if body.customer_id and ObjectId.is_valid(body.customer_id):
@@ -2873,7 +3016,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             "line_total": line_total,
         })
 
-    discount = max(0.0, body.discount)
+    discount = capped_discount(subtotal, body.discount)
     total = round(max(0.0, subtotal - discount), 2)
     credit = bool(body.credit and body.customer_id)
     prior_customer_balance = await _customer_balance_before_edit(sale, body.customer_id)
@@ -2888,6 +3031,13 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
     total = _totals["total"]; credit_applied = _totals["credit_applied"]
     previous_balance = _totals["previous_balance"]; amount_due = _totals["amount_due"]
     combined_due = _totals["combined_due"]
+    linked_payments = await _linked_bill_payments(sale_id=sale_id)
+    if linked_payments:
+        paid_total = _linked_payments_total(linked_payments)
+        if str(body.customer_id or "") != str(sale.get("customer_id") or "") or not credit:
+            raise HTTPException(status_code=400, detail=f"Cannot change the customer on a sale with linked payments (Rs {paid_total:.2f} received) or make it a cash sale. Delete/reverse those payments first.")
+        if paid_total > amount_due + 0.004:
+            raise HTTPException(status_code=400, detail=f"Sale amount due cannot be reduced below the Rs {paid_total:.2f} already received on this bill. Delete/reverse the payment first.")
 
     customer_name = "Walk-in"
     if body.customer_id and ObjectId.is_valid(body.customer_id):
@@ -3002,6 +3152,8 @@ async def create_purchase(body: PurchaseIn, user: Staff):
             raise HTTPException(status_code=400, detail="Product not found")
         if it.quantity <= 0:
             raise HTTPException(status_code=400, detail=f"Quantity must be > 0 for {p['name']}")
+        if not float(it.unit_cost) >= 0:
+            raise HTTPException(status_code=400, detail=f"Unit cost cannot be negative for {p['name']}")
         expiry = str(it.expiry_date or "").strip()
         expiry_required = str(p.get("category") or "").strip() in {
             str(category).strip() for category in (body.expiry_required_categories or []) if str(category).strip()
@@ -3027,6 +3179,8 @@ async def create_purchase(body: PurchaseIn, user: Staff):
             "expiry_date": expiry or None,
             "non_expiring": bool(it.non_expiring),
         })
+
+    await _enforce_opening_budget_cap(total)
 
     supplier_name = "—"
     if body.supplier_id and ObjectId.is_valid(body.supplier_id):
@@ -3082,6 +3236,9 @@ async def delete_purchase(purchase_id: str, _: AdminOnly):
     purchase = await db.purchases.find_one({"_id": ObjectId(purchase_id)})
     if not purchase or purchase.get("deleted"):
         raise HTTPException(status_code=404, detail="Purchase not found")
+    linked_payments = await _linked_bill_payments(purchase_id=purchase_id)
+    if linked_payments:
+        raise HTTPException(status_code=400, detail=f"Cannot delete purchase: {len(linked_payments)} payment(s) totalling Rs {_linked_payments_total(linked_payments):.2f} are linked to this bill. Delete/reverse those payments first, otherwise the supplier balance keeps a phantom credit.")
     returned = await _purchase_returned_map(purchase_id)  # product_id -> qty returned to supplier
     # Validate stock and this purchase's own remaining lot before changing anything.
     original_by_product: dict[str, float] = {}
@@ -3165,6 +3322,8 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
             raise HTTPException(status_code=400, detail="Product not found")
         if it.quantity <= 0:
             raise HTTPException(status_code=400, detail=f"Quantity must be > 0 for {p['name']}")
+        if not float(it.unit_cost) >= 0:
+            raise HTTPException(status_code=400, detail=f"Unit cost cannot be negative for {p['name']}")
         expiry = str(it.expiry_date or "").strip()
         expiry_required = str(p.get("category") or "").strip() in {
             str(category).strip() for category in (body.expiry_required_categories or []) if str(category).strip()
@@ -3192,13 +3351,15 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
         })
 
     # Check the budget before stock layers are touched, so rejection is safe.
-    budget_doc = await db.budget.find_one({"_id": "singleton"})
-    opening_budget = float(budget_doc.get("opening_amount", 0)) if budget_doc else 0.0
-    if opening_budget > 0:
-        purchase_docs = await db.purchases.find({"deleted": {"$ne": True}, "_id": {"$ne": ObjectId(purchase_id)}}).to_list(None)
-        already_spent = sum(float(p.get("total", 0) or 0) for p in purchase_docs)
-        if already_spent + total > opening_budget + 0.0001:
-            raise HTTPException(status_code=400, detail=f"Purchase exceeds remaining opening budget of {max(0.0, opening_budget - already_spent):.2f}")
+    await _enforce_opening_budget_cap(total, exclude_purchase_id=purchase_id)
+
+    linked_payments = await _linked_bill_payments(purchase_id=purchase_id)
+    if linked_payments:
+        paid_total = _linked_payments_total(linked_payments)
+        if str(body.supplier_id or "") != str(purchase.get("supplier_id") or ""):
+            raise HTTPException(status_code=400, detail=f"Cannot change the supplier on a purchase with linked payments (Rs {paid_total:.2f} paid). Delete/reverse those payments first.")
+        if paid_total > round(total, 2) + 0.004:
+            raise HTTPException(status_code=400, detail=f"Purchase total cannot be reduced below the Rs {paid_total:.2f} already paid on this bill. Delete/reverse the payment first.")
 
     supplier = await db.parties.find_one({"_id": ObjectId(body.supplier_id), "deleted": {"$ne": True}})
     supplier_name = supplier.get("name", "—") if supplier else "—"
@@ -3291,6 +3452,7 @@ def expense_public(d: dict) -> dict:
         "amount": d.get("amount", 0),
         "note": d.get("note", ""),
         "user_name": d.get("user_name", ""),
+        "client_id": d.get("client_id"),
         "created_at": d.get("created_at"),
         "transaction_date": str(d.get("transaction_date") or d.get("created_at") or "")[:10],
     }
@@ -3307,6 +3469,10 @@ async def list_expenses(_: Staff, bucket: Optional[ExpenseBucket] = None):
 
 @api.post("/expenses", status_code=201)
 async def create_expense(body: ExpenseIn, user: Staff):
+    if body.client_id:
+        existing_expense = await db.expenses.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_expense:
+            return expense_public(existing_expense)
     doc = body.model_dump()
     doc["bucket"] = body.bucket.value
     created_at = now_iso()
@@ -3329,6 +3495,8 @@ async def edit_expense(expense_id: str, body: ExpenseIn, _: AdminOnly):
     existing = await db.expenses.find_one({"_id": ObjectId(expense_id), "deleted": {"$ne": True}})
     if not existing: raise HTTPException(status_code=404, detail="Expense not found")
     update = body.model_dump(); update["bucket"] = body.bucket.value
+    if not update.get("client_id"):
+        update.pop("client_id", None)  # an edit must not erase the idempotency id
     update["transaction_date"] = normalize_transaction_date(body.transaction_date, existing.get("transaction_date") or existing.get("created_at"))
     update["edited_at"] = now_iso()
     await db.expenses.update_one({"_id": ObjectId(expense_id)}, {"$set": update})
@@ -3364,6 +3532,10 @@ async def list_returns(_: Staff):
 
 @api.post("/returns", status_code=201)
 async def create_return(body: ReturnIn, user: Staff):
+    if body.client_id:
+        existing_return = await db.returns.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_return:
+            return return_public(existing_return)
     if not ObjectId.is_valid(body.sale_id):
         raise HTTPException(status_code=404, detail="Sale not found")
     sale = await db.sales.find_one({"_id": ObjectId(body.sale_id), "deleted": {"$ne": True}})
@@ -3375,59 +3547,99 @@ async def create_return(body: ReturnIn, user: Staff):
     already: dict = {}
     for r in prev:
         for it in r.get("items", []):
-            already[it["product_id"]] = already.get(it["product_id"], 0) + it["quantity"]
+            already[str(it["product_id"])] = already.get(str(it["product_id"]), 0) + float(it["quantity"])
 
-    # Aggregate duplicate product lines on the sale (5 + 5 = 10 returnable,
-    # not just the last line's 5) and keep every original FIFO lot.
-    sale_items: dict = {}
+    # Duplicate lines for one product at different prices are separate
+    # price lots, consumed in bill order as returns accumulate: lines
+    # 5 @ Rs100 + 5 @ Rs200, 4 already back, returning 3 more refunds
+    # 1x100 + 2x200 = Rs500 gross (first-price-only gave 300, last 600).
+    sale_lines_by_product: dict = {}
+    sold_qty: dict = {}
     for sale_line in sale.get("items", []):
-        pid = sale_line["product_id"]
-        if pid in sale_items:
-            sale_items[pid]["quantity"] = float(sale_items[pid]["quantity"]) + float(sale_line.get("quantity", 0) or 0)
-            sale_items[pid]["cost_layers_used"] = list(sale_items[pid].get("cost_layers_used") or []) + list(sale_line.get("cost_layers_used") or [])
-        else:
-            sale_items[pid] = {**sale_line}
+        pid = str(sale_line["product_id"])
+        sale_lines_by_product.setdefault(pid, []).append(sale_line)
+        sold_qty[pid] = sold_qty.get(pid, 0.0) + float(sale_line.get("quantity", 0) or 0)
 
     requested = _aggregate_item_quantities(body.items)
     for product_id, requested_qty in requested.items():
-        si = sale_items.get(product_id)
-        if not si: raise HTTPException(status_code=400, detail="Item was not part of this sale")
-        remaining = si["quantity"] - already.get(product_id, 0)
-        if requested_qty > remaining: raise HTTPException(status_code=400, detail=f"Only {remaining} of {si['name']} can be returned")
-    items = []
-    refund_total = 0.0
+        if product_id not in sold_qty:
+            raise HTTPException(status_code=400, detail="Item was not part of this sale")
+        remaining = sold_qty[product_id] - already.get(product_id, 0)
+        if requested_qty > remaining + 1e-9:
+            name = sale_lines_by_product[product_id][0].get("name", "Item")
+            raise HTTPException(status_code=400, detail=f"Only {remaining} of {name} can be returned")
+
+    prior_refund_total = round(sum(float(r.get("refund_total", 0) or 0) for r in prev), 2)
+    completes_bill = all(
+        abs((already.get(pid, 0.0) + requested.get(pid, 0.0)) - qty) <= 1e-9
+        for pid, qty in sold_qty.items()
+    )
+    pending_items = []
+    gross_total = 0.0
     refund_cogs = 0.0
+    running = dict(already)
     for it in body.items:
         if it.quantity <= 0:
             continue
-        si = sale_items.get(it.product_id)
-        if not si:
+        pid = str(it.product_id)
+        lines = sale_lines_by_product.get(pid)
+        if not lines:
             raise HTTPException(status_code=400, detail="Item was not part of this sale")
-        remaining = si["quantity"] - already.get(it.product_id, 0)
-        if it.quantity > remaining:
-            raise HTTPException(status_code=400, detail=f"Only {remaining} of {si['name']} can be returned")
-        line_total = round(it.quantity * si["unit_price"], 2)
-        original_layers = si.get("cost_layers_used") or [{"quantity": si["quantity"], "unit_cost": si.get("purchase_price", 0), "purchase_id": None}]
-        return_layers = _cost_layer_slice(original_layers, already.get(it.product_id, 0), it.quantity)
-        line_cogs = round(sum(float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0) for layer in return_layers), 2)
-        return_unit_cost = line_cogs / it.quantity if it.quantity > 0 else 0.0
-        refund_total += line_total
-        refund_cogs += line_cogs
-        items.append({
-            "product_id": it.product_id,
-            "name": si["name"],
-            "quantity": it.quantity,
-            "unit_price": si["unit_price"],
-            "purchase_price": return_unit_cost,
-            "cost_layers_used": return_layers,
-            "line_total": line_total,
-        })
-        # Advance by product so duplicate lines in one request cannot return the
-        # same sold units or the same FIFO lot twice.
-        already[it.product_id] = already.get(it.product_id, 0.0) + float(it.quantity)
+        try:
+            segments = price_lot_segments(
+                lines, already_returned_qty=running.get(pid, 0.0), return_qty=float(it.quantity),
+            )
+        except ValueError:
+            remaining = sold_qty[pid] - running.get(pid, 0.0)
+            raise HTTPException(status_code=400, detail=f"Only {remaining} of {lines[0].get('name', 'Item')} can be returned")
+        original_layers = []
+        for line in lines:
+            original_layers.extend(line.get("cost_layers_used") or [{
+                "quantity": float(line.get("quantity", 0) or 0),
+                "unit_cost": float(line.get("purchase_price", 0) or 0),
+                "purchase_id": None,
+            }])
+        segment_offset = running.get(pid, 0.0)
+        for segment in segments:
+            segment_qty = float(segment["quantity"])
+            return_layers = _cost_layer_slice(original_layers, segment_offset, segment_qty)
+            segment_offset += segment_qty
+            line_cogs = round(sum(
+                float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
+                for layer in return_layers
+            ), 2)
+            gross_total += float(segment["gross_line_total"])
+            refund_cogs += line_cogs
+            pending_items.append({
+                "product_id": pid,
+                "name": segment.get("name", "Item"),
+                "quantity": segment_qty,
+                "unit_price": float(segment["unit_price"]),
+                "purchase_price": line_cogs / segment_qty if segment_qty > 0 else 0.0,
+                "cost_layers_used": return_layers,
+                "gross_line_total": float(segment["gross_line_total"]),
+            })
+        running[pid] = running.get(pid, 0.0) + float(it.quantity)
 
-    if not items:
+    if not pending_items:
         raise HTTPException(status_code=400, detail="Select at least one item to return")
+
+    # Refund is net of the bill discount, spread proportionally: a Rs1,000
+    # bill with Rs100 discount was paid at Rs900, so a full return refunds
+    # Rs900 and a half return Rs450 -- never more than was paid.
+    bill_subtotal = float(sale.get("subtotal", 0) or 0) or sum(
+        float(line.get("quantity", 0) or 0) * float(line.get("unit_price", 0) or 0)
+        for line in sale.get("items", [])
+    )
+    refund_total = discounted_return_refund(
+        gross_refund=round(gross_total, 2),
+        subtotal=bill_subtotal,
+        total=float(sale.get("total", 0) or 0),
+        prior_refund_total=prior_refund_total,
+        completes_bill=completes_bill,
+    )
+    net_parts = allocate_net_refund([item["gross_line_total"] for item in pending_items], refund_total)
+    items = [{**item, "line_total": net} for item, net in zip(pending_items, net_parts)]
 
     seq = await next_seq("return")
     doc = {
@@ -3442,6 +3654,7 @@ async def create_return(body: ReturnIn, user: Staff):
         "refund_profit": round(refund_total - refund_cogs, 2),
         "reason": body.reason,
         "user_name": user.get("name", user["email"]),
+        "client_id": body.client_id,
         "deleted": False,
         "created_at": now_iso(),
     }
@@ -3489,6 +3702,10 @@ async def list_purchase_returns(_: Staff):
 
 @api.post("/purchase-returns", status_code=201)
 async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
+    if body.client_id:
+        existing_pret = await db.purchase_returns.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_pret:
+            return purchase_return_public(existing_pret)
     if not ObjectId.is_valid(body.purchase_id):
         raise HTTPException(status_code=404, detail="Purchase not found")
     purchase = await db.purchases.find_one({"_id": ObjectId(body.purchase_id), "deleted": {"$ne": True}})
@@ -3499,56 +3716,83 @@ async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
     already: dict = {}
     for r in prev:
         for it in r.get("items", []):
-            already[it["product_id"]] = already.get(it["product_id"], 0) + it["quantity"]
+            already[str(it["product_id"])] = already.get(str(it["product_id"]), 0) + float(it["quantity"])
 
-    po_items = {it["product_id"]: it for it in purchase.get("items", [])}
+    # Duplicate purchase lines at different costs are separate price lots,
+    # consumed in bill order: lines 5 @ Rs80 + 5 @ Rs120 with the first lot
+    # already returned, returning 2 more credits 2x120 = Rs240, not 2x80.
+    po_lines_by_product: dict = {}
+    purchased_qty: dict = {}
+    for po_line in purchase.get("items", []):
+        pid = str(po_line["product_id"])
+        po_lines_by_product.setdefault(pid, []).append(po_line)
+        purchased_qty[pid] = purchased_qty.get(pid, 0.0) + float(po_line.get("quantity", 0) or 0)
 
     requested = _aggregate_item_quantities(body.items)
-    for product_id, requested_qty in requested.items():
-        pi = po_items.get(product_id)
-        if not pi: raise HTTPException(status_code=400, detail="Item was not part of this purchase")
-        remaining = pi["quantity"] - already.get(product_id, 0)
-        if requested_qty > remaining: raise HTTPException(status_code=400, detail=f"Only {remaining} of {pi['name']} can be returned")
-        prod = await db.products.find_one({"_id": ObjectId(product_id), "deleted": {"$ne": True}})
-        in_stock = float(prod.get("quantity", 0)) if prod else 0
-        if requested_qty > in_stock: raise HTTPException(status_code=400, detail=f"Only {in_stock} of {pi['name']} in stock to return")
-        layers = await _ensure_cost_layers(prod or {})
-        lot_available = _purchase_lot_quantity_at_cost(layers, body.purchase_id, float(pi["unit_cost"]))
-        if requested_qty > lot_available + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Only {lot_available:g} units from this purchase lot remain available to return")
-    items = []
-    refund_total = 0.0
+    # Allocate every requested line to price lots first, so stock/lot checks
+    # see the exact cost lots that will be removed.
+    allocations = []  # (product_id, segment)
+    running = {str(k): float(v) for k, v in already.items()}
     for it in body.items:
         if it.quantity <= 0:
             continue
-        pi = po_items.get(it.product_id)
-        if not pi:
+        pid = str(it.product_id)
+        lines = po_lines_by_product.get(pid)
+        if not lines:
             raise HTTPException(status_code=400, detail="Item was not part of this purchase")
-        remaining = pi["quantity"] - already.get(it.product_id, 0)
-        if it.quantity > remaining:
-            raise HTTPException(status_code=400, detail=f"Only {remaining} of {pi['name']} can be returned")
-        prod = await db.products.find_one({"_id": ObjectId(it.product_id)})
-        in_stock = prod.get("quantity", 0) if prod else 0
-        if it.quantity > in_stock:
-            raise HTTPException(status_code=400, detail=f"Only {in_stock} of {pi['name']} in stock to return")
-        line_total = round(it.quantity * pi["unit_cost"], 2)
+        try:
+            segments = price_lot_segments(
+                lines, already_returned_qty=running.get(pid, 0.0),
+                return_qty=float(it.quantity), price_key="unit_cost",
+            )
+        except ValueError:
+            remaining = purchased_qty[pid] - running.get(pid, 0.0)
+            raise HTTPException(status_code=400, detail=f"Only {remaining} of {lines[0].get('name', 'Item')} can be returned")
+        allocations.extend((pid, segment) for segment in segments)
+        running[pid] = running.get(pid, 0.0) + float(it.quantity)
+
+    for product_id, requested_qty in requested.items():
+        lines = po_lines_by_product.get(str(product_id))
+        if not lines:
+            raise HTTPException(status_code=400, detail="Item was not part of this purchase")
+        prod = await db.products.find_one({"_id": ObjectId(product_id), "deleted": {"$ne": True}})
+        in_stock = float(prod.get("quantity", 0)) if prod else 0
+        if requested_qty > in_stock:
+            raise HTTPException(status_code=400, detail=f"Only {in_stock} of {lines[0].get('name', 'Item')} in stock to return")
+        layers = await _ensure_cost_layers(prod or {})
+        needed_by_cost: dict = {}
+        for pid, segment in allocations:
+            if pid == str(product_id):
+                cost = float(segment["unit_cost"])
+                needed_by_cost[cost] = needed_by_cost.get(cost, 0.0) + float(segment["quantity"])
+        for cost, needed in needed_by_cost.items():
+            lot_available = _purchase_lot_quantity_at_cost(layers, body.purchase_id, cost)
+            if needed > lot_available + 1e-9:
+                raise HTTPException(status_code=400, detail=f"Only {lot_available:g} units from this purchase lot remain available to return")
+
+    items = []
+    refund_total = 0.0
+    for pid, segment in allocations:
+        segment_qty = float(segment["quantity"])
+        unit_cost = float(segment["unit_cost"])
+        line_total = float(segment["gross_line_total"])
         refund_total += line_total
         items.append({
-            "product_id": it.product_id,
-            "name": pi["name"],
-            "quantity": it.quantity,
-            "unit_cost": pi["unit_cost"],
+            "product_id": pid,
+            "name": segment.get("name", "Item"),
+            "quantity": segment_qty,
+            "unit_cost": unit_cost,
             "purchase_id": body.purchase_id,
-            "batch_number": pi.get("batch_number", ""),
-            "expiry_date": pi.get("expiry_date"),
-            "non_expiring": bool(pi.get("non_expiring", False)),
+            "batch_number": segment.get("batch_number", ""),
+            "expiry_date": segment.get("expiry_date"),
+            "non_expiring": bool(segment.get("non_expiring", False)),
             "cost_layers_used": [{
-                "quantity": float(it.quantity),
-                "unit_cost": float(pi["unit_cost"]),
+                "quantity": segment_qty,
+                "unit_cost": unit_cost,
                 "purchase_id": body.purchase_id,
-                "batch_number": pi.get("batch_number", ""),
-                "expiry_date": pi.get("expiry_date"),
-                "non_expiring": bool(pi.get("non_expiring", False)),
+                "batch_number": segment.get("batch_number", ""),
+                "expiry_date": segment.get("expiry_date"),
+                "non_expiring": bool(segment.get("non_expiring", False)),
             }],
             "line_total": line_total,
         })
@@ -3567,6 +3811,7 @@ async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
         "refund_total": round(refund_total, 2),
         "reason": body.reason,
         "user_name": user.get("name", user["email"]),
+        "client_id": body.client_id,
         "deleted": False,
         "created_at": now_iso(),
     }
@@ -3614,7 +3859,14 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
     # Reverse the current return in memory (quantity and exact lot composition).
     current_item_qty: dict[str, float] = {}
     product_states: dict[str, dict] = {}
-    sale_items = {str(item["product_id"]): item for item in sale.get("items", [])}
+    # Duplicate lines at different prices are price lots in bill order
+    # (see create_return); keep every line and its FIFO lots.
+    sale_lines_by_product: dict = {}
+    sold_qty: dict = {}
+    for _line in sale.get("items", []):
+        _pid = str(_line["product_id"])
+        sale_lines_by_product.setdefault(_pid, []).append(_line)
+        sold_qty[_pid] = sold_qty.get(_pid, 0.0) + float(_line.get("quantity", 0) or 0)
     requested = _aggregate_item_quantities(body.items)
     product_ids = set(str(item.get("product_id")) for item in row.get("items", [])) | set(requested)
     for product_id in product_ids:
@@ -3640,8 +3892,8 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
             "layers": layers,
         }
 
-    items = []
-    refund_total = 0.0
+    pending_items = []
+    gross_total = 0.0
     refund_cogs = 0.0
     returned_in_this_edit: dict[str, float] = {}
     for it in body.items:
@@ -3649,51 +3901,81 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
         if qty <= 0:
             continue
         product_id = str(it.product_id)
-        sale_item = sale_items.get(product_id)
-        if not sale_item:
+        lines = sale_lines_by_product.get(product_id)
+        if not lines:
             raise HTTPException(status_code=400, detail="Item was not part of this sale")
         already_qty = already.get(product_id, 0.0) + returned_in_this_edit.get(product_id, 0.0)
-        remaining = float(sale_item.get("quantity", 0) or 0) - already_qty
-        if qty > remaining + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {sale_item['name']} can be returned")
-        original_layers = sale_item.get("cost_layers_used") or [{
-            "quantity": float(sale_item.get("quantity", 0) or 0),
-            "unit_cost": float(sale_item.get("purchase_price", 0) or 0),
-            "purchase_id": None,
-        }]
-        return_layers = _cost_layer_slice(original_layers, already_qty, qty)
-        line_cogs = round(sum(
-            float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
-            for layer in return_layers
-        ), 2)
-        line_total = round(qty * float(sale_item.get("unit_price", 0) or 0), 2)
-        refund_total += line_total
-        refund_cogs += line_cogs
-        returned_in_this_edit[product_id] = returned_in_this_edit.get(product_id, 0.0) + qty
-        state = product_states[product_id]
-        for lot in return_layers:
-            state["layers"] = _append_cost_layer(
-                state["layers"],
-                float(lot.get("quantity", 0) or 0),
-                float(lot.get("unit_cost", 0) or 0),
-                lot.get("purchase_id"),
-                lot.get("batch_number", ""),
-                lot.get("expiry_date"),
-                lot.get("non_expiring", False),
+        try:
+            segments = price_lot_segments(
+                lines, already_returned_qty=already_qty, return_qty=qty,
             )
+        except ValueError:
+            remaining = sold_qty[product_id] - already_qty
+            raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
+        original_layers = []
+        for line in lines:
+            original_layers.extend(line.get("cost_layers_used") or [{
+                "quantity": float(line.get("quantity", 0) or 0),
+                "unit_cost": float(line.get("purchase_price", 0) or 0),
+                "purchase_id": None,
+            }])
+        state = product_states[product_id]
+        segment_offset = already_qty
+        for segment in segments:
+            segment_qty = float(segment["quantity"])
+            return_layers = _cost_layer_slice(original_layers, segment_offset, segment_qty)
+            segment_offset += segment_qty
+            line_cogs = round(sum(
+                float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
+                for layer in return_layers
+            ), 2)
+            gross_total += float(segment["gross_line_total"])
+            refund_cogs += line_cogs
+            for lot in return_layers:
+                state["layers"] = _append_cost_layer(
+                    state["layers"],
+                    float(lot.get("quantity", 0) or 0),
+                    float(lot.get("unit_cost", 0) or 0),
+                    lot.get("purchase_id"),
+                    lot.get("batch_number", ""),
+                    lot.get("expiry_date"),
+                    lot.get("non_expiring", False),
+                )
+            pending_items.append({
+                "product_id": product_id,
+                "name": segment.get("name", "Item"),
+                "quantity": segment_qty,
+                "unit_price": float(segment["unit_price"]),
+                "purchase_price": line_cogs / segment_qty if segment_qty > 0 else 0.0,
+                "cost_layers_used": return_layers,
+                "gross_line_total": float(segment["gross_line_total"]),
+            })
+        returned_in_this_edit[product_id] = returned_in_this_edit.get(product_id, 0.0) + qty
         state["quantity"] += qty
-        items.append({
-            "product_id": product_id,
-            "name": sale_item["name"],
-            "quantity": qty,
-            "unit_price": float(sale_item.get("unit_price", 0) or 0),
-            "purchase_price": line_cogs / qty if qty > 0 else 0.0,
-            "cost_layers_used": return_layers,
-            "line_total": line_total,
-        })
 
-    if not items:
+    if not pending_items:
         raise HTTPException(status_code=400, detail="Select at least one item to return")
+
+    # Net of bill discount, same rule as create_return. Other returns on
+    # this bill count as prior refunds; this edit replaces its own.
+    prior_refund_total = round(sum(float(r.get("refund_total", 0) or 0) for r in prev), 2)
+    completes_bill = all(
+        abs((already.get(pid, 0.0) + returned_in_this_edit.get(pid, 0.0)) - qty) <= 1e-9
+        for pid, qty in sold_qty.items()
+    )
+    bill_subtotal = float(sale.get("subtotal", 0) or 0) or sum(
+        float(line.get("quantity", 0) or 0) * float(line.get("unit_price", 0) or 0)
+        for line in sale.get("items", [])
+    )
+    refund_total = discounted_return_refund(
+        gross_refund=round(gross_total, 2),
+        subtotal=bill_subtotal,
+        total=float(sale.get("total", 0) or 0),
+        prior_refund_total=prior_refund_total,
+        completes_bill=completes_bill,
+    )
+    net_parts = allocate_net_refund([item["gross_line_total"] for item in pending_items], refund_total)
+    items = [{**item, "line_total": net} for item, net in zip(pending_items, net_parts)]
 
     await db.returns.update_one(
         {"_id": ObjectId(return_id)},
@@ -3805,7 +4087,14 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
             pid = str(previous_item["product_id"])
             already[pid] = already.get(pid, 0.0) + float(previous_item.get("quantity", 0) or 0)
 
-    purchase_items = {str(item["product_id"]): item for item in purchase.get("items", [])}
+    # Duplicate lines at different costs are price lots in bill order
+    # (see create_purchase_return).
+    po_lines_by_product: dict = {}
+    purchased_qty: dict = {}
+    for _line in purchase.get("items", []):
+        _pid = str(_line["product_id"])
+        po_lines_by_product.setdefault(_pid, []).append(_line)
+        purchased_qty[_pid] = purchased_qty.get(_pid, 0.0) + float(_line.get("quantity", 0) or 0)
     requested = _aggregate_item_quantities(body.items)
     product_ids = set(str(item.get("product_id")) for item in row.get("items", [])) | set(requested)
     product_states: dict[str, dict] = {}
@@ -3848,39 +4137,51 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
         if qty <= 0:
             continue
         product_id = str(it.product_id)
-        purchase_item = purchase_items.get(product_id)
-        if not purchase_item:
+        lines = po_lines_by_product.get(product_id)
+        if not lines:
             raise HTTPException(status_code=400, detail="Item was not part of this purchase")
         already_qty = already.get(product_id, 0.0) + returned_in_this_edit.get(product_id, 0.0)
-        remaining = float(purchase_item.get("quantity", 0) or 0) - already_qty
-        if qty > remaining + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {purchase_item['name']} can be returned")
+        try:
+            segments = price_lot_segments(
+                lines, already_returned_qty=already_qty, return_qty=qty,
+                price_key="unit_cost",
+            )
+        except ValueError:
+            remaining = purchased_qty[product_id] - already_qty
+            raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         state = product_states[product_id]
-        available = float(state["quantity"])
-        if qty > available + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Only {available:g} of {purchase_item['name']} in stock to return")
-        unit_cost = float(purchase_item.get("unit_cost", 0) or 0)
-        lot_available = _purchase_lot_quantity_at_cost(state["layers"], body.purchase_id, unit_cost)
-        if qty > lot_available + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Only {lot_available:g} units from this purchase lot remain available to return")
-        state["layers"] = _remove_purchase_cost_lot(state["layers"], qty, body.purchase_id, unit_cost)
-        state["quantity"] = available - qty
-        line_total = round(qty * unit_cost, 2)
-        total += line_total
-        returned_in_this_edit[product_id] = returned_in_this_edit.get(product_id, 0.0) + qty
-        items.append({
-            "product_id": product_id,
-            "name": purchase_item["name"],
-            "quantity": qty,
-            "unit_cost": unit_cost,
-            "purchase_id": body.purchase_id,
-            "cost_layers_used": [{
-                "quantity": qty,
+        if qty > float(state["quantity"]) + 1e-9:
+            raise HTTPException(status_code=400, detail=f"Only {float(state['quantity']):g} of {lines[0].get('name', 'Item')} in stock to return")
+        for segment in segments:
+            segment_qty = float(segment["quantity"])
+            unit_cost = float(segment["unit_cost"])
+            lot_available = _purchase_lot_quantity_at_cost(state["layers"], body.purchase_id, unit_cost)
+            if segment_qty > lot_available + 1e-9:
+                raise HTTPException(status_code=400, detail=f"Only {lot_available:g} units from this purchase lot remain available to return")
+            state["layers"] = _remove_purchase_cost_lot(state["layers"], segment_qty, body.purchase_id, unit_cost)
+            state["quantity"] = float(state["quantity"]) - segment_qty
+            line_total = float(segment["gross_line_total"])
+            total += line_total
+            items.append({
+                "product_id": product_id,
+                "name": segment.get("name", "Item"),
+                "quantity": segment_qty,
                 "unit_cost": unit_cost,
                 "purchase_id": body.purchase_id,
-            }],
-            "line_total": line_total,
-        })
+                "batch_number": segment.get("batch_number", ""),
+                "expiry_date": segment.get("expiry_date"),
+                "non_expiring": bool(segment.get("non_expiring", False)),
+                "cost_layers_used": [{
+                    "quantity": segment_qty,
+                    "unit_cost": unit_cost,
+                    "purchase_id": body.purchase_id,
+                    "batch_number": segment.get("batch_number", ""),
+                    "expiry_date": segment.get("expiry_date"),
+                    "non_expiring": bool(segment.get("non_expiring", False)),
+                }],
+                "line_total": line_total,
+            })
+        returned_in_this_edit[product_id] = returned_in_this_edit.get(product_id, 0.0) + qty
 
     if not items:
         raise HTTPException(status_code=400, detail="Select at least one item to return")
@@ -4145,37 +4446,44 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
     purchase_returns = await db.purchase_returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
     products = await db.products.find({"deleted": {"$ne": True}}).to_list(None)
+    # Was only loaded in report_inventory_usage: using it below raised
+    # NameError, 500ing the whole summary (frontend silently fell back to
+    # the local report, hiding the crash and any online/offline divergence).
+    all_lost_adjustments = await db.inventory_adjustments.find({"adjustment_type": {"$in": ["lost_product", "profit_product"]}, "deleted": {"$ne": True}}).to_list(None)
 
     # Gross Revenue is before invoice discounts (subtotal); Revenue is the
     # actual billed sale total after invoice discounts and before returns.
-    gross_revenue = round(sum(float(s.get("subtotal", s.get("total", 0)) or 0) for s in sales), 2)
-    sales_revenue = round(sum(float(s.get("total", 0) or 0) for s in sales), 2)
-    returns_total = round(sum(float(r.get("refund_total", 0) or 0) for r in returns), 2)
-    returns_cogs = round(sum(float(r.get("refund_cogs", 0) or 0) for r in returns), 2)
-    revenue = round(sales_revenue - returns_total, 2)  # net sales after discounts and returns
+    gross_revenue = money_round(sum(float(s.get("subtotal", s.get("total", 0)) or 0) for s in sales))
+    sales_revenue = money_round(sum(float(s.get("total", 0) or 0) for s in sales))
+    returns_total = money_round(sum(float(r.get("refund_total", 0) or 0) for r in returns))
+    returns_cogs = money_round(sum(float(r.get("refund_cogs", 0) or 0) for r in returns))
+    revenue = money_round(sales_revenue - returns_total)  # net sales after discounts and returns
     # Gross Profit must match the profit recorded by Sell for every invoice.
     # This preserves sale-level discounts and the exact purchase-cost layer used
     # when the sale was created/edited. Returns reverse the original sale profit.
-    stored_sale_profit = round(sum(float(s.get("profit", 0) or 0) for s in sales), 2)
-    stored_return_profit = round(sum(float(r.get("refund_profit", 0) or 0) for r in returns), 2)
-    gross_profit = round(stored_sale_profit - stored_return_profit, 2)
+    stored_sale_profit = money_round(sum(float(s.get("profit", 0) or 0) for s in sales))
+    stored_return_profit = money_round(sum(float(r.get("refund_profit", 0) or 0) for r in returns))
+    gross_profit = money_round(stored_sale_profit - stored_return_profit)
 
-    cogs_goods = round(sum(s.get("cogs", 0) for s in sales) - returns_cogs, 2)
-    units_sold = sum(sum(i.get("quantity", 0) for i in s.get("items", [])) for s in sales)
+    cogs_goods = money_round(sum(s.get("cogs", 0) for s in sales) - returns_cogs)
+    units_sold = (
+        sum(sum(float(i.get("quantity", 0) or 0) for i in s.get("items", []) or []) for s in sales)
+        - sum(sum(float(i.get("quantity", 0) or 0) for i in r.get("items", []) or []) for r in returns)
+    )
     transactions = len(sales)
 
-    cogs_expenses = round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "cogs"), 2)
-    operating_expenses = round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "operating"), 2)
-    personal_expenses = round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "personal"), 2)
+    cogs_expenses = money_round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "cogs"))
+    operating_expenses = money_round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "operating"))
+    personal_expenses = money_round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "personal"))
     # Keep every profit component explicit before calculating Remaining Balance.
-    cogs_total = round(cogs_goods + cogs_expenses, 2)
-    total_expenses = round(cogs_expenses + operating_expenses + personal_expenses, 2)
+    cogs_total = money_round(cogs_goods + cogs_expenses)
+    total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
     payments = await db.payments.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    supplier_payments = round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "pay"), 2)
-    customer_receipts = round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "receive"), 2)
-    supplier_refunds = round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "supplier_refund"), 2)
-    customer_refunds = round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "customer_refund"), 2)
+    supplier_payments = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "pay"))
+    customer_receipts = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "receive"))
+    supplier_refunds = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "supplier_refund"))
+    customer_refunds = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "customer_refund"))
 
     # Required store formula:
     # Remaining Balance = Net Sales - Gross Profit - Supplier Payments
@@ -4237,8 +4545,8 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             profit_products_value += max(0.0, float(loss_row.get("loss_cost", 0) or 0))
         else:
             lost_products_cost += max(0.0, float(loss_row.get("loss_cost", 0) or 0))
-    lost_products_cost = round(lost_products_cost, 2)
-    profit_products_value = round(profit_products_value, 2)
+    lost_products_cost = money_round(lost_products_cost)
+    profit_products_value = money_round(profit_products_value)
     adjustments_in_period = [row for row in all_lost_adjustments
         if (not opening_period_start or str(row.get("date") or row.get("created_at", "")[:10])[:10] >= opening_period_start.isoformat())
         and (not opening_period_end or str(row.get("date") or row.get("created_at", "")[:10])[:10] < opening_period_end.isoformat())]
@@ -4248,22 +4556,21 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # or Remaining Balance. Financial routing is applied only when explicitly selected.
     automatic_lost_stock_rows = []
     automatic_profit_stock_rows = []
-    automatic_lost_stock_deduction = round(sum(
+    automatic_lost_stock_deduction = money_round(sum(
         max(0.0, float(row.get("loss_cost", 0) or 0)) for row in automatic_lost_stock_rows
-    ), 2)
-    automatic_profit_stock_addition = round(sum(
+    ))
+    automatic_profit_stock_addition = money_round(sum(
         max(0.0, float(row.get("loss_cost", 0) or 0)) for row in automatic_profit_stock_rows
-    ), 2)
-    total_expenses = round(
-        cogs_expenses + operating_expenses + personal_expenses + automatic_lost_stock_deduction, 2
-    )
+    ))
+    total_expenses = money_round(
+        cogs_expenses + operating_expenses + personal_expenses + automatic_lost_stock_deduction)
 
     def stock_adjustment_detail(row: dict, direction: str) -> dict:
         product_id = str(row.get("product_id") or "")
         product_name = next(
             (p.get("name", "") for p in products if oid(p.get("_id")) == product_id), ""
         ) or row.get("product_name", "Product")
-        amount = round(max(0.0, float(row.get("loss_cost", 0) or 0)), 2)
+        amount = money_round(max(0.0, float(row.get("loss_cost", 0) or 0)))
         return {
             "product_id": product_id,
             "product_name": product_name,
@@ -4285,16 +4592,16 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # Route each ledger amount through only its named destination. Do not trust
     # the unused amount column on old/corrupted rows: this prevents a Net Profit
     # only record from changing Remaining Balance (and vice versa).
-    net_profit_adjustment = round(sum(
+    net_profit_adjustment = money_round(sum(
         float(row.get("net_profit_adjustment", 0) or 0)
         for row in adjustments_in_period
         if row.get("accounting_target", "none") in ("net_profit", "both", "split_50_50")
-    ), 2)
-    remaining_balance_adjustment = round(sum(
+    ))
+    remaining_balance_adjustment = money_round(sum(
         float(row.get("remaining_balance_adjustment", 0) or 0)
         for row in adjustments_in_period
         if row.get("accounting_target", "none") in ("remaining_balance", "both", "split_50_50")
-    ), 2)
+    ))
 
     # Selected lost-stock transfers reduce Gross Profit and, through the
     # existing Remaining Balance formula (Net Sales - Gross Profit), add the
@@ -4315,8 +4622,8 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         if opening_period_end is not None and entry_date >= opening_period_end:
             continue
         opening_total += float(opening_row.get("amount", 0) or 0)
-    opening_purchase_budget = round(opening_total, 2)
-    monthly_expenses_budget = round(float((budget_doc or {}).get("monthly_amount", 0) or 0), 2)
+    opening_purchase_budget = money_round(opening_total)
+    monthly_expenses_budget = money_round(float((budget_doc or {}).get("monthly_amount", 0) or 0))
 
     # Single tested calculation source for all server-side finance totals.
     finance_totals = calculate_finance_totals(
@@ -4330,6 +4637,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     )
     gross_revenue = finance_totals["gross_revenue"]
     sales_revenue = finance_totals["sales_revenue"]
+    discount_total = finance_totals["discount_total"]
     returns_total = finance_totals["returns_total"]
     returns_cogs = finance_totals["returns_cogs"]
     revenue = finance_totals["revenue"]
@@ -4339,7 +4647,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     cogs_expenses = finance_totals["cogs_expenses"]
     operating_expenses = finance_totals["operating_expenses"]
     personal_expenses = finance_totals["personal_expenses"]
-    cogs_total = round(cogs_goods + cogs_expenses, 2)
+    cogs_total = money_round(cogs_goods + cogs_expenses)
     total_expenses = finance_totals["total_expenses"]
     supplier_payments = finance_totals["supplier_payments"]
     customer_receipts = finance_totals["customer_receipts"]
@@ -4356,14 +4664,18 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # increasing Remaining Balance. Use pre-transfer gross profit here.
     remaining_balance = finance_totals["remaining_balance"]
 
-    purchase_total = round(sum(p.get("total", 0) for p in purchases), 2)
-    purchase_returns_total = round(sum(r.get("refund_total", 0) for r in purchase_returns), 2)
-    purchase_net = round(purchase_total - purchase_returns_total, 2)
+    purchase_total = money_round(sum(p.get("total", 0) for p in purchases))
+    purchase_returns_total = money_round(sum(r.get("refund_total", 0) for r in purchase_returns))
+    purchase_net = money_round(purchase_total - purchase_returns_total)
 
     # Values returned by the report must always be explicitly derived here.
     # Previously these names were returned without being defined, causing the
     # summary endpoint to fail and the mobile app to silently use local/cache data.
-    cash_sales = round(sum(s.get("total", 0) for s in sales if not s.get("credit", False)), 2)
+    # Cash actually collected at sale: amount due after stored credit
+    # applied; credit sales collect nothing until a receipt is recorded.
+    cash_sales = money_round(sum(
+        max(0.0, float(s.get("amount_due", float(s.get("total", 0) or 0) - float(s.get("credit_applied", 0) or 0)) or 0))
+        for s in sales if not s.get("credit", False)))
     cash_sale_returns = returns_total
     purchase_return_refunds = purchase_returns_total
     net_profit = finance_totals["net_profit"]
@@ -4371,16 +4683,31 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
 
     low_stock = [product_public(p).model_dump() for p in products
                  if p.get("quantity", 0) <= p.get("low_stock_threshold", 5)]
-    inventory_value = round(sum(
-        sum(float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0) for layer in p.get("cost_layers", []))
-        if p.get("cost_layers")
-        else float(p.get("quantity", 0) or 0) * float(p.get("purchase_price", 0) or 0)
-        for p in products
-    ), 2)
+    def _inventory_value(product: dict) -> float:
+        # Stock quantity is authoritative for units on hand; FIFO layers
+        # only set weighted-average unit cost (mirrors offline localReport).
+        # Summing layer quantities understated value when layers drifted
+        # from stock (stock 10, layers 5 @ Rs100 showed Rs500, not Rs1,000).
+        on_hand = max(0.0, float(product.get("quantity", 0) or 0))
+        if not on_hand:
+            return 0.0
+        layers = [layer for layer in (product.get("cost_layers") or [])
+                  if float(layer.get("quantity", 0) or 0) > 0
+                  and float(layer.get("unit_cost", 0) or 0) >= 0]
+        layer_qty = sum(float(layer.get("quantity", 0) or 0) for layer in layers)
+        if layer_qty > 0:
+            unit_cost = sum(float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
+                            for layer in layers) / layer_qty
+        else:
+            unit_cost = float(product.get("purchase_price", 0) or 0)
+        return on_hand * max(0.0, unit_cost)
+
+    inventory_value = money_round(sum(_inventory_value(p) for p in products))
     return {
         "range": range,
         "revenue": revenue,
         "gross_revenue": gross_revenue,
+        "discount_total": discount_total,
         "returns_total": returns_total,
         "returns_count": len(returns),
         "cogs_goods": cogs_goods,
@@ -4407,8 +4734,8 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "supplier_refunds": supplier_refunds,
         "customer_refunds": customer_refunds,
         "cash_sales": cash_sales,
-        "cash_sale_returns": round(cash_sale_returns, 2),
-        "opening_cash": round(opening_cash, 2),
+        "cash_sale_returns": money_round(cash_sale_returns),
+        "opening_cash": money_round(opening_cash),
         "opening_purchase_budget": opening_purchase_budget,
         "monthly_expenses_budget": monthly_expenses_budget,
         "purchase_return_refunds": purchase_return_refunds,
@@ -4456,7 +4783,7 @@ async def report_customers(_: Staff, range: str = "all", tz_offset_minutes: int 
             row["units"] -= sum(i.get("quantity", 0) for i in r.get("items", []))
     rows = sorted(agg.values(), key=lambda r: r["total"], reverse=True)
     for r in rows:
-        r["total"] = round(r["total"], 2)
+        r["total"] = money_round(r["total"])
     return rows
 
 
@@ -4468,15 +4795,49 @@ async def report_day_close(user: AnyUser, range: str = "today", tz_offset_minute
         "deleted": {"$ne": True},
         **transaction_date_query(start, end, tz_offset_minutes),
     }).to_list(None)
+    time_q: dict = {}
+    if start or end:
+        time_q["created_at"] = {}
+        if start:
+            time_q["created_at"]["$gte"] = start.isoformat()
+        if end:
+            time_q["created_at"]["$lt"] = end.isoformat()
+    payments = await db.payments.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
+    returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
 
-    def summarize(rows):
-        gross = round(sum(s.get("total", 0) for s in rows), 2)
-        discount = round(sum(s.get("discount", 0) for s in rows), 2)
-        units = sum(sum(i.get("quantity", 0) for i in s.get("items", [])) for s in rows)
-        return {"transactions": len(rows), "units": units, "gross_sales": gross, "discount": discount}
+    def summarize(sale_rows, payment_rows, return_rows):
+        gross = money_round(sum(float(s.get("total", 0) or 0) for s in sale_rows))
+        # Effective discount given: subtotal - total (stored discount above
+        # subtotal floors total at 0; excess is not discount given).
+        discount = money_round(sum(
+            max(0.0, float(s.get("subtotal", float(s.get("total", 0) or 0) + float(s.get("discount", 0) or 0)) or 0)
+                - float(s.get("total", 0) or 0))
+            for s in sale_rows))
+        units = (
+            sum(sum(float(i.get("quantity", 0) or 0) for i in s.get("items", []) or []) for s in sale_rows)
+            - sum(sum(float(i.get("quantity", 0) or 0) for i in r.get("items", []) or []) for r in return_rows)
+        )
+        # Net collected = cash actually collected: cash sales (amount due
+        # after stored credit applied; credit sales excluded) + customer
+        # receipts - customer refunds. Adjustments are non-cash.
+        cash_sales = money_round(sum(
+            max(0.0, float(s.get("amount_due", float(s.get("total", 0) or 0) - float(s.get("credit_applied", 0) or 0)) or 0))
+            for s in sale_rows if not s.get("credit")))
+        receipts = money_round(sum(float(p.get("amount", 0) or 0) for p in payment_rows if p.get("kind") == "receive"))
+        refunds = money_round(sum(float(p.get("amount", 0) or 0) for p in payment_rows if p.get("kind") == "customer_refund"))
+        return {
+            "transactions": len(sale_rows), "units": units, "gross_sales": gross,
+            "discount": discount, "cash_sales": cash_sales, "receipts": receipts,
+            "refunds": refunds, "net_collected": money_round(cash_sales + receipts - refunds),
+        }
 
+    my_name = user.get("name", user["email"])
     mine = [s for s in sales if s.get("cashier_id") == oid(user["_id"])]
-    me = {"user_name": user.get("name", user["email"]), "range": range, **summarize(mine)}
+    me = {"user_name": my_name, "range": range, **summarize(
+        mine,
+        [p for p in payments if p.get("user_name") == my_name],
+        [r for r in returns if r.get("user_name") == my_name],
+    )}
 
     by_user = None
     if user["role"] in ("admin", "partner"):
@@ -4485,13 +4846,22 @@ async def report_day_close(user: AnyUser, range: str = "today", tz_offset_minute
             key = s.get("cashier_id") or "?"
             groups.setdefault(key, {"user_name": s.get("cashier_name", "Unknown"), "rows": []})
             groups[key]["rows"].append(s)
+        for p in payments:
+            if p.get("kind") not in ("receive", "customer_refund"):
+                continue
+            if not any(g["user_name"] == p.get("user_name") for g in groups.values()):
+                groups.setdefault("name:" + str(p.get("user_name") or "Unknown"),
+                                  {"user_name": p.get("user_name") or "Unknown", "rows": []})
         by_user = [
-            {"user_name": g["user_name"], **summarize(g["rows"])}
-            for g in sorted(groups.values(), key=lambda g: -sum(r.get("total", 0) for r in g["rows"]))
+            {"user_name": g["user_name"], **summarize(
+                g["rows"],
+                [p for p in payments if p.get("user_name") == g["user_name"]],
+                [r for r in returns if r.get("user_name") == g["user_name"]],
+            )}
+            for g in sorted(groups.values(), key=lambda g: -sum(float(r.get("total", 0) or 0) for r in g["rows"]))
         ]
 
     return {"me": me, "by_user": by_user}
-
 
 # ---------------------------------------------------------------------------
 # Store settings (name + logo) — GET is public for the login screen
@@ -4585,6 +4955,7 @@ class PartnerIn(BaseModel):
     address: str = Field(default="", max_length=300)
     note: str = Field(default="", max_length=500)
     opening_balance: float = Field(default=0, allow_inf_nan=False)
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not create the partner/opening twice
 
 
 class PartnerTransactionIn(BaseModel):
@@ -4594,6 +4965,7 @@ class PartnerTransactionIn(BaseModel):
     amount: float = Field(gt=0, allow_inf_nan=False)
     transaction_date: Optional[str] = None
     note: str = Field(default="", max_length=500)
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not move partner money twice
 
 
 def _partner_public(row: dict, balance: float = 0.0) -> dict:
@@ -4601,6 +4973,7 @@ def _partner_public(row: dict, balance: float = 0.0) -> dict:
         "id": oid(row["_id"]), "name": row.get("name", ""),
         "phone": row.get("phone", ""), "address": row.get("address", ""),
         "note": row.get("note", ""), "created_at": row.get("created_at"),
+        "client_id": row.get("client_id"),
         "balance": round(float(balance), 2),
     }
 
@@ -4613,6 +4986,7 @@ def _partner_tx_public(row: dict) -> dict:
         "amount": round(float(row.get("amount", 0) or 0), 2),
         "transaction_date": str(row.get("transaction_date") or row.get("created_at") or "")[:10],
         "note": row.get("note", ""), "user_name": row.get("user_name", ""),
+        "client_id": row.get("client_id"),
         "created_at": row.get("created_at"),
     }
 
@@ -4657,6 +5031,11 @@ async def list_partners(_: AdminOnly):
 
 @api.post("/partners", status_code=201)
 async def create_partner(body: PartnerIn, user: AdminOnly):
+    if body.client_id:
+        existing_partner = await db["partners"].find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_partner:
+            totals = await _partner_totals(oid(existing_partner["_id"]))
+            return _partner_public(existing_partner, totals["balance"])
     doc = body.model_dump()
     doc.update({"deleted": False, "created_at": now_iso(), "created_by": user.get("name", user.get("email", ""))})
     result = await db["partners"].insert_one(doc)
@@ -4666,7 +5045,8 @@ async def create_partner(body: PartnerIn, user: AdminOnly):
         tx = {
             "partner_id": oid(doc["_id"]), "partner_name": doc["name"],
             "kind": "cash_in" if opening > 0 else "cash_out", "amount": abs(opening),
-            "transaction_date": datetime.now().date().isoformat(),
+            "client_id": f"{body.client_id}-opening" if body.client_id else None,
+            "transaction_date": _store_today(),
             "note": "Opening balance", "user_name": user.get("name", user.get("email", "")),
             "created_at": now_iso(), "deleted": False,
         }
@@ -4681,7 +5061,14 @@ async def update_partner(partner_id: str, body: PartnerIn, _: AdminOnly):
     existing = await db["partners"].find_one({"_id": ObjectId(partner_id), "deleted": {"$ne": True}})
     if not existing:
         raise HTTPException(status_code=404, detail="Partner not found")
-    await db["partners"].update_one({"_id": ObjectId(partner_id)}, {"$set": {**body.model_dump(), "edited_at": now_iso()}})
+    partner_update = body.model_dump()
+    if not partner_update.get("client_id"):
+        partner_update.pop("client_id", None)
+    # opening_balance is a create-time ledger entry, not an editable field:
+    # changing it here silently did nothing to the balance. Keep the stored
+    # value; balance changes go through partner transactions.
+    partner_update.pop("opening_balance", None)
+    await db["partners"].update_one({"_id": ObjectId(partner_id)}, {"$set": {**partner_update, "edited_at": now_iso()}})
     updated = await db["partners"].find_one({"_id": ObjectId(partner_id)})
     totals = await _partner_totals(partner_id)
     return _partner_public(updated, totals["balance"])
@@ -4704,7 +5091,7 @@ async def _net_profit_lifetime() -> float:
         payments=[],
         stock_adjustments=stock_adjustments,
     )
-    return round(float(totals["net_profit"]), 2)
+    return money_round(float(totals["net_profit"]))
 
 
 @api.get("/partners/summary")
@@ -4715,8 +5102,8 @@ async def partner_summary(_: AdminOnly):
     partners = await list_partners(_)
     return {
         "net_profit": net_profit,
-        "allocated_profit": round(allocated, 2),
-        "available_net_profit": round(net_profit - allocated, 2),
+        "allocated_profit": money_round(allocated),
+        "available_net_profit": money_round(net_profit - allocated),
         "partners": partners,
     }
 
@@ -4736,6 +5123,10 @@ async def list_partner_transactions(_: AdminOnly, partner_id: Optional[str] = No
 
 @api.post("/partner-transactions", status_code=201)
 async def create_partner_transaction(body: PartnerTransactionIn, user: AdminOnly):
+    if body.client_id:
+        existing_tx = await db["partner_transactions"].find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_tx:
+            return _partner_tx_public(existing_tx)
     if not ObjectId.is_valid(body.partner_id):
         raise HTTPException(status_code=404, detail="Partner not found")
     partner = await db["partners"].find_one({"_id": ObjectId(body.partner_id), "deleted": {"$ne": True}})
@@ -4795,7 +5186,20 @@ async def update_partner_transaction(transaction_id: str, body: PartnerTransacti
         paid_other = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment" and oid(row["_id"]) != transaction_id)
         if body.amount > allocated - paid_other + 0.005:
             raise HTTPException(status_code=400, detail=f"Payment exceeds unpaid allocated profit ({max(0, allocated-paid_other):.2f}).")
+    if existing.get("kind") == "profit_allocation" or body.kind == "profit_allocation":
+        # Allocated Rs1,000 and Rs800 already paid out: editing the
+        # allocation down to Rs500 left Rs300 paid against nothing.
+        partner_query = {"$or": [{"partner_id": body.partner_id}, {"partner_id": ObjectId(body.partner_id)}], "deleted": {"$ne": True}}
+        rows = await db["partner_transactions"].find(partner_query).to_list(None)
+        allocated_after = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation" and oid(row["_id"]) != transaction_id)
+        if body.kind == "profit_allocation":
+            allocated_after += float(body.amount)
+        paid_total = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment" and oid(row["_id"]) != transaction_id)
+        if allocated_after + 0.005 < paid_total:
+            raise HTTPException(status_code=400, detail=f"Allocation cannot be reduced below the Rs {paid_total:.2f} already paid to this partner. Reverse the profit payment first.")
     update = body.model_dump()
+    if not update.get("client_id"):
+        update.pop("client_id", None)
     update["partner_name"] = partner.get("name", "")
     update["transaction_date"] = normalize_transaction_date(body.transaction_date, existing.get("transaction_date") or existing.get("created_at"))
     update["user_name"] = user.get("name", user.get("email", ""))
@@ -4819,20 +5223,12 @@ async def delete_partner_transaction(transaction_id: str, _: AdminOnly):
         partner_query["deleted"] = {"$ne": True}
         rows = await db["partner_transactions"].find(partner_query).to_list(None)
         allocated_after = sum(float(item.get("amount", 0) or 0) for item in rows if item.get("kind") == "profit_allocation" and oid(item["_id"]) != transaction_id)
-        payment_rows = [item for item in rows if item.get("kind") == "profit_payment"]
-        paid = sum(float(item.get("amount", 0) or 0) for item in payment_rows)
-        # Keep the oldest payments supported by the remaining allocations.
-        # Any newer payments that would become unsupported are soft-deleted
-        # together with this allocation so the ledger never becomes invalid.
-        excess = max(0.0, paid - allocated_after)
-        for payment in sorted(payment_rows, key=lambda item: str(item.get("created_at", "")), reverse=True):
-            if excess <= 0.005:
-                break
-            await db["partner_transactions"].update_one(
-                {"_id": payment["_id"]},
-                {"$set": {"deleted": True, "edited_at": now_iso()}},
-            )
-            excess -= float(payment.get("amount", 0) or 0)
+        paid = sum(float(item.get("amount", 0) or 0) for item in rows if item.get("kind") == "profit_payment")
+        # Deleting this allocation used to silently soft-delete the newest
+        # profit payments that became unsupported -- paid money vanished
+        # from the ledger. Block instead; reverse payments explicitly.
+        if allocated_after + 0.005 < paid:
+            raise HTTPException(status_code=400, detail=f"Allocation cannot be deleted: Rs {paid:.2f} has already been paid against this partner's allocations. Reverse the profit payment first.")
     await db["partner_transactions"].update_one({"_id": ObjectId(transaction_id)}, {"$set": {"deleted": True, "edited_at": now_iso()}})
     return {"ok": True}
 

@@ -14,6 +14,8 @@ import { useParties, usePayments, usePurchases, usePurchaseReturns, useCustomerB
 import { isAdmin, useAuth } from "@/src/auth";
 import { CustomerBalanceTransfer, Party, Payment } from "@/src/models";
 import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, useToast } from "@/src/ui";
+import { localDateIso } from "@/src/format";
+import { allocateBillDues, paymentBalanceEffect } from "@/src/utils/report-math";
 import { makeStyles, useTheme } from "@/src/theme";
 import { getHiddenSupplierIds, useFakeFinanceDisplay, fakePurchaseNetTotal, fakePaymentAmount, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { addAppNotification } from "@/src/notification-center";
@@ -160,7 +162,7 @@ export default function Payments() {
     const result: Record<string, number> = {};
     if (!fakeFinanceDisplay || !isSupplier) return result;
 
-    for (const party of visibleParties) {
+    for (const party of allVisibleParties) {
       const purchaseTotal = safePurchases
         .filter((p) => p.supplier_id === party.id)
         .reduce((sum, p) => sum + fakePurchaseNetTotal(
@@ -181,7 +183,7 @@ export default function Payments() {
       result[party.id] = Math.max(0, purchaseTotal - cashAndRefunds - adjustments);
     }
     return result;
-  }, [fakeFinanceDisplay, isSupplier, visibleParties, purchases, payments, refundByPurchase]);
+  }, [fakeFinanceDisplay, isSupplier, allVisibleParties, purchases, payments, refundByPurchase]);
 
   const balanceForParty = (p: Party) => {
     const balance = Number(p.balance ?? 0);
@@ -194,14 +196,20 @@ export default function Payments() {
   };
 
   const totalOutstanding = useMemo(
-    () => visibleParties.reduce((s, p) => s + Math.max(0, balanceForParty(p)), 0),
-    [visibleParties, fakeFinanceDisplay, isSupplier, fakeSupplierBalanceById],
+    () => allVisibleParties.reduce((s, p) => s + Math.max(0, balanceForParty(p)), 0),
+    [allVisibleParties, fakeFinanceDisplay, isSupplier, fakeSupplierBalanceById],
   );
   const totalCustomerCredit = useMemo(
     () => !isSupplier
-      ? visibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
+      ? allVisibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
       : 0,
-    [visibleParties, isSupplier],
+    [allVisibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
+  );
+  const totalSupplierCredit = useMemo(
+    () => isSupplier
+      ? allVisibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
+      : 0,
+    [allVisibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
   );
 
   const openFor = (p: Party) => {
@@ -376,8 +384,11 @@ export default function Payments() {
     (p) => p.party_id,
     (p) => p.party_name,
     (p) => {
+      // Settled total includes the non-cash adjustment: pay/receive
+      // amount+adjustment, refund -(amount-adjustment).
       const amt = fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : Number(p.amount ?? 0);
-      return isRefundKind(p.kind) ? -amt : amt;
+      const adj = fakeFinanceDisplay ? fakePaymentAmount(p.adjustment ?? 0, String(p.id) + ":adjustment") : Number(p.adjustment ?? 0);
+      return -paymentBalanceEffect(p.kind, amt, adj);
     },
   );
   // Supplier purchases are payable ledger entries. They create the supplier
@@ -395,10 +406,39 @@ export default function Payments() {
       const refunded = refundByPurchase[p.id] ?? 0;
       const net = fakeFinanceDisplay
         ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
-        : Math.max(0, Number(p.total ?? 0) - refunded);
+        : Number(p.total ?? 0) - refunded;
       return fakeFinanceDisplay ? fakeDisplayAmount(net) : net;
     },
-  );
+  ).map((group) => ({
+    ...group,
+    // Header total is the net amount still owed: purchases net of returns
+    // plus every payment/refund/adjustment effect (old total was purchases
+    // alone, so a fully paid supplier still showed the full purchase sum).
+    total: group.total + safePayments
+      .filter((pay) => pay.party_id === group.id && (pay.kind === "pay" || pay.kind === "supplier_refund"))
+      .reduce((sum, pay) => sum + paymentBalanceEffect(
+        pay.kind,
+        fakeFinanceDisplay ? fakePaymentAmount(pay.amount, String(pay.id)) : Number(pay.amount ?? 0),
+        fakeFinanceDisplay ? fakePaymentAmount(pay.adjustment ?? 0, String(pay.id) + ":adjustment") : Number(pay.adjustment ?? 0),
+      ), 0),
+  }));
+  // Suppliers with payments/credit but no purchases still belong in the
+  // ledger totals (advance paid = supplier credit), with no purchase rows.
+  for (const party of visibleParties) {
+    if (!isSupplier || payableBySupplier.some((g) => g.id === party.id)) continue;
+    const partyPayments = safePayments.filter(
+      (pay) => pay.party_id === party.id && (pay.kind === "pay" || pay.kind === "supplier_refund"));
+    if (!partyPayments.length) continue;
+    payableBySupplier.push({
+      id: party.id, name: party.name, rows: [],
+      total: partyPayments.reduce((sum, pay) => sum + paymentBalanceEffect(
+        pay.kind,
+        fakeFinanceDisplay ? fakePaymentAmount(pay.amount, String(pay.id)) : Number(pay.amount ?? 0),
+        fakeFinanceDisplay ? fakePaymentAmount(pay.adjustment ?? 0, String(pay.id) + ":adjustment") : Number(pay.adjustment ?? 0),
+      ), 0),
+    });
+  }
+  payableBySupplier.sort((a, b) => a.name.localeCompare(b.name));
 
   const refundBySale = useMemo(() => {
     const totals: Record<string, number> = {};
@@ -411,28 +451,44 @@ export default function Payments() {
 
   const billOptions = useMemo<BillOption[]>(() => {
     if (!active || editingPayment || fakeFinanceDisplay) return [];
+    // Due is net of every settled amount for the party — allocated and
+    // unallocated receipts/payments, adjustments, refunds and excess over
+    // a bill (old code subtracted only payments allocated to that bill, so
+    // a bill paid by an unallocated receipt still showed fully due).
     if (isSupplier) {
-      return safePurchases
+      const bills = safePurchases
         .filter((purchase) => purchase.supplier_id === active.id)
-        .map((purchase) => {
-          const paid = safePayments
-            .filter((payment) => payment.purchase_id === purchase.id && payment.kind === "pay")
-            .reduce((sum, payment) => sum + Number(payment.amount ?? 0), 0);
-          const due = Math.max(0, Number(purchase.total ?? 0) - Number(refundByPurchase[purchase.id] ?? 0) - paid);
-          return { id: purchase.id, ref: purchase.ref_no, due, kind: "purchase" as const };
-        })
+        .map((purchase) => ({
+          id: purchase.id, ref: purchase.ref_no, kind: "purchase" as const,
+          baseDue: Number(purchase.total ?? 0) - Number(refundByPurchase[purchase.id] ?? 0),
+          date: purchase.transaction_date ?? purchase.created_at,
+        }));
+      const dues = allocateBillDues(bills, safePayments
+        .filter((payment) => payment.party_id === active.id)
+        .map((payment) => ({
+          kind: payment.kind, amount: Number(payment.amount ?? 0),
+          adjustment: Number(payment.adjustment ?? 0), billId: payment.purchase_id ?? null,
+        })));
+      return bills
+        .map((bill) => ({ id: bill.id, ref: bill.ref, due: dues[bill.id] ?? 0, kind: bill.kind }))
         .filter((bill) => bill.due > 0.004)
         .sort((a, b) => a.ref.localeCompare(b.ref));
     }
-    return safeSales
+    const bills = safeSales
       .filter((sale) => sale.customer_id === active.id && !!sale.credit)
-      .map((sale) => {
-        const paid = safePayments
-          .filter((payment) => payment.sale_id === sale.id && payment.kind === "receive")
-          .reduce((sum, payment) => sum + Number(payment.amount ?? 0), 0);
-        const due = Math.max(0, Number(sale.amount_due ?? sale.total ?? 0) - Number(refundBySale[sale.id] ?? 0) - paid);
-        return { id: sale.id, ref: sale.invoice_no, due, kind: "sale" as const };
-      })
+      .map((sale) => ({
+        id: sale.id, ref: sale.invoice_no, kind: "sale" as const,
+        baseDue: Number(sale.amount_due ?? sale.total ?? 0) - Number(refundBySale[sale.id] ?? 0),
+        date: sale.transaction_date ?? sale.created_at,
+      }));
+    const dues = allocateBillDues(bills, safePayments
+      .filter((payment) => payment.party_id === active.id)
+      .map((payment) => ({
+        kind: payment.kind, amount: Number(payment.amount ?? 0),
+        adjustment: Number(payment.adjustment ?? 0), billId: payment.sale_id ?? null,
+      })));
+    return bills
+      .map((bill) => ({ id: bill.id, ref: bill.ref, due: dues[bill.id] ?? 0, kind: bill.kind }))
       .filter((bill) => bill.due > 0.004)
       .sort((a, b) => a.ref.localeCompare(b.ref));
   }, [active, editingPayment, isSupplier, fakeFinanceDisplay, safePurchases, safeSales, safePayments, refundByPurchase, refundBySale]);
@@ -511,6 +567,11 @@ export default function Payments() {
               <Text style={[styles.summaryValue, { color: isSupplier ? colors.error : colors.success }]}>
                 {money(fakeFinanceDisplay ? fakeDisplayAmount(totalOutstanding) : totalOutstanding)}
               </Text>
+              {isSupplier && totalSupplierCredit > 0 && (
+                <Text style={{ color: colors.success, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
+                  Supplier credit (advance paid): {money(fakeFinanceDisplay ? fakeDisplayAmount(totalSupplierCredit) : totalSupplierCredit)}
+                </Text>
+              )}
               {!isSupplier && totalCustomerCredit > 0 && (
                 <Text style={{ color: colors.error, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
                   Customer credit (store owes): {money(fakeFinanceDisplay ? fakeDisplayAmount(totalCustomerCredit) : totalCustomerCredit)}
@@ -586,14 +647,14 @@ export default function Payments() {
                             <MaterialDesignIcons name="domain" size={16} color={colors.brandPrimary} />
                           </View>
                           <Text style={styles.ledgerGroupName} numberOfLines={1}>{group.name} ({group.rows.length})</Text>
-                          <Text style={styles.ledgerAmt}>{money(group.total)}</Text>
+                          <Text style={[styles.ledgerAmt, group.total < 0 && { color: colors.success }]}>{group.total < 0 ? "-" : ""}{money(Math.abs(group.total))}</Text>
                           <MaterialDesignIcons name={expanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
                         </Pressable>
                         {expanded && group.rows.map((p) => {
                           const refunded = refundByPurchase[p.id] ?? 0;
                           const net = fakeFinanceDisplay
                             ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
-                            : Math.max(0, Number(p.total ?? 0) - refunded);
+                            : Number(p.total ?? 0) - refunded;
                           return (
                             <View key={`purchase-payable-${p.id}`} style={styles.ledgerRow}>
                               <View style={{ flex: 1 }}>
@@ -604,7 +665,7 @@ export default function Payments() {
                                 </Text>
                               </View>
                               <View style={{ alignItems: "flex-end" }}>
-                                <Text style={styles.ledgerAmt}>{money(fakeFinanceDisplay ? fakeDisplayAmount(net) : net)}</Text>
+                                <Text style={styles.ledgerAmt}>{net < 0 ? "-" : ""}{money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(net)) : Math.abs(net))}</Text>
                                 {refunded > 0 && (
                                   <Text style={styles.ledgerStruck}>{money(fakeFinanceDisplay ? fakeDisplayAmount(p.total) : p.total)}</Text>
                                 )}
@@ -732,7 +793,7 @@ export default function Payments() {
             <ScrollView style={{ maxHeight: 430 }} contentContainerStyle={{ gap: 8 }}>
               {safePayments.filter((p) => {
                 if (!historyParty || p.party_id !== historyParty.id) return false;
-                const date = String(p.created_at ?? "").slice(0, 10);
+                const date = localDateIso(p.created_at);
                 if (historyFromDate && date < historyFromDate) return false;
                 if (historyToDate && date > historyToDate) return false;
                 return isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund";
@@ -748,7 +809,7 @@ export default function Payments() {
                   <Text style={[styles.ledgerAmt, refund && { color: colors.error }]}>{refund ? "−" : ""}{money(fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : p.amount)}</Text>
                 </View>;
               })}
-              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || String(p.created_at ?? "").slice(0, 10) >= historyFromDate) && (!historyToDate || String(p.created_at ?? "").slice(0, 10) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
+              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || localDateIso(p.created_at) >= historyFromDate) && (!historyToDate || localDateIso(p.created_at) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
             </ScrollView>
             <Pressable style={styles.modalBtn} onPress={() => setHistoryParty(null)}><Text style={styles.modalBtnText}>Close history</Text></Pressable>
           </View>

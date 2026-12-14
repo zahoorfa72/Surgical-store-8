@@ -22,7 +22,7 @@ import NetInfo from "@react-native-community/netinfo";
 import { hydrate } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
-import { ApiError, apiRequest, rawRequest, flushWriteQueue, flushOfflineLogo, getConnectionMode, getWriteQueueCount } from "@/src/api";
+import { ApiError, apiRequest, rawRequest, flushWriteQueue, flushOfflineLogo, getConnectionMode, getWriteQueueCount, getSalePurchaseOutbox, setSalePurchaseOutbox, withWriteQueueLock, withCacheRollback, resolveIdRefs, loadPersistedIdMap, savePersistedIdMap, hasQueuedWriteFor, SalePurchaseOutboxItem } from "@/src/api";
 import { queryClient } from "@/src/query-client";
 import { readPersistedQueryCache } from "@/src/cache-persistence";
 import { qk } from "@/src/data";
@@ -33,11 +33,10 @@ import { money, todayIsoDate } from "@/src/format";
 import { makeStyles, useTheme } from "@/src/theme";
 import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
 
-const OUTBOX_KEY = "ssm.outbox.v1";
 const LOCAL_SEQ_KEY = "ssm.localseq.v1";
 
 export type OutboxKind = "sale" | "purchase";
-type OutboxItem = { local_id: string; kind: OutboxKind; body: any; created_at: string };
+type OutboxItem = SalePurchaseOutboxItem;
 
 // ---------------------------------------------------------------------------
 // Cache persistence (read offline)
@@ -106,10 +105,32 @@ function startCachePersistence() {
 // Outbox helpers
 // ---------------------------------------------------------------------------
 async function getOutbox(): Promise<OutboxItem[]> {
-  return (await storage.getItem<OutboxItem[]>(OUTBOX_KEY, [])) ?? [];
+  return getSalePurchaseOutbox();
 }
 async function setOutbox(list: OutboxItem[]): Promise<void> {
-  await storage.setItem(OUTBOX_KEY, list as any);
+  await setSalePurchaseOutbox(list);
+}
+// Claim the next outbox item under the shared queue lock. While it is
+// being replayed, an edit/delete of that sale/purchase no longer finds
+// it in the outbox and is queued as a PUT/DELETE that flush resolves
+// through the id map — instead of editing a body that is already on the
+// wire and then being wiped when the flush cleared the box. A sale
+// queued during the flush simply stays in the box for the next claim.
+async function claimNextOutboxItem(): Promise<OutboxItem | null> {
+  return withWriteQueueLock(async () => {
+    const box = await getOutbox();
+    if (!box.length) return null;
+    await setOutbox(box.slice(1));
+    return box[0];
+  });
+}
+async function requeueOutboxItem(item: OutboxItem): Promise<void> {
+  await withWriteQueueLock(async () => {
+    const box = await getOutbox();
+    if (!box.some((row) => row.local_id === item.local_id)) {
+      await setOutbox([item, ...box]);
+    }
+  });
 }
 async function nextLocalSeq(): Promise<number> {
   const n = ((await storage.getItem<number>(LOCAL_SEQ_KEY, 0)) ?? 0) + 1;
@@ -344,52 +365,56 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       // Sales/purchases are synced first because returns can reference them.
       // We then pass the local->server ID map to the generic write queue so
       // offline returns can safely reference a sale/purchase created offline.
-      const box = await getOutbox();
-      const idMap: Record<string, string> = {};
+      const idMap: Record<string, string> = await loadPersistedIdMap();
       // Sync generic records first so products created directly from
       // Purchase/Sell exist before their queued transactions are replayed.
+      // Their local->server ids land in idMap (and are persisted), so a
+      // queued sale/purchase referencing local-products-N is replayed
+      // with the real product id instead of sticking the queue.
       const preWriteRes = await flushWriteQueue(idMap);
       let dropped = preWriteRes.dropped;
       const syncedSales: SyncedRow[] = [];
       const syncedPurchases: SyncedRow[] = [];
-      if (box.length) {
-        let i = 0;
-        for (; i < box.length; i++) {
-          const item = box[i];
-          const path = item.kind === "sale" ? "/sales" : "/purchases";
-          try {
-            const res = await rawRequest<any>(path, { method: "POST", body: item.body });
-            if (res?.id && item.local_id) idMap[item.local_id] = res.id;
-            if (item.kind === "sale") {
-              syncedSales.push({ no: res?.invoice_no ?? "—", total: res?.total ?? 0 });
-              queryClient.setQueryData(qk.sale(item.local_id), res);
-              queryClient.setQueryData<Sale[]>(qk.sales, (old) => [
-                res,
-                ...(old ?? []).filter((row) => row.id !== item.local_id),
-              ]);
-            } else {
-              syncedPurchases.push({ no: res?.ref_no ?? "—", total: res?.total ?? 0 });
-              queryClient.setQueryData(qk.purchase(item.local_id), res);
-              queryClient.setQueryData<Purchase[]>(qk.purchases, (old) => [
-                res,
-                ...(old ?? []).filter((row) => row.id !== item.local_id),
-              ]);
-            }
-          } catch (e) {
-            if (e instanceof ApiError) {
-              // Keep failed operations instead of silently deleting them.
-              await setOutbox(box.slice(i));
-              setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
-              await refreshPending();
-              return;
-            }
-            await setOutbox(box.slice(i));
-            setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
-            await refreshPending();
-            return;
+      let hadBox = false;
+      for (;;) {
+        const item = await claimNextOutboxItem();
+        if (!item) break;
+        hadBox = true;
+        const path = item.kind === "sale" ? "/sales" : "/purchases";
+        try {
+          const res = await rawRequest<any>(path, { method: "POST", body: resolveIdRefs(item.body, idMap) });
+          if (res?.id && item.local_id) {
+            idMap[item.local_id] = res.id;
+            await savePersistedIdMap(idMap);
           }
+          // An edit/delete queued while this create was on the wire is
+          // replayed by the write-queue flush below; keep the edited
+          // local row (or its absence) instead of overwriting it with
+          // the just-created original.
+          const supersededLocally = await hasQueuedWriteFor(item.local_id);
+          if (item.kind === "sale") {
+            syncedSales.push({ no: res?.invoice_no ?? "—", total: res?.total ?? 0 });
+            if (!supersededLocally) {
+              queryClient.setQueryData(qk.sale(item.local_id), res);
+              queryClient.setQueryData<Sale[]>(qk.sales, (old) =>
+                (old ?? []).filter((row) => row.id !== res?.id).map((row) => row.id === item.local_id ? res : row));
+            }
+          } else {
+            syncedPurchases.push({ no: res?.ref_no ?? "—", total: res?.total ?? 0 });
+            if (!supersededLocally) {
+              queryClient.setQueryData(qk.purchase(item.local_id), res);
+              queryClient.setQueryData<Purchase[]>(qk.purchases, (old) =>
+                (old ?? []).filter((row) => row.id !== res?.id).map((row) => row.id === item.local_id ? res : row));
+            }
+          }
+        } catch (e) {
+          // Keep the failed operation (and everything queued behind or
+          // during it) instead of silently deleting it.
+          await requeueOutboxItem(item);
+          setSyncError(e instanceof Error ? e.message : "A queued transaction could not be synced and remains saved on this phone.");
+          await refreshPending();
+          return;
         }
-        await setOutbox([]);
       }
       await queryClient.invalidateQueries({ queryKey: qk.products });
       const writeRes = await flushWriteQueue(idMap);
@@ -397,11 +422,11 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       // Settings logo uploads use multipart/form-data and therefore have their
       // own small offline queue. Flush it after normal JSON writes.
       await flushOfflineLogo();
-      if (!box.length && writeRes.synced === 0 && writeRes.dropped === 0 && preWriteRes.dropped === 0) {
+      if (!hadBox && writeRes.synced === 0 && writeRes.dropped === 0 && preWriteRes.dropped === 0) {
         await refreshPending();
         return;
       }
-      if (!box.length) {
+      if (!hadBox) {
         await refreshPending();
         if (preWriteRes.synced > 0 || writeRes.synced > 0 || dropped > 0) {
           setSyncSummary({ sales: [], purchases: [], others: preWriteRes.synced + writeRes.synced, dropped });
@@ -513,23 +538,37 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         // otherwise network dropped -> fall through and queue
       }
     }
-    const local = await buildLocalSale(body, cashierName);
-    applyStockDelta(local.items, -1);
-    recordLocalStockMovements(local.items, "sale", local.invoice_no, cashierName);
-    queryClient.setQueryData<Sale[]>(qk.sales, (old) => [local, ...(old ?? [])]);
-    queryClient.setQueryData(qk.sale(local.id), local);
-    if (local.customer_id && local.credit) {
-      queryClient.setQueryData<any[]>(qk.parties("customer"), (old) => (old ?? []).map((p) =>
-        p.id === local.customer_id ? { ...p, balance: Number(p.balance ?? 0) + Number(local.total ?? 0) } : p
-      ));
-    }
-    const box = await getOutbox();
-    await setOutbox([...box, { local_id: local.id, kind: "sale", body, created_at: local.created_at }]);
-    await refreshPending();
-    queryClient.invalidateQueries({ queryKey: ["report"] });
-    queryClient.invalidateQueries({ queryKey: ["customers"] });
-    queryClient.invalidateQueries({ queryKey: ["day-close"] });
-    return { sale: local, queued: true };
+    // Serialized with every other queue mutation and rolled back as one
+    // unit: stock, balance and the queued create move together or not
+    // at all, and a concurrent flush/edit cannot lose this sale.
+    return withWriteQueueLock(() => withCacheRollback(async () => {
+      const local = await buildLocalSale(body, cashierName);
+      applyStockDelta(local.items, -1);
+      recordLocalStockMovements(local.items, "sale", local.invoice_no, cashierName);
+      queryClient.setQueryData<Sale[]>(qk.sales, (old) => [local, ...(old ?? [])]);
+      queryClient.setQueryData(qk.sale(local.id), local);
+      if (local.customer_id) {
+        // Credit sale adds the gross total; a cash sale consumes the
+        // stored customer credit it applied (balance -1000, sale 600
+        // with credit -> -400), matching the backend ledger. Previously
+        // cash sales left the credit untouched and reusable.
+        const balanceDelta = local.credit ? Number(local.total ?? 0) : Number(local.credit_applied ?? 0);
+        if (balanceDelta) {
+          for (const key of [qk.parties("customer"), ["parties", "all"] as const] as const) {
+            queryClient.setQueryData<any[]>(key, (old) => (old ?? []).map((p) =>
+              p.id === local.customer_id ? { ...p, balance: Number(p.balance ?? 0) + balanceDelta } : p
+            ));
+          }
+        }
+      }
+      const box = await getOutbox();
+      await setOutbox([...box, { local_id: local.id, kind: "sale", body, created_at: local.created_at }]);
+      await refreshPending();
+      queryClient.invalidateQueries({ queryKey: ["report"] });
+      queryClient.invalidateQueries({ queryKey: ["customers"] });
+      queryClient.invalidateQueries({ queryKey: ["day-close"] });
+      return { sale: local, queued: true };
+    }));
   }, [refreshPending]);
 
   const createPurchase = useCallback<OfflineState["createPurchase"]>(async (rawBody, userName) => {
@@ -556,23 +595,27 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
         if (e instanceof ApiError) throw e;
       }
     }
-    const local = await buildLocalPurchase(body, userName);
-    applyStockDelta(local.items, 1);
-    recordLocalStockMovements(local.items, "purchase", local.ref_no, userName);
-    queryClient.setQueryData<Purchase[]>(qk.purchases, (old) => [local, ...(old ?? [])]);
-    queryClient.setQueryData(qk.purchase(local.id), local);
-    if (local.supplier_id) {
-      queryClient.setQueryData<any[]>(qk.parties("supplier"), (old) => (old ?? []).map((p) =>
-        p.id === local.supplier_id ? { ...p, balance: Number(p.balance ?? 0) + Number(local.total ?? 0) } : p
-      ));
-    }
-    const box = await getOutbox();
-    await setOutbox([...box, { local_id: local.id, kind: "purchase", body, created_at: local.created_at }]);
-    await refreshPending();
-    queryClient.invalidateQueries({ queryKey: ["report"] });
-    queryClient.invalidateQueries({ queryKey: ["customers"] });
-    queryClient.invalidateQueries({ queryKey: ["day-close"] });
-    return { purchase: local, queued: true };
+    return withWriteQueueLock(() => withCacheRollback(async () => {
+      const local = await buildLocalPurchase(body, userName);
+      applyStockDelta(local.items, 1);
+      recordLocalStockMovements(local.items, "purchase", local.ref_no, userName);
+      queryClient.setQueryData<Purchase[]>(qk.purchases, (old) => [local, ...(old ?? [])]);
+      queryClient.setQueryData(qk.purchase(local.id), local);
+      if (local.supplier_id) {
+        for (const key of [qk.parties("supplier"), ["parties", "all"] as const] as const) {
+          queryClient.setQueryData<any[]>(key, (old) => (old ?? []).map((p) =>
+            p.id === local.supplier_id ? { ...p, balance: Number(p.balance ?? 0) + Number(local.total ?? 0) } : p
+          ));
+        }
+      }
+      const box = await getOutbox();
+      await setOutbox([...box, { local_id: local.id, kind: "purchase", body, created_at: local.created_at }]);
+      await refreshPending();
+      queryClient.invalidateQueries({ queryKey: ["report"] });
+      queryClient.invalidateQueries({ queryKey: ["customers"] });
+      queryClient.invalidateQueries({ queryKey: ["day-close"] });
+      return { purchase: local, queued: true };
+    }));
   }, [refreshPending]);
 
   const value = useMemo(
