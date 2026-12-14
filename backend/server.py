@@ -434,6 +434,7 @@ class SaleIn(BaseModel):
     apply_customer_credit: bool = True  # legacy clients keep existing behavior; UI asks admin first
     include_previous_balance: bool = False  # snapshot an existing positive customer balance onto the receipt
     previous_balance: float = 0.0  # saved snapshot sent back on edit so it is kept exactly once
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: retry/replay must not deduct stock twice
 
 
 # ----- Purchase models -----
@@ -452,6 +453,7 @@ class PurchaseIn(BaseModel):
     supplier_id: Optional[str] = None
     note: str = ""
     expiry_required_categories: List[str] = Field(default_factory=list)
+    client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: retry/replay must not add stock twice
 
 
 class InventoryAdjustmentIn(BaseModel):
@@ -2424,6 +2426,7 @@ def sale_public(d: dict) -> dict:
         "cashier_name": d.get("cashier_name", ""),
         "credit": d.get("credit", False),
         "allow_negative_stock": d.get("allow_negative_stock", False),
+        "client_id": d.get("client_id"),
         "created_at": d.get("created_at"),
         "transaction_date": str(d.get("transaction_date") or d.get("created_at") or "")[:10],
     }
@@ -2455,6 +2458,14 @@ async def get_sale(sale_id: str, _: AnyUser):
 
 @api.post("/sales", status_code=201)
 async def create_sale(body: SaleIn, user: AnyUser):
+    # Idempotent replay: if the first POST committed but its response was
+    # lost (network drop), the app queues and replays the same body. Return
+    # the original sale instead of creating a second sale and deducting
+    # stock a second time.
+    if body.client_id:
+        existing_sale = await db.sales.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_sale:
+            return sale_public(existing_sale)
     if not body.items:
         raise HTTPException(status_code=400, detail="Cart is empty")
 
@@ -2566,6 +2577,7 @@ async def create_sale(body: SaleIn, user: AnyUser):
         "cashier_name": user.get("name", user["email"]),
         "credit": credit,
         "allow_negative_stock": bool(body.allow_negative_stock),
+        "client_id": body.client_id,
         "deleted": False,
         "transaction_date": normalize_transaction_date(body.transaction_date, created_at),
         "created_at": created_at,
@@ -2728,7 +2740,6 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             product_qty = old_qty.get(it.product_id, 0.0)
             unit_cost = old_cost_by_product.get(it.product_id, 0.0) / product_qty if product_qty > 0 else 0.0
             line_cogs = round(float(it.quantity) * unit_cost, 2)
-            used_quantity_by_product[it.product_id] = used_quantity_by_product.get(it.product_id, 0.0) + float(it.quantity)
             subtotal += line_total
             items.append({
                 "product_id": it.product_id,
@@ -2744,6 +2755,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 ),
                 "line_total": line_total,
             })
+            used_quantity_by_product[it.product_id] = used_quantity_by_product.get(it.product_id, 0.0) + float(it.quantity)
         discount = max(0.0, body.discount)
         total = round(max(0.0, subtotal - discount), 2)
         credit = bool(body.credit and body.customer_id)
@@ -2937,6 +2949,7 @@ def purchase_public(d: dict) -> dict:
         "items": d.get("items", []),
         "supplier_id": d.get("supplier_id"),
         "supplier_name": d.get("supplier_name", "—"),
+        "client_id": d.get("client_id"),
         "total": d.get("total", 0),
         "note": d.get("note", ""),
         "user_name": d.get("user_name", ""),
@@ -2971,6 +2984,10 @@ async def get_purchase(purchase_id: str, _: Staff):
 
 @api.post("/purchases", status_code=201)
 async def create_purchase(body: PurchaseIn, user: Staff):
+    if body.client_id:
+        existing_purchase = await db.purchases.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
+        if existing_purchase:
+            return purchase_public(existing_purchase)
     if not body.supplier_id or not ObjectId.is_valid(body.supplier_id):
         raise HTTPException(status_code=400, detail="Supplier is required for every purchase")
     if not body.items:
@@ -3027,6 +3044,7 @@ async def create_purchase(body: PurchaseIn, user: Staff):
         "total": round(total, 2),
         "note": body.note,
         "user_name": user.get("name", user["email"]),
+        "client_id": body.client_id,
         "deleted": False,
         "transaction_date": normalize_transaction_date(body.transaction_date, created_at),
         "created_at": created_at,
@@ -3348,7 +3366,7 @@ async def list_returns(_: Staff):
 async def create_return(body: ReturnIn, user: Staff):
     if not ObjectId.is_valid(body.sale_id):
         raise HTTPException(status_code=404, detail="Sale not found")
-    sale = await db.sales.find_one({"_id": ObjectId(body.sale_id)})
+    sale = await db.sales.find_one({"_id": ObjectId(body.sale_id), "deleted": {"$ne": True}})
     if not sale:
         raise HTTPException(status_code=404, detail="Sale not found")
 
@@ -3359,7 +3377,16 @@ async def create_return(body: ReturnIn, user: Staff):
         for it in r.get("items", []):
             already[it["product_id"]] = already.get(it["product_id"], 0) + it["quantity"]
 
-    sale_items = {it["product_id"]: it for it in sale.get("items", [])}
+    # Aggregate duplicate product lines on the sale (5 + 5 = 10 returnable,
+    # not just the last line's 5) and keep every original FIFO lot.
+    sale_items: dict = {}
+    for sale_line in sale.get("items", []):
+        pid = sale_line["product_id"]
+        if pid in sale_items:
+            sale_items[pid]["quantity"] = float(sale_items[pid]["quantity"]) + float(sale_line.get("quantity", 0) or 0)
+            sale_items[pid]["cost_layers_used"] = list(sale_items[pid].get("cost_layers_used") or []) + list(sale_line.get("cost_layers_used") or [])
+        else:
+            sale_items[pid] = {**sale_line}
 
     requested = _aggregate_item_quantities(body.items)
     for product_id, requested_qty in requested.items():

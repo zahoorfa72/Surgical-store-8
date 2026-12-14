@@ -8,7 +8,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 import { apiRequest } from "@/src/api";
 import { BarcodeScannerModal } from "@/src/components/barcode-scanner";
 import { canManageStore, useAuth } from "@/src/auth";
-import { useProducts, usePurchases, useSales, useStockMovements, useSettings, qk } from "@/src/data";
+import { useProducts, usePurchases, useReturns, useSales, useStockMovements, useSettings, qk } from "@/src/data";
 import { Product } from "@/src/models";
 import { storage } from "@/src/utils/storage";
 import { Badge, Card, ConfirmModal, EmptyState, IconButton, Loader, ScreenHeader, money, useToast } from "@/src/ui";
@@ -33,6 +33,7 @@ export default function Products() {
   const { data: settings } = useSettings();
   const { data: purchases = [] } = usePurchases();
   const { data: sales = [] } = useSales();
+  const { data: returns = [] } = useReturns();
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [categoriesExpanded, setCategoriesExpanded] = useState(false);
@@ -120,6 +121,17 @@ export default function Products() {
         soldByProduct[line.product_id] = (soldByProduct[line.product_id] ?? 0) + Number(line.quantity ?? 0);
       }
     }
+    // Net off customer returns in the period: returned units are back in
+    // stock and were not really sold, so counting them inflates the
+    // suggested quantity.
+    for (const row of returns ?? []) {
+      const rawDate = (row as any).transaction_date || row.created_at;
+      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
+      if (!Number.isFinite(timestamp) || timestamp <= 0 || (rangeStart && timestamp < rangeStart.getTime())) continue;
+      for (const line of row.items ?? []) {
+        soldByProduct[line.product_id] = Math.max(0, (soldByProduct[line.product_id] ?? 0) - Number(line.quantity ?? 0));
+      }
+    }
     return (products ?? []).map((product) => {
       const soldInRange = soldByProduct[product.id] ?? 0;
       const averageDaily = soldInRange / elapsedDays;
@@ -131,7 +143,7 @@ export default function Products() {
     }).filter((row) => row.suggestedQuantity > 0)
       .sort((a, b) => b.suggestedQuantity - a.suggestedQuantity)
       ;
-  }, [products, sales, replenishmentRange]);
+  }, [products, sales, returns, replenishmentRange]);
 
   const expiryWatch = useMemo(() => {
     const todayKey = new Date().toISOString().slice(0, 10);
