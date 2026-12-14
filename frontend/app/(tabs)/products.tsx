@@ -8,7 +8,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 import { apiRequest } from "@/src/api";
 import { BarcodeScannerModal } from "@/src/components/barcode-scanner";
 import { canManageStore, useAuth } from "@/src/auth";
-import { useProducts, usePurchases, useSales, useStockMovements, useSettings, qk } from "@/src/data";
+import { useProducts, usePurchases, useReturns, useSales, useStockMovements, useSettings, qk } from "@/src/data";
 import { Product } from "@/src/models";
 import { storage } from "@/src/utils/storage";
 import { Badge, Card, ConfirmModal, EmptyState, IconButton, Loader, ScreenHeader, money, useToast } from "@/src/ui";
@@ -33,8 +33,11 @@ export default function Products() {
   const { data: settings } = useSettings();
   const { data: purchases = [] } = usePurchases();
   const { data: sales = [] } = useSales();
+  const { data: returns = [] } = useReturns();
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
+  const [categoriesExpanded, setCategoriesExpanded] = useState(false);
+  const [replenishmentExpanded, setReplenishmentExpanded] = useState(false);
   const [categoryManagerOpen, setCategoryManagerOpen] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [categoryBusy, setCategoryBusy] = useState(false);
@@ -118,6 +121,17 @@ export default function Products() {
         soldByProduct[line.product_id] = (soldByProduct[line.product_id] ?? 0) + Number(line.quantity ?? 0);
       }
     }
+    // Net off customer returns in the period: returned units are back in
+    // stock and were not really sold, so counting them inflates the
+    // suggested quantity.
+    for (const row of returns ?? []) {
+      const rawDate = (row as any).transaction_date || row.created_at;
+      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
+      if (!Number.isFinite(timestamp) || timestamp <= 0 || (rangeStart && timestamp < rangeStart.getTime())) continue;
+      for (const line of row.items ?? []) {
+        soldByProduct[line.product_id] = Math.max(0, (soldByProduct[line.product_id] ?? 0) - Number(line.quantity ?? 0));
+      }
+    }
     return (products ?? []).map((product) => {
       const soldInRange = soldByProduct[product.id] ?? 0;
       const averageDaily = soldInRange / elapsedDays;
@@ -129,7 +143,7 @@ export default function Products() {
     }).filter((row) => row.suggestedQuantity > 0)
       .sort((a, b) => b.suggestedQuantity - a.suggestedQuantity)
       ;
-  }, [products, sales, replenishmentRange]);
+  }, [products, sales, returns, replenishmentRange]);
 
   const expiryWatch = useMemo(() => {
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -280,10 +294,10 @@ export default function Products() {
             <View>
                     <Card style={styles.usageCard}>
                       <View style={styles.financeHead}>
-                        <View style={{ flex: 1 }}>
+                        <Pressable testID="stock-categories-dropdown" style={{ flex: 1 }} onPress={() => setCategoriesExpanded((v) => !v)}>
                           <Text style={styles.financeTitle}>Product categories</Text>
-                          <Text style={styles.financeSub}>Create your own groups and filter stock by category</Text>
-                        </View>
+                          <Text style={styles.financeSub}>{categoriesExpanded ? "Create your own groups and filter stock by category" : `Selected: ${selectedCategory}`}</Text>
+                        </Pressable>
                         <View style={styles.categoryHeaderActions}>
                           {isAdmin ? (
                             <Pressable testID="manage-product-categories" style={styles.manageCategoriesButton} onPress={() => setCategoryManagerOpen(true)}>
@@ -291,8 +305,12 @@ export default function Products() {
                               <Text style={styles.manageCategoriesText}>Manage</Text>
                             </Pressable>
                           ) : !staff ? <MaterialDesignIcons name="shape-outline" size={22} color={colors.brandPrimary} /> : null}
+                          <Pressable testID="stock-categories-chevron" hitSlop={8} onPress={() => setCategoriesExpanded((v) => !v)}>
+                            <MaterialDesignIcons name={categoriesExpanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                          </Pressable>
                         </View>
                       </View>
+                      {categoriesExpanded ? (
                       <View style={styles.categoryChips}>
                         {categoryOptions.map((category) => {
                           const count = category === "All" ? (products ?? []).length : (products ?? []).filter((p) => String(p.category || "General Surgical Supplies") === category).length;
@@ -304,13 +322,19 @@ export default function Products() {
                           );
                         })}
                       </View>
+                      ) : null}
                     </Card>
                     <Card style={styles.usageCard}>
-                      <View style={{ gap: 10, marginBottom: 10 }}>
-                        <View>
+                      <Pressable testID="stock-replenishment-dropdown" style={styles.financeHead} onPress={() => setReplenishmentExpanded((v) => !v)}>
+                        <View style={{ flex: 1 }}>
                           <Text style={styles.financeTitle}>Replenishment suggestions</Text>
-                          <Text style={styles.financeSub}>Based on the selected sales period · target is 30 days of stock plus your low-stock buffer</Text>
+                          <Text style={styles.financeSub}>{replenishmentExpanded ? "Based on the selected sales period · target is 30 days of stock plus your low-stock buffer" : `${replenishmentSuggestions.length} suggestions · ${replenishmentRangeLabel}`}</Text>
                         </View>
+                        <MaterialDesignIcons name={replenishmentExpanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                      </Pressable>
+                      {replenishmentExpanded ? (
+                      <>
+                      <View style={{ gap: 10, marginBottom: 10 }}>
                         <Pressable testID="replenishment-period-dropdown" onPress={() => setReplenishmentDropdownOpen(true)} style={styles.periodDropdownWide}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                             <MaterialDesignIcons name="calendar-range" size={18} color={colors.brandPrimary} />
@@ -347,6 +371,8 @@ export default function Products() {
                           </Pressable>
                         </>
                       )}
+                      </>
+                      ) : null}
                     </Card>
 
                     <Card style={styles.usageCard}>

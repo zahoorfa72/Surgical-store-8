@@ -227,15 +227,21 @@ async function buildLocalPurchase(body: any, userName: string): Promise<Purchase
 function applyStockDelta(items: any[], sign: 1 | -1) {
   queryClient.setQueryData<Product[]>(qk.products, (old) =>
     (old ?? []).map((p) => {
-      const line = items.find((i) => i.product_id === p.id);
-      if (!line) return p;
-      const qty = Number(line.quantity ?? 0);
+      // Aggregate duplicate lines for the same product: deducting/adding
+      // only the first line (items.find) left local stock wrong whenever
+      // one sale/purchase contained the same product twice.
+      const lines = items.filter((i) => i.product_id === p.id);
+      if (!lines.length) return p;
+      const line = lines[0];
+      const qty = lines.reduce((sum, i) => sum + Number(i.quantity ?? 0), 0);
       const currentQty = Number(p.quantity ?? 0);
       const layers = (Array.isArray(p.cost_layers) ? p.cost_layers : [])
         .filter((x: any) => Number(x?.quantity ?? 0) > 1e-9)
         .map((x: any) => ({ ...x, quantity: Number(x.quantity ?? 0) }));
       if (sign > 0) {
-        layers.push({ quantity: qty, unit_cost: Number(line.unit_cost ?? p.purchase_price ?? 0), purchase_id: null, batch_number: line.batch_number ?? "", expiry_date: line.expiry_date ?? null, non_expiring: !!line.non_expiring });
+        for (const entry of lines) {
+          layers.push({ quantity: Number(entry.quantity ?? 0), unit_cost: Number(entry.unit_cost ?? p.purchase_price ?? 0), purchase_id: null, batch_number: entry.batch_number ?? "", expiry_date: entry.expiry_date ?? null, non_expiring: !!entry.non_expiring });
+        }
       } else {
         let remaining = Math.min(qty, Math.max(0, currentQty));
         for (let i = 0; i < layers.length && remaining > 1e-9; i += 1) {
@@ -473,7 +479,12 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     };
   }, [flush, hydrated]);
 
-  const createSale = useCallback<OfflineState["createSale"]>(async (body, cashierName) => {
+  const createSale = useCallback<OfflineState["createSale"]>(async (rawBody, cashierName) => {
+    // Stable idempotency id for this sale attempt: if the online POST
+    // commits on the server but the response is lost, the queued replay
+    // carries the same client_id and the server returns the original
+    // sale instead of deducting stock a second time.
+    const body = { ...rawBody, client_id: rawBody?.client_id ?? `sale-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` };
     const state = await NetInfo.fetch();
     const mode = await getConnectionMode();
     const isUp = mode === "online" && !!(state.isConnected && state.isInternetReachable !== false);
@@ -521,7 +532,8 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     return { sale: local, queued: true };
   }, [refreshPending]);
 
-  const createPurchase = useCallback<OfflineState["createPurchase"]>(async (body, userName) => {
+  const createPurchase = useCallback<OfflineState["createPurchase"]>(async (rawBody, userName) => {
+    const body = { ...rawBody, client_id: rawBody?.client_id ?? `purchase-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` };
     const state = await NetInfo.fetch();
     const mode = await getConnectionMode();
     const isUp = mode === "online" && !!(state.isConnected && state.isInternetReachable !== false);
