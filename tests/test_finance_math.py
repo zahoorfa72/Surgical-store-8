@@ -5,10 +5,15 @@ import unittest
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
 from finance_math import (
     apply_customer_balance_transfers,
+    money_round,
     calculate_finance_totals,
     signed_customer_balance_transfer,
     edited_sale_totals,
     purchase_edit_additions,
+    capped_discount,
+    price_lot_segments,
+    discounted_return_refund,
+    allocate_net_refund,
 )
 
 
@@ -164,6 +169,32 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["remaining_balance"], 33.00)
 
 
+class MoneyRoundingTests(unittest.TestCase):
+    def test_half_up_matches_js_not_bankers(self):
+        # Python round(2.675, 2) == 2.67; app/JS shows Rs2.68.
+        self.assertEqual(money_round(2.675), 2.68)
+        self.assertEqual(money_round(1.005), 1.01)
+        self.assertEqual(money_round(2.665), 2.67)
+        self.assertEqual(money_round(-2.675), -2.68)
+        self.assertEqual(money_round(2.674), 2.67)
+
+    def test_expense_bucket_example_and_effective_discount(self):
+        # Gross profit 1000, COGS expense 200, operating 100, personal 50:
+        # Net Profit 850 (COGS expense routes to Remaining Balance only).
+        result = calculate_finance_totals(
+            [{"subtotal": 120, "total": 100, "cogs": 0, "profit": 1000},
+             {"subtotal": 50, "total": 0, "cogs": 0, "profit": 0}],
+            [],
+            [{"bucket": "cogs", "amount": 200},
+             {"bucket": "operating", "amount": 100},
+             {"bucket": "personal", "amount": 50}],
+            [], [],
+        )
+        self.assertEqual(result["net_profit"], 850)
+        # Effective discount 20 + 50 (Rs80 stored on Rs50 bill floors at 0).
+        self.assertEqual(result["discount_total"], 70)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -220,3 +251,56 @@ class PurchaseEditAdditionsTests(unittest.TestCase):
             purchase_edit_additions(old, [{"product_id": "a", "quantity": 8, "unit_cost": 5}])
         with self.assertRaises(ValueError):
             purchase_edit_additions(old, [{"product_id": "a", "quantity": 10, "unit_cost": 6}])
+
+
+class MoneyAuditRound2Tests(unittest.TestCase):
+    def test_discount_stored_capped_at_subtotal(self):
+        # Bill Rs1,000, discount typed Rs1,500: total was already floored at 0
+        # but stored discount 1,500 broke later return/refund math.
+        self.assertEqual(capped_discount(1000, 1500), 1000)
+        self.assertEqual(capped_discount(1000, 100), 100)
+        self.assertEqual(capped_discount(1000, -5), 0)
+
+    def test_return_refund_is_net_of_bill_discount(self):
+        # Rs1,000 bill, Rs100 discount, customer paid 900. Full return must
+        # refund 900, not 1,000. Half return refunds 450; second half 450.
+        self.assertEqual(discounted_return_refund(
+            gross_refund=1000, subtotal=1000, total=900), 900)
+        self.assertEqual(discounted_return_refund(
+            gross_refund=500, subtotal=1000, total=900), 450)
+        self.assertEqual(discounted_return_refund(
+            gross_refund=500, subtotal=1000, total=900,
+            prior_refund_total=450, completes_bill=True), 450)
+        # Never refund more than the bill total still unrefunded, even if an
+        # older return already refunded gross (500 of a 900-net bill).
+        self.assertEqual(discounted_return_refund(
+            gross_refund=500, subtotal=1000, total=900,
+            prior_refund_total=500, completes_bill=True), 400)
+        # Completing return trues up rounding so all refunds sum to total.
+        self.assertEqual(discounted_return_refund(
+            gross_refund=33.33, subtotal=99.99, total=89.99,
+            prior_refund_total=59.98, completes_bill=True), 30.01)
+
+    def test_duplicate_lines_at_different_prices_allocate_by_price_lot(self):
+        # Sale lines 5 @ Rs100 + 5 @ Rs200; 4 already returned, return 3 more
+        # = 1 @ 100 + 2 @ 200 = 500 (first-price-only gave 300, last 600).
+        lines = [{"product_id": "a", "quantity": 5, "unit_price": 100},
+                 {"product_id": "a", "quantity": 5, "unit_price": 200}]
+        segments = price_lot_segments(lines, already_returned_qty=4, return_qty=3)
+        self.assertEqual([(s["quantity"], s["unit_price"]) for s in segments],
+                         [(1, 100), (2, 200)])
+        self.assertEqual(sum(s["gross_line_total"] for s in segments), 500)
+        # Purchase lines 5 @ Rs80 + 5 @ Rs120; first lot fully returned,
+        # returning 2 more must credit 2 x 120 = 240, not 2 x 80 = 160.
+        po = [{"product_id": "a", "quantity": 5, "unit_cost": 80},
+              {"product_id": "a", "quantity": 5, "unit_cost": 120}]
+        segments = price_lot_segments(po, already_returned_qty=5, return_qty=2,
+                                      price_key="unit_cost")
+        self.assertEqual(sum(s["gross_line_total"] for s in segments), 240)
+        with self.assertRaises(ValueError):
+            price_lot_segments(lines, already_returned_qty=9, return_qty=2)
+
+    def test_net_refund_allocation_sums_exactly(self):
+        self.assertEqual(allocate_net_refund([500, 500], 900), [450, 450])
+        parts = allocate_net_refund([33.33, 33.33, 33.33], 90)
+        self.assertEqual(round(sum(parts), 2), 90)

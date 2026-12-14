@@ -1,9 +1,11 @@
 // Currency + date formatting. Currency is PKR (Rs).
+import { roundMoneyHalfUp } from "@/src/utils/report-math";
 
 export const CURRENCY = "Rs";
 
 export function money(n: number | undefined | null): string {
-  const v = Number(n ?? 0);
+  // Half-up 2dp display, same rule as stored/report money boundaries.
+  const v = roundMoneyHalfUp(Number(n ?? 0));
   return (
     CURRENCY +
     " " +

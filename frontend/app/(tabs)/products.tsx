@@ -8,7 +8,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 import { apiRequest } from "@/src/api";
 import { BarcodeScannerModal } from "@/src/components/barcode-scanner";
 import { canManageStore, useAuth } from "@/src/auth";
-import { useProducts, usePurchases, useReturns, useSales, useStockMovements, useSettings, qk } from "@/src/data";
+import { useProducts, usePurchases, usePurchaseReturns, useReturns, useSales, useStockMovements, useSettings, qk } from "@/src/data";
 import { Product } from "@/src/models";
 import { storage } from "@/src/utils/storage";
 import { Badge, Card, ConfirmModal, EmptyState, IconButton, Loader, ScreenHeader, money, useToast } from "@/src/ui";
@@ -34,6 +34,7 @@ export default function Products() {
   const { data: purchases = [] } = usePurchases();
   const { data: sales = [] } = useSales();
   const { data: returns = [] } = useReturns();
+  const { data: purchaseReturns = [] } = usePurchaseReturns();
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [categoriesExpanded, setCategoriesExpanded] = useState(false);
@@ -648,12 +649,28 @@ export default function Products() {
               if (!p) return null;
               const productPurchases = purchases.flatMap((purchase) => purchase.items.filter((line) => line.product_id === p.id).map((line) => ({ purchase, line })));
               const productSales = sales.flatMap((sale) => sale.items.filter((line) => line.product_id === p.id).map((line, index) => ({ sale, line, index })));
+              // Manual history count, exactly as counted by hand from the
+              // lists below: bought - sold + customer returns - supplier
+              // returns. Shown next to current stock so any drift between
+              // the stored quantity and the recorded history is visible
+              // instead of silently wrong. Adjustments/transfers/lost are
+              // separate movements (listed below) and are not in this count.
+              const boughtQty = productPurchases.reduce((sum, { line }) => sum + Number(line.quantity ?? 0), 0);
+              const soldQty = productSales.reduce((sum, { line }) => sum + Number(line.quantity ?? 0), 0);
+              const customerReturnQty = returns.flatMap((row: any) => (row.items ?? []).filter((line: any) => line.product_id === p.id)).reduce((sum: number, line: any) => sum + Number(line.quantity ?? 0), 0);
+              const supplierReturnQty = purchaseReturns.flatMap((row: any) => (row.items ?? []).filter((line: any) => line.product_id === p.id)).reduce((sum: number, line: any) => sum + Number(line.quantity ?? 0), 0);
+              const historyQty = boughtQty - soldQty + customerReturnQty - supplierReturnQty;
+              const stockDifference = Number(p.quantity ?? 0) - historyQty;
               return (
                 <View style={{ gap: 12 }}>
                   <Card>
                     <Text style={styles.detailTitle}>Current stock</Text>
                     <Text style={styles.detailBig}>{Number(p.quantity ?? 0)} units</Text>
                     <Text style={styles.meta}>Sale price {money(p.sale_price)} · Latest buy {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(p.cost_layers?.[p.cost_layers.length - 1]?.unit_cost ?? p.purchase_price ?? 0)) : Number(p.cost_layers?.[p.cost_layers.length - 1]?.unit_cost ?? p.purchase_price ?? 0))}</Text>
+                    <Text style={styles.meta}>History count: bought {boughtQty} − sold {soldQty} + customer returns {customerReturnQty} − supplier returns {supplierReturnQty} = {historyQty} units</Text>
+                    {Math.abs(stockDifference) > 1e-9 && (
+                      <Text style={[styles.meta, { color: colors.error }]}>Difference {stockDifference > 0 ? "+" : ""}{stockDifference} vs history count. Check adjustments, transfers and lost stock below; if none explain it, stock has drifted — do not edit history, report this product.</Text>
+                    )}
                   </Card>
                   <Card>
                     <Text style={styles.detailTitle}>Purchase lots ({productPurchases.length})</Text>

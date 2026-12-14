@@ -63,7 +63,10 @@ test("return against a deleted sale is rejected (no double stock restore)", () =
 test("returnable quantity aggregates duplicate sale lines (5 + 5 = 10)", () => {
   const createReturn = server.slice(server.indexOf("async def create_return"), server.indexOf("# Purchase returns"));
   assert.doesNotMatch(createReturn, /sale_items = \{it\["product_id"\]: it for it in sale\.get\("items", \[\]\)\}/);
-  assert.match(createReturn, /sale_items\[pid\]\["quantity"\] = float\(sale_items\[pid\]\["quantity"\]\) \+ float\(sale_line\.get\("quantity", 0\) or 0\)/);
+  // Round 2: lines are kept as separate price lots and quantities summed
+  // per product (5 + 5 = 10 returnable, priced 1x100 + 2x200 style).
+  assert.match(createReturn, /sold_qty\[pid\] = sold_qty\.get\(pid, 0\.0\) \+ float\(sale_line\.get\("quantity", 0\) or 0\)/);
+  assert.match(createReturn, /price_lot_segments\(/);
 });
 
 // --- Replenishment suggestions net of returns --------------------------------

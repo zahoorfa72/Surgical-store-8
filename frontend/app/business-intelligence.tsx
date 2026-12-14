@@ -7,6 +7,7 @@ import { useRouter } from "expo-router";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import {
+  useCustomerBalanceTransfers,
   useParties,
   usePayments,
   useProducts,
@@ -23,6 +24,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeReportProfit, fakeDisplayAmount, fakeReportRevenue } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { storage } from "@/src/utils/storage";
+import { paymentBalanceEffect } from "@/src/utils/report-math";
 
 type Tab = "overview" | "stock" | "statements" | "audit";
 type AuditRow = {
@@ -39,11 +41,6 @@ const fmtDate = (value?: string) => {
   const d = new Date(value);
   return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString();
 };
-
-function signedAmount(kind: string, amount: number) {
-  if (kind === "pay" || kind === "customer_refund") return -amount;
-  return amount;
-}
 
 export default function BusinessIntelligence() {
   const styles = useStyles();
@@ -88,6 +85,7 @@ export default function BusinessIntelligence() {
   const { data: purchaseReturns = [] } = usePurchaseReturns();
   const { data: payments = [] } = usePayments();
   const { data: parties = [] } = useParties(partyType);
+  const { data: balanceTransfers = [] } = useCustomerBalanceTransfers();
 
   const selectedProduct = products.find((p) => p.id === selectedProductId) ?? null;
   const selectedParty = parties.find((p) => p.id === selectedPartyId) ?? null;
@@ -120,11 +118,16 @@ export default function BusinessIntelligence() {
       if (!inPeriod(ret.created_at)) continue;
       for (const item of ret.items ?? []) usage.set(item.product_id, Math.max(0, (usage.get(item.product_id) ?? 0) - Number(item.quantity ?? 0)));
     }
-    const days = Math.max(1, new Date().getDate());
+    // Daily rate over the days actually in the selected period (old code
+    // always divided by day-of-month, understating a week and overstating
+    // a year). Elapsed days only, so a current period is not diluted.
+    const periodDays = Math.max(1, Math.ceil(
+      (Math.min(periodEnd.getTime(), Date.now()) - periodStart.getTime()) / 86400000,
+    ));
     return products
       .map((p) => {
         const sold = usage.get(p.id) ?? 0;
-        const daily = sold / days;
+        const daily = sold / periodDays;
         const daysLeft = daily > 0 ? Number(p.quantity ?? 0) / daily : Infinity;
         const targetDays = 14;
         const suggested = daily > 0 ? Math.max(0, Math.ceil(daily * targetDays - Number(p.quantity ?? 0))) : 0;
@@ -146,11 +149,13 @@ export default function BusinessIntelligence() {
     }
     for (const ret of returns.filter((r) => inPeriod(r.created_at))) {
       for (const item of ret.items ?? []) {
-        const row = map.get(item.product_id);
-        if (row) row.qty = Math.max(0, row.qty - Number(item.quantity ?? 0));
+        const row = map.get(item.product_id) ?? { name: item.name, qty: 0, revenue: 0 };
+        row.qty -= Number(item.quantity ?? 0);
+        row.revenue -= Number(item.line_total ?? (Number(item.quantity ?? 0) * Number(item.unit_price ?? 0)));
+        map.set(item.product_id, row);
       }
     }
-    return Array.from(map.values()).sort((a, b) => b.qty - a.qty).slice(0, 8);
+    return Array.from(map.values()).filter((r) => r.qty > 0).sort((a, b) => b.qty - a.qty).slice(0, 8);
   }, [sales, returns, periodStart, periodEnd, period, customDatesValid]);
 
   const stockMovements = useMemo(() => {
@@ -194,7 +199,7 @@ export default function BusinessIntelligence() {
       <div class="muted">Generated ${new Date().toLocaleString()}</div>
       <table><thead><tr><th>Date</th><th>Type</th><th>Reference</th><th>Amount</th></tr></thead><tbody>
       ${statementRows.map((r) => `<tr><td>${fmtDate(r.date)}</td><td>${r.type}</td><td>${String(r.detail).replace(/[<>&"]/g,"")}</td><td class="${r.amount < 0 ? "neg" : "pos"}">${r.amount < 0 ? "- " : "+ "}${money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(r.amount)) : Math.abs(r.amount))}</td></tr>`).join("")}
-      </tbody></table></body></html>`;
+      </tbody><tfoot><tr><td colspan="3"><b>Statement total</b></td><td><b>${statementRows.reduce((sum, r) => sum + r.amount, 0) < 0 ? "- " : "+ "}${money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(statementRows.reduce((sum, r) => sum + r.amount, 0))) : Math.abs(statementRows.reduce((sum, r) => sum + r.amount, 0)))}</b></td></tr></tfoot></table></body></html>`;
     try {
       const { uri } = await Print.printToFileAsync({ html });
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/pdf", dialogTitle: title });
@@ -213,17 +218,27 @@ export default function BusinessIntelligence() {
       for (const r of purchaseReturns as any[]) if (r.supplier_id === selectedParty.id)
         rows.push({ date: r.created_at, type: "Purchase return", amount: -Number(r.refund_total ?? 0), detail: r.ref_no });
       for (const p of payments) if (p.party_id === selectedParty.id)
-        rows.push({ date: p.created_at, type: p.kind === "supplier_refund" ? "Supplier refund" : "Payment", amount: signedAmount(p.kind, Number(p.amount ?? 0)), detail: p.note || p.kind });
+        rows.push({ date: p.created_at, type: p.kind === "supplier_refund" ? "Supplier refund" : "Payment", amount: paymentBalanceEffect(p.kind, Number(p.amount ?? 0), Number(p.adjustment ?? 0)), detail: p.note || p.kind });
     } else {
+      // Balance effect per sale: a credit sale adds its total; a cash sale
+      // only consumes stored customer credit. Listing every sale at full
+      // total made the statement total disagree with the balance.
       for (const s of sales) if (s.customer_id === selectedParty.id)
-        rows.push({ date: s.created_at, type: "Sale", amount: Number(s.total ?? 0), detail: s.invoice_no });
+        rows.push({ date: s.created_at, type: s.credit ? "Credit sale" : "Cash sale", amount: s.credit ? Number(s.total ?? 0) : Number(s.credit_applied ?? 0), detail: s.invoice_no });
       for (const r of returns as any[]) if (r.customer_id === selectedParty.id)
         rows.push({ date: r.created_at, type: "Sale return", amount: -Number(r.refund_total ?? 0), detail: r.ref_no });
       for (const p of payments) if (p.party_id === selectedParty.id)
-        rows.push({ date: p.created_at, type: p.kind === "customer_refund" ? "Customer refund" : "Receipt", amount: signedAmount(p.kind, Number(p.amount ?? 0)), detail: p.note || p.kind });
+        rows.push({ date: p.created_at, type: p.kind === "customer_refund" ? "Customer refund" : "Receipt", amount: paymentBalanceEffect(p.kind, Number(p.amount ?? 0), Number(p.adjustment ?? 0)), detail: p.note || p.kind });
+      for (const t of balanceTransfers as any[]) {
+        if (t.from_party_id === selectedParty.id)
+          rows.push({ date: t.created_at, type: "Balance transferred out", amount: -Number(t.balance_amount ?? 0), detail: t.to_party_name || "" });
+        if (t.to_party_id === selectedParty.id)
+          rows.push({ date: t.created_at, type: "Balance transferred in", amount: Number(t.balance_amount ?? 0), detail: t.from_party_name || "" });
+      }
     }
     return rows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-  }, [selectedParty, partyType, purchases, purchaseReturns, payments, sales, returns]);
+  }, [selectedParty, partyType, purchases, purchaseReturns, payments, sales, returns, balanceTransfers]);
+  const statementTotal = statementRows.reduce((sum, r) => sum + r.amount, 0);
 
   const filteredProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
@@ -367,6 +382,7 @@ export default function BusinessIntelligence() {
                   <MaterialDesignIcons name="file-pdf-box" size={18} color={colors.onBrandPrimary} />
                   <Text style={styles.exportText}>Export statement PDF</Text>
                 </Pressable>
+                <View style={styles.historyRow}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>Statement total</Text><Text style={styles.rowSub}>Sum of rows below; equals the balance above</Text></View><Text style={styles.value}>{statementTotal < 0 ? "- " : "+ "}{money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(statementTotal)) : Math.abs(statementTotal))}</Text></View>
                 {statementRows.map((r, i) => <View key={r.type + r.date + i} style={styles.historyRow}><View style={{ flex: 1 }}><Text style={styles.rowTitle}>{r.type}</Text><Text style={styles.rowSub}>{fmtDate(r.date)} · {r.detail}</Text></View><Text style={[styles.value, { color: r.amount < 0 ? colors.error : colors.onSurface }]}>{r.amount < 0 ? "- " : "+ "}{money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(r.amount)) : Math.abs(r.amount))}</Text></View>)}
                 {!statementRows.length && <Text style={styles.empty}>No transactions for this party.</Text>}
               </Card>

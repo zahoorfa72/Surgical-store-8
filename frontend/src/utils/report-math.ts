@@ -1,0 +1,216 @@
+/**
+ * Pure report / BI / ledger arithmetic (math audit round 2).
+ *
+ * These mirror backend/finance_math.py exactly so online and offline
+ * reports agree. Expense-bucket routing (user formula, finance_math.py):
+ *   Net Profit        = Gross Profit - operating - personal (+ adjustments)
+ *                       COGS expenses do NOT reduce Net Profit.
+ *   Remaining Balance = Net Sales - Gross Profit - supplier payments
+ *                       - operating - COGS expenses + supplier refunds
+ *                       + opening budget + monthly budget (+ adjustments)
+ * No imports: guard tests load this file directly in Node.
+ */
+
+export function roundMoneyHalfUp(value: number): number {
+  const v = Number(value ?? 0);
+  if (!Number.isFinite(v)) return 0;
+  // Epsilon-safe half-up to 2dp, matching Python Decimal ROUND_HALF_UP:
+  // 2.675 -> 2.68, 1.005 -> 1.01, -2.675 -> -2.68 (away from zero).
+  const sign = v < 0 ? -1 : 1;
+  return (sign * Math.round((Math.abs(v) + 1e-9) * 100)) / 100;
+}
+
+export function netProfitFromGross(input: {
+  grossProfit: number;
+  operatingExpenses: number;
+  personalExpenses: number;
+  netProfitAdjustment?: number;
+  lostDeduction?: number;
+  profitAddition?: number;
+}): number {
+  return roundMoneyHalfUp(
+    Number(input.grossProfit ?? 0)
+    - Number(input.operatingExpenses ?? 0)
+    - Number(input.personalExpenses ?? 0)
+    - Number(input.lostDeduction ?? 0)
+    + Number(input.profitAddition ?? 0)
+    + Number(input.netProfitAdjustment ?? 0),
+  );
+}
+
+export function remainingBalanceFromReport(input: {
+  revenue: number;
+  grossProfit: number;
+  supplierPayments: number;
+  operatingExpenses: number;
+  cogsExpenses: number;
+  supplierRefunds?: number;
+  openingBudget?: number;
+  monthlyBudget?: number;
+  remainingBalanceAdjustment?: number;
+}): number {
+  return roundMoneyHalfUp(
+    Number(input.revenue ?? 0)
+    - Number(input.grossProfit ?? 0)
+    - Number(input.supplierPayments ?? 0)
+    - Number(input.operatingExpenses ?? 0)
+    - Number(input.cogsExpenses ?? 0)
+    + Number(input.supplierRefunds ?? 0)
+    + Number(input.openingBudget ?? 0)
+    + Number(input.monthlyBudget ?? 0)
+    + Number(input.remainingBalanceAdjustment ?? 0),
+  );
+}
+
+/**
+ * Signed effect of a payment on the party balance (positive = party owes
+ * more / we owe supplier more). Settling (pay/receive) reduces the balance
+ * by cash + non-cash adjustment; a refund hands cash back and increases it
+ * by cash - adjustment. Mirrors backend _party_balances.
+ * BI statement rows use this so the statement total equals the balance:
+ * Rs1,000 sale + Rs1,000 receipt = +1000 - 1000 = Rs0.
+ */
+export function paymentBalanceEffect(
+  kind: string,
+  amount: number,
+  adjustment: number = 0,
+): number {
+  const amt = Number(amount ?? 0);
+  const adj = Number(adjustment ?? 0);
+  if (kind === "pay" || kind === "receive") return -(amt + adj);
+  if (kind === "supplier_refund" || kind === "customer_refund") return amt - adj;
+  return 0;
+}
+
+export type BillDueInput = { id: string; baseDue: number; date?: string };
+export type BillPaymentInput = {
+  kind: string;
+  amount: number;
+  adjustment?: number;
+  billId?: string | null;
+};
+
+/**
+ * Remaining due per bill, net of ALL settled money for the party — not only
+ * payments allocated to that bill. Unallocated receipts/payments and any
+ * excess over a bill's due settle the oldest remaining bills first (FIFO);
+ * adjustments settle like cash; refunds increase what is owed again.
+ */
+export function allocateBillDues(
+  bills: BillDueInput[],
+  payments: BillPaymentInput[],
+): Record<string, number> {
+  const ordered = [...bills].sort((a, b) =>
+    String(a.date ?? "").localeCompare(String(b.date ?? "")) || a.id.localeCompare(b.id));
+  const due: Record<string, number> = {};
+  for (const bill of ordered) due[bill.id] = Number(bill.baseDue ?? 0);
+  let pool = 0;
+  for (const payment of payments) {
+    const settled = -paymentBalanceEffect(payment.kind, payment.amount, payment.adjustment ?? 0);
+    if (payment.billId && payment.billId in due) due[payment.billId] -= settled;
+    else pool += settled;
+  }
+  // Excess allocated to a bill spills into the pool for the other bills.
+  for (const bill of ordered) {
+    if (due[bill.id] < 0) {
+      pool += -due[bill.id];
+      due[bill.id] = 0;
+    }
+  }
+  if (pool > 0) {
+    for (const bill of ordered) {
+      if (pool <= 0) break;
+      const take = Math.min(due[bill.id], pool);
+      due[bill.id] -= take;
+      pool -= take;
+    }
+  } else if (pool < 0 && ordered.length) {
+    // Net refunds handed back with no bill allocation: owed again on the
+    // oldest bill so the dues still add up to the party balance.
+    due[ordered[0].id] += -pool;
+  }
+  for (const bill of ordered) due[bill.id] = roundMoneyHalfUp(Math.max(0, due[bill.id]));
+  return due;
+}
+
+/**
+ * Day-close net collected = cash actually collected: cash sales (amount due
+ * after any stored credit applied; credit sales excluded) + customer
+ * receipts - customer refunds. Adjustments are non-cash and excluded; a
+ * sale return only leaves the till when recorded as a customer refund.
+ */
+export function dayCloseNetCollected(
+  sales: Array<{ credit?: boolean; total?: number; amount_due?: number; credit_applied?: number }>,
+  payments: Array<{ kind: string; amount?: number }>,
+): number {
+  const cashSales = sales
+    .filter((s) => !s.credit)
+    .reduce((sum, s) => sum + Math.max(0, Number(
+      s.amount_due ?? (Number(s.total ?? 0) - Number(s.credit_applied ?? 0)),
+    )), 0);
+  const receipts = payments
+    .filter((p) => p.kind === "receive")
+    .reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
+  const refunds = payments
+    .filter((p) => p.kind === "customer_refund")
+    .reduce((sum, p) => sum + Number(p.amount ?? 0), 0);
+  return roundMoneyHalfUp(cashSales + receipts - refunds);
+}
+
+export function unitsSoldNet(
+  sales: Array<{ items?: Array<{ quantity?: number }> }>,
+  returns: Array<{ items?: Array<{ quantity?: number }> }>,
+): number {
+  const sold = sales.reduce(
+    (n, s) => n + (s.items ?? []).reduce((m, i) => m + Number(i.quantity ?? 0), 0), 0);
+  const returned = returns.reduce(
+    (n, r) => n + (r.items ?? []).reduce((m, i) => m + Number(i.quantity ?? 0), 0), 0);
+  return sold - returned;
+}
+
+/**
+ * Inventory value: current stock quantity is authoritative for units on
+ * hand; FIFO layers only set the weighted-average unit cost. (Summing layer
+ * quantities instead understated value whenever layers drifted from stock:
+ * stock 10, layers 5 @ Rs100 showed Rs500 instead of Rs1,000.)
+ * Negative stock contributes Rs0 (display choice, flagged to user).
+ */
+export function inventoryValue(
+  products: Array<{
+    quantity?: number;
+    purchase_price?: number;
+    cost_layers?: Array<{ quantity?: number; unit_cost?: number }>;
+  }>,
+): number {
+  const total = products.reduce((sum, p) => {
+    const onHand = Math.max(0, Number(p.quantity ?? 0));
+    if (!onHand) return sum;
+    const validLayers = (Array.isArray(p.cost_layers) ? p.cost_layers : []).filter((layer) =>
+      Number.isFinite(Number(layer.quantity)) && Number(layer.quantity) > 0
+      && Number.isFinite(Number(layer.unit_cost)) && Number(layer.unit_cost) >= 0);
+    const layerQuantity = validLayers.reduce((s, layer) => s + Number(layer.quantity), 0);
+    const weightedUnitCost = layerQuantity > 0
+      ? validLayers.reduce((s, layer) => s + Number(layer.quantity) * Number(layer.unit_cost), 0) / layerQuantity
+      : Number(p.purchase_price ?? 0);
+    const unitCost = Number.isFinite(weightedUnitCost) && weightedUnitCost >= 0
+      ? weightedUnitCost
+      : Math.max(0, Number(p.purchase_price ?? 0));
+    return sum + onHand * unitCost;
+  }, 0);
+  return roundMoneyHalfUp(total);
+}
+
+/**
+ * Discount actually given: subtotal - total per sale. A stored discount
+ * larger than the subtotal floors the total at 0, so the excess is not
+ * discount given (Rs80 discount on a Rs50 bill = Rs50 given).
+ */
+export function effectiveDiscountTotal(
+  sales: Array<{ subtotal?: number; discount?: number; total?: number }>,
+): number {
+  const total = sales.reduce((sum, s) => {
+    const subtotal = Number(s.subtotal ?? (Number(s.total ?? 0) + Number(s.discount ?? 0)));
+    return sum + Math.max(0, subtotal - Number(s.total ?? 0));
+  }, 0);
+  return roundMoneyHalfUp(total);
+}

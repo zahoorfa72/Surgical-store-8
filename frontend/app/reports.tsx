@@ -126,6 +126,7 @@ export default function Reports() {
           <Card>
             <SectionHead icon="cart" title="Sales" tone={colors.brandPrimary} />
             <Row label="Gross sales" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.gross_revenue) : data.gross_revenue)} />
+            <Row label="Less: discounts given" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.discount_total ?? Math.max(0, Number(data.gross_revenue ?? 0) - Number(data.revenue ?? 0) - Number(data.returns_total ?? 0))) : data.discount_total ?? Math.max(0, Number(data.gross_revenue ?? 0) - Number(data.revenue ?? 0) - Number(data.returns_total ?? 0)))} muted />
             <Row label="Less: returns / refunds" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.returns_total) : data.returns_total)} muted />
             <Divider />
             <Row label="Net sales" value={money(fakeFinanceDisplay ? fakeReportRevenue(data) : data.revenue)} bold tone="brand" />

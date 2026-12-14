@@ -174,6 +174,7 @@ export type ReportSummary = {
   range: string;
   revenue: number;
   gross_revenue: number;
+  discount_total?: number;
   returns_total: number;
   returns_count: number;
   cogs_goods: number;
@@ -221,6 +222,7 @@ export type ReportSummary = {
   supplier_payments: number;
   customer_receipts: number;
   supplier_refunds?: number;
+  customer_refunds?: number;
   net_profit_adjustment?: number;
   remaining_balance_adjustment?: number;
   net_profit: number;
@@ -265,6 +267,10 @@ export type DayCloseRow = {
   units: number;
   gross_sales: number;
   discount: number;
+  cash_sales?: number;
+  receipts?: number;
+  refunds?: number;
+  net_collected?: number;
   range?: string;
 };
 

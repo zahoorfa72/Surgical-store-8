@@ -45,7 +45,7 @@ export function DayCloseView({ onBack }: { onBack?: () => void }) {
             <StatTile label="Transactions" value={String(data.me.transactions)} icon="receipt" tone="brand" testID="dayclose-transactions" />
             <StatTile label="Units sold" value={String(data.me.units)} icon="cube-outline" tone="info" />
             <StatTile label="Discounts given" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.me.discount) : data.me.discount)} icon="tag" tone="warning" />
-            <StatTile label="Net collected" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.me.gross_sales) : data.me.gross_sales)} icon="cash" tone="success" />
+            <StatTile label="Net collected" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.me.net_collected ?? 0) : data.me.net_collected ?? 0)} icon="cash" tone="success" />
           </View>
 
           {data.by_user && (
@@ -59,7 +59,7 @@ export function DayCloseView({ onBack }: { onBack?: () => void }) {
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.staffName}>{u.user_name}</Text>
-                      <Text style={styles.staffMeta}>{u.transactions} sale(s) · {u.units} unit(s)</Text>
+                      <Text style={styles.staffMeta}>{u.transactions} sale(s) · {u.units} unit(s) · net collected {money(fakeFinanceDisplay ? fakeDisplayAmount(u.net_collected ?? 0) : u.net_collected ?? 0)}</Text>
                     </View>
                     <Text style={styles.staffTotal}>{money(fakeFinanceDisplay ? fakeDisplayAmount(u.gross_sales) : u.gross_sales)}</Text>
                   </View>
