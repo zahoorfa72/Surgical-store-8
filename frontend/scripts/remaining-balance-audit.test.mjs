@@ -1,15 +1,18 @@
 // Guard tests for the Remaining Balance (Overview) audit.
 // Run: node --test frontend/scripts/remaining-balance-audit.test.mjs [repo-root]
 //
-// Current formula (definition NOT changed here; user to confirm):
+// Current formula (user, 2026-12-15: "Operating cut from only gross
+// profit only" — operating expenses reduce Gross Profit to Net Profit,
+// NOT Remaining Balance):
 //   Remaining = Net sales - Gross profit - supplier payments
-//             - operating expenses - COGS expenses + supplier refunds
+//             - COGS expenses + supplier refunds
 //             + opening purchase budget (dated entries in period)
 //             + monthly expenses budget (in full, every period)
 //             + admin-selected remaining_balance_adjustment
 // Worked example used below: revenue 2000, gross profit 1000, supplier
-// payments 300, operating 100, COGS 200, supplier refunds 20, opening 30,
-// monthly 10, adjustment -5  =>  Remaining Rs455.
+// payments 300, operating 100 (NOT deducted here), COGS 200, supplier
+// refunds 20, opening 30, monthly 10, adjustment -5  =>  Remaining Rs555
+// (was Rs455 when operating was also cut from Remaining Balance).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -22,23 +25,29 @@ const rm = await import(pathToFileURL(join(root, "frontend/src/utils/report-math
 
 const EXAMPLE = {
   revenue: 2000, grossProfit: 1000, supplierPayments: 300,
-  operatingExpenses: 100, cogsExpenses: 200, supplierRefunds: 20,
+  cogsExpenses: 200, supplierRefunds: 20,
   openingBudget: 30, monthlyBudget: 10, remainingBalanceAdjustment: -5,
 };
 
-test("formula arithmetic: worked example is Rs455", () => {
-  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 455);
+test("formula arithmetic: worked example is Rs555, operating not deducted", () => {
+  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 555);
+  // Net Profit still cuts operating from Gross Profit: 1000-100-50=850.
+  assert.equal(rm.netProfitFromGross({
+    grossProfit: 1000, operatingExpenses: 100, personalExpenses: 50,
+  }), 850);
 });
 
-// 1. Drilldown must add up. The balance detail modal omitted the operating
-// expenses row: its rows summed to 455 + 100 = Rs555 against a Rs455
-// headline. The Overview period card omitted gross profit, both budgets
-// and the adjustment: its rows summed to 2000-300-100-200+20 = Rs1,420.
+// 1. Drilldown must add up. Operating expenses are NOT a Remaining
+// Balance component (cut from Gross Profit only), so neither the balance
+// modal nor the period card may show an operating row in the Remaining
+// Balance statement — it would make rows sum Rs100 under the headline.
 test("Overview statement rows include every formula component", () => {
   const index = read("frontend/app/(tabs)/index.tsx");
-  const modal = index.slice(index.indexOf('financeDetailsOpen === "balance"'));
-  assert.match(modal, /label="Operating expenses"/,
-    "balance modal must show operating expenses (rows were Rs100 over headline)");
+  const modalStart = index.indexOf("Remaining balance —");
+  const modal = index.slice(modalStart,
+    index.indexOf("Sales and supplier cash movements", modalStart));
+  assert.doesNotMatch(modal, /label="Operating expenses"/,
+    "balance modal must not deduct operating expenses again");
   assert.match(modal, /label="Gross profit"/);
   assert.match(modal, /label="COGS expenses"/);
   assert.match(modal, /label="Supplier payments"/);
@@ -47,10 +56,12 @@ test("Overview statement rows include every formula component", () => {
   assert.match(modal, /label="Monthly expenses budget"/);
   // Modal rows come from the same canonical report as the headline, not a
   // second local recomputation that can drift from it.
-  assert.match(index, /balanceSelectedReport\?\.operating_expenses/);
   assert.match(index, /balanceSelectedReport\?\.opening_purchase_budget/);
 
-  const card = index.slice(index.indexOf("Remaining balance (cash)"));
+  const cardStart = index.indexOf("Remaining balance (cash)");
+  const card = index.slice(cardStart, index.indexOf("Cash & payments", cardStart));
+  assert.doesNotMatch(card, /label="Operating expenses"/,
+    "period card must not deduct operating expenses again");
   assert.match(card, /label="Gross profit"/,
     "period card must show gross profit (rows were Rs965 over headline)");
   assert.match(card, /label="Opening purchase budget"/);

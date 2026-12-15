@@ -53,7 +53,9 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["gross_profit"], 32.00)
         self.assertEqual(result["total_expenses"], 10.00)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 57.00)
+        # Operating Rs3 cut from Gross Profit only, not Remaining Balance:
+        # 80 - 32 - 10 - 5 + 3 + 20 + 4 = 60 (was 57).
+        self.assertEqual(result["remaining_balance"], 60.00)
         self.assertEqual(result["customer_receipts"], 25.00)
         self.assertEqual(result["customer_refunds"], 4.00)
 
@@ -66,7 +68,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], 0)
         self.assertEqual(result["remaining_balance_adjustment"], 0)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 33.00)
+        self.assertEqual(result["remaining_balance"], 36.00)  # +Rs3 operating no longer cut here
 
     def test_each_selected_destination_is_isolated(self):
         adjustments = [
@@ -80,7 +82,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], 10.25)
         self.assertEqual(result["remaining_balance_adjustment"], 0.25)
         self.assertEqual(result["net_profit"], 37.25)
-        self.assertEqual(result["remaining_balance"], 33.25)
+        self.assertEqual(result["remaining_balance"], 36.25)
 
     def test_lost_product_transfer_moves_same_amount_from_net_profit_to_remaining_balance(self):
         adjustments = [{
@@ -92,7 +94,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], -12.34)
         self.assertEqual(result["remaining_balance_adjustment"], 12.34)
         self.assertEqual(result["net_profit"], 14.66)
-        self.assertEqual(result["remaining_balance"], 45.34)
+        self.assertEqual(result["remaining_balance"], 48.34)
 
     def test_soft_deleted_transfer_is_ignored_even_if_present_in_a_stale_cache(self):
         deleted_transfer = {
@@ -166,7 +168,7 @@ class FinanceMathTests(unittest.TestCase):
         result = calculate_finance_totals(self.sales, self.returns, self.expenses, self.payments, adjustments)
         self.assertEqual(result["gross_profit"], 32.00)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 33.00)
+        self.assertEqual(result["remaining_balance"], 36.00)  # +Rs3 operating no longer cut here
 
 
 class MoneyRoundingTests(unittest.TestCase):
@@ -304,8 +306,9 @@ class MoneyAuditRound2Tests(unittest.TestCase):
         # Remaining Balance audit: a deleted Rs1,000 sale (profit 400),
         # deleted Rs100 operating expense and deleted Rs50 supplier payment
         # in a stale cache must not move the balance. Live: revenue 2000,
-        # gross 1000, supplier payments 300, operating 100, COGS 200,
-        # refunds 20, budgets 30+10, adjustment -5 => Rs455.
+        # gross 1000, supplier payments 300, operating 100 (cut from Gross
+        # Profit only, not here), COGS 200, refunds 20, budgets 30+10,
+        # adjustment -5 => Rs555 (was Rs455 before 2026-12-15 rule).
         result = calculate_finance_totals(
             sales=[{"subtotal": 2000, "total": 2000, "cogs": 1000, "profit": 1000},
                    {"subtotal": 1000, "total": 1000, "cogs": 600, "profit": 400,
@@ -327,7 +330,9 @@ class MoneyAuditRound2Tests(unittest.TestCase):
             monthly_expenses_budget=10,
         )
         self.assertEqual(result["revenue"], 2000)
-        self.assertEqual(result["remaining_balance"], 455)
+        self.assertEqual(result["remaining_balance"], 555)
+        # Net Profit still cuts operating: 1000 - 100 - 0 personal = 900.
+        self.assertEqual(result["net_profit"], 900)
 
     def test_generic_adjustment_explicitly_routed_counts(self):
         # A generic-type adjustment explicitly routed to Remaining Balance

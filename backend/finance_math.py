@@ -100,12 +100,13 @@ def calculate_finance_totals(
         gross_profit - operating_expenses - personal_expenses + net_profit_adjustment
     )
 
-    # Store formula:
-    # Net Sales - Gross Profit - Supplier Payments - Operating Expenses
-    # - COGS Expenses + Supplier Refunds + both budget amounts.
-    # Keep the two expense buckets in this formula exactly once.
+    # Store formula (user, 2026-12-15: "Operating cut from only gross
+    # profit only"): operating expenses reduce Gross Profit to Net Profit
+    # above and are NOT deducted again here.
+    # Net Sales - Gross Profit - Supplier Payments - COGS Expenses
+    # + Supplier Refunds + both budget amounts.
     remaining_balance = money_round(
-        revenue - gross_profit - supplier_payments - operating_expenses - cogs_expenses
+        revenue - gross_profit - supplier_payments - cogs_expenses
         + supplier_refunds
         + float(opening_purchase_budget or 0.0)
         + float(monthly_expenses_budget or 0.0)
