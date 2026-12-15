@@ -225,6 +225,8 @@ export type ReportSummary = {
   customer_refunds?: number;
   net_profit_adjustment?: number;
   remaining_balance_adjustment?: number;
+  opening_purchase_budget?: number;
+  monthly_expenses_budget?: number;
   net_profit: number;
   remaining_balance: number;
   units_sold: number;

@@ -81,10 +81,10 @@ test("purchase unit cost cannot be negative", () => {
 });
 
 // --- History count visible on product detail ----------------------------------
-// N/S 1000ml screenshot: bought 127; history = 127 - sold + returns - supplier
-// returns, shown next to current stock 38 with the difference flagged.
+// N/S 1000ml screenshot: bought 127; history includes adjustments/transfers
+// (2026-12-15: 127 - 108 + 16 adjustment = 35 = stock, no false difference).
 test("product detail shows manual history count and difference", () => {
-  assert.match(products, /const historyQty = boughtQty - soldQty \+ customerReturnQty - supplierReturnQty;/);
+  assert.match(products, /const historyQty = historyCount\(\{ bought: boughtQty/);
   assert.match(products, /History count: bought/);
   assert.match(products, /stockDifference/);
 });

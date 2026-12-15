@@ -2,8 +2,38 @@
 
 The client passes JavaScript Date.getTimezoneOffset() (UTC minus local time).
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
+
+
+def local_business_date(
+    business_date: Optional[str],
+    created_at: Optional[str],
+    tz_offset_minutes: int = 0,
+) -> Optional[date]:
+    """Calendar day a dated ledger row belongs to, in the user's timezone.
+
+    An explicit YYYY-MM-DD business date wins. Without one, the creation
+    instant is converted to local time first: 2026-12-14T20:00Z is
+    2026-12-15 in Karachi (offset -300), so slicing the UTC timestamp
+    would file the row a day early and disagree with the offline report.
+    """
+    raw = str(business_date or "").strip()[:10]
+    if raw:
+        try:
+            return datetime.strptime(raw, "%Y-%m-%d").date()
+        except ValueError:
+            pass
+    if not created_at:
+        return None
+    try:
+        created = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    local = created.astimezone(timezone.utc) - timedelta(minutes=tz_offset_minutes)
+    return local.date()
 
 
 def range_start(
