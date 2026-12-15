@@ -46,13 +46,14 @@ def calculate_finance_totals(
     opening_purchase_budget: float = 0.0,
     monthly_expenses_budget: float = 0.0,
 ) -> dict[str, float]:
-    sales = list(sales)
-    returns = list(returns)
-    expenses = list(expenses)
-    payments = list(payments)
-    # A reversed inventory adjustment is a tombstone, not an active finance
-    # ledger entry. Filter here defensively so stale caches/callers cannot
-    # reapply a transfer after its stock transaction has been undone.
+    # Deleted rows are tombstones, not finance entries. Filter every
+    # collection here defensively so a stale cache/caller cannot resurrect
+    # a deleted sale, return, expense, payment or reversed adjustment
+    # (e.g. a deleted Rs1,000 sale must not add Rs1,000 to Net Sales).
+    sales = [row for row in sales if row.get("deleted") is not True]
+    returns = [row for row in returns if row.get("deleted") is not True]
+    expenses = [row for row in expenses if row.get("deleted") is not True]
+    payments = [row for row in payments if row.get("deleted") is not True]
     stock_adjustments = [row for row in stock_adjustments if row.get("deleted") is not True]
 
     gross_revenue = money_round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales))

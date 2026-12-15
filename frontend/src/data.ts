@@ -88,7 +88,10 @@ function startOfRange(range: string): Date | null {
 }
 
 function inRange(iso: string | undefined, range: string): boolean {
-  if (!iso) return true;
+  // A dateless row belongs to all-time only. Counting it in every period
+  // offline (old behaviour) disagreed with the backend, which excludes
+  // rows with no date from day/week/month/year reports.
+  if (!iso) return range === "all";
   const start = startOfRange(range);
   if (!start) return true;
   const end = new Date(start);
@@ -179,7 +182,10 @@ function localReport(range: string): ReportSummary {
   const yearEnd = yearStart ? new Date(yearStart.getFullYear() + 1, 0, 1) : null;
   const matchesDate = (iso?: string) => {
     if (!iso) return false;
-    const d = new Date(iso);
+    // Date-only values (opening-budget / adjustment entries) are local
+    // calendar days; new Date("2026-12-15") is UTC midnight and shifts
+    // the entry a day in negative-offset timezones.
+    const d = new Date(/^\d{4}-\d{2}-\d{2}$/.test(iso) ? iso + "T00:00:00" : iso);
     if (exactStart) return d >= exactStart && d < exactEnd!;
     if (fromStart && toEnd) return d >= fromStart && d < toEnd;
     if (fromStart) return d >= fromStart;
@@ -189,23 +195,24 @@ function localReport(range: string): ReportSummary {
     return inRange(iso, range);
   };
   const customPeriod = !!(exactStart || fromStart || toEnd || (monthStart && monthEnd) || (yearStart && yearEnd));
-  const filterRows = <T extends { created_at?: string }>(rows: T[]) => customPeriod ? rows.filter(r => matchesDate(r.created_at)) : rows.filter(r => inRange(r.created_at, range));
-  const saleRows = queryClient.getQueryData<Sale[]>(qk.sales) ?? [];
+  const active = <T extends { deleted?: boolean }>(rows: T[]) => rows.filter(r => (r as any).deleted !== true);
+  const filterRows = <T extends { created_at?: string }>(rows: T[]) => active(rows).filter(r => customPeriod ? matchesDate(r.created_at) : inRange(r.created_at, range));
+  const saleRows = active(queryClient.getQueryData<Sale[]>(qk.sales) ?? []);
   const sales = customPeriod
-    ? saleRows.filter((sale) => matchesDate(sale.transaction_date ?? sale.created_at))
-    : saleRows.filter((sale) => inRange(sale.transaction_date ?? sale.created_at, range));
-  const purchaseRows = queryClient.getQueryData<Purchase[]>(qk.purchases) ?? [];
+    ? saleRows.filter((sale) => matchesDate(sale.transaction_date || sale.created_at))
+    : saleRows.filter((sale) => inRange(sale.transaction_date || sale.created_at, range));
+  const purchaseRows = active(queryClient.getQueryData<Purchase[]>(qk.purchases) ?? []);
   const purchases = customPeriod
-    ? purchaseRows.filter((purchase) => matchesDate(purchase.transaction_date ?? purchase.created_at))
-    : purchaseRows.filter((purchase) => inRange(purchase.transaction_date ?? purchase.created_at, range));
+    ? purchaseRows.filter((purchase) => matchesDate(purchase.transaction_date || purchase.created_at))
+    : purchaseRows.filter((purchase) => inRange(purchase.transaction_date || purchase.created_at, range));
   const returns = filterRows(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? []);
   const purchaseReturns = filterRows(queryClient.getQueryData<any[]>(qk.purchaseReturns) ?? []);
-  const expenseRows = queryClient.getQueryData<Expense[]>(qk.expenses(undefined)) ?? [];
+  const expenseRows = active(queryClient.getQueryData<Expense[]>(qk.expenses(undefined)) ?? []);
   const expenses = customPeriod
-    ? expenseRows.filter((expense) => matchesDate(expense.transaction_date ?? expense.created_at))
-    : expenseRows.filter((expense) => inRange(expense.transaction_date ?? expense.created_at, range));
+    ? expenseRows.filter((expense) => matchesDate(expense.transaction_date || expense.created_at))
+    : expenseRows.filter((expense) => inRange(expense.transaction_date || expense.created_at, range));
   const payments = filterRows(queryClient.getQueryData<Payment[]>(qk.payments()) ?? []);
-  const products = queryClient.getQueryData<Product[]>(qk.products) ?? [];
+  const products = active(queryClient.getQueryData<Product[]>(qk.products) ?? []);
   const budget = queryClient.getQueryData<Budget>(qk.budget) ?? { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 };
   const openingBudgetForRange = (budget.opening_transactions ?? []).filter((row) => {
     if (customPeriod) return matchesDate(row.date);
@@ -294,6 +301,10 @@ function localReport(range: string): ReportSummary {
     total_expenses: roundMoneyHalfUp(cogsExpenses + operating + personal + lostProductsNetProfitDeduction),
     supplier_payments: roundMoneyHalfUp(supplierPayments), customer_receipts: roundMoneyHalfUp(customerReceipts),
     supplier_refunds: roundMoneyHalfUp(supplierRefunds), customer_refunds: roundMoneyHalfUp(customerRefunds),
+    // Budget components of Remaining Balance, returned like the backend so
+    // the Overview statement rows add up to the headline offline too.
+    opening_purchase_budget: roundMoneyHalfUp(openingBudgetForRange),
+    monthly_expenses_budget: roundMoneyHalfUp(Number(budget.monthly_amount ?? 0)),
     net_profit_adjustment: netProfitAdjustment,
     remaining_balance_adjustment: remainingBalanceAdjustment,
     // Expense buckets mirror backend/finance_math.py exactly (online =

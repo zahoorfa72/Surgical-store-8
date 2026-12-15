@@ -173,6 +173,6 @@ test("payment history date filter uses local date, not UTC slice", () => {
 
 test("online report summary fetches lost adjustments (no NameError)", () => {
   const server = read("backend/server.py");
-  const assignments = server.match(/all_lost_adjustments = await db\.inventory_adjustments\.find/g) ?? [];
+  const assignments = server.match(/all_(lost_)?adjustments = await db\.inventory_adjustments\.find/g) ?? [];
   assert.ok(assignments.length >= 2, `expected report_summary + inventory-usage fetches, got ${assignments.length}`);
 });

@@ -39,9 +39,9 @@ from pydantic import BaseModel, EmailStr, Field
 from starlette.middleware.cors import CORSMiddleware
 
 try:
-    from .report_dates import range_start, range_end
+    from .report_dates import local_business_date, range_start, range_end
 except ImportError:
-    from report_dates import range_start, range_end
+    from report_dates import local_business_date, range_start, range_end
 
 try:
     from .finance_math import (
@@ -262,6 +262,12 @@ def _store_today() -> str:
     return datetime.now(STORE_TZ).date().isoformat()
 
 
+def _adjustment_date_str(row: dict) -> str:
+    """Business date of a stock adjustment as YYYY-MM-DD (store-local)."""
+    found = local_business_date(row.get("date"), row.get("created_at"), -300)
+    return found.isoformat() if found else _store_today()
+
+
 def normalize_transaction_date(value: Optional[str], fallback: Optional[str] = None) -> str:
     """Return a validated YYYY-MM-DD business date without changing the record timestamp."""
     raw = str(value or fallback or now_iso()).strip()[:10]
@@ -314,6 +320,9 @@ def transaction_date_query(start: Optional[datetime], end: Optional[datetime], t
         "$or": [
             {"transaction_date": business_range},
             {"transaction_date": {"$exists": False}, "created_at": recorded_range},
+            # Legacy rows can carry ""/null instead of no field; they were
+            # excluded from every period online but counted offline.
+            {"transaction_date": {"$in": [None, ""]}, "created_at": recorded_range},
         ]
     }
 
@@ -1553,7 +1562,7 @@ async def list_inventory_adjustments(_: Staff):
     return [{
         "id": oid(row["_id"]), "product_id": row.get("product_id", ""), "product_name": row.get("product_name", ""), "delta": row.get("delta", 0),
         "reason": row.get("reason", ""), "adjustment_type": row.get("adjustment_type", "adjustment"),
-        "date": row.get("date") or row.get("created_at", "")[:10], "loss_cost": row.get("loss_cost", 0),
+        "date": _adjustment_date_str(row), "loss_cost": row.get("loss_cost", 0),
         "cost_layers_used": row.get("cost_layers_used", []),
         "net_profit_adjustment": row.get("net_profit_adjustment", 0),
         "remaining_balance_adjustment": row.get("remaining_balance_adjustment", 0),
@@ -1612,7 +1621,7 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
     )
     row = {
         "product_id": body.product_id, "product_name": product.get("name", ""), "delta": delta, "reason": body.reason.strip(),
-        "adjustment_type": body.adjustment_type, "date": body.date or ts[:10],
+        "adjustment_type": body.adjustment_type, "date": body.date or _store_today(),
         "loss_cost": round(loss_cost, 2),
         "cost_layers_used": cost_layers_used,
         # None and inventory-only are strictly stock valuation/quantity changes.
@@ -4446,10 +4455,11 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
     purchase_returns = await db.purchase_returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
     products = await db.products.find({"deleted": {"$ne": True}}).to_list(None)
-    # Was only loaded in report_inventory_usage: using it below raised
-    # NameError, 500ing the whole summary (frontend silently fell back to
-    # the local report, hiding the crash and any online/offline divergence).
-    all_lost_adjustments = await db.inventory_adjustments.find({"adjustment_type": {"$in": ["lost_product", "profit_product"]}, "deleted": {"$ne": True}}).to_list(None)
+    # Every adjustment type: finance effect comes only from the explicit
+    # accounting_target (finance_math), matching the offline report. Loading
+    # only lost/profit types silently dropped a generic adjustment routed
+    # to Remaining Balance online while offline counted it.
+    all_adjustments = await db.inventory_adjustments.find({"deleted": {"$ne": True}}).to_list(None)
 
     # Gross Revenue is before invoice discounts (subtotal); Revenue is the
     # actual billed sale total after invoice discounts and before returns.
@@ -4529,13 +4539,11 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             opening_period_end = opening_period_start.replace(year=opening_period_start.year + 1)
     lost_products_cost = 0.0
     profit_products_value = 0.0
-    for loss_row in all_lost_adjustments:
-        loss_date = str(loss_row.get("date") or loss_row.get("created_at", "")[:10])[:10]
-        if len(loss_date) != 10:
+    for loss_row in all_adjustments:
+        if loss_row.get("adjustment_type") not in ("lost_product", "profit_product"):
             continue
-        try:
-            entry_date = datetime.strptime(loss_date, "%Y-%m-%d").date()
-        except ValueError:
+        entry_date = local_business_date(loss_row.get("date"), loss_row.get("created_at"), tz_offset_minutes)
+        if entry_date is None:
             continue
         if opening_period_start is not None and entry_date < opening_period_start:
             continue
@@ -4547,9 +4555,15 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             lost_products_cost += max(0.0, float(loss_row.get("loss_cost", 0) or 0))
     lost_products_cost = money_round(lost_products_cost)
     profit_products_value = money_round(profit_products_value)
-    adjustments_in_period = [row for row in all_lost_adjustments
-        if (not opening_period_start or str(row.get("date") or row.get("created_at", "")[:10])[:10] >= opening_period_start.isoformat())
-        and (not opening_period_end or str(row.get("date") or row.get("created_at", "")[:10])[:10] < opening_period_end.isoformat())]
+    def _adjustment_in_period(row: dict) -> bool:
+        entry = local_business_date(row.get("date"), row.get("created_at"), tz_offset_minutes)
+        if entry is None:
+            # No usable date: all-time only, like other dateless rows.
+            return opening_period_start is None and opening_period_end is None
+        return ((opening_period_start is None or entry >= opening_period_start)
+                and (opening_period_end is None or entry < opening_period_end))
+
+    adjustments_in_period = [row for row in all_adjustments if _adjustment_in_period(row)]
 
     # Stock-only adjustments (accounting_target="none" or "inventory_only")
     # change quantities and FIFO inventory valuation, but do not affect P&L
@@ -4574,7 +4588,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         return {
             "product_id": product_id,
             "product_name": product_name,
-            "date": str(row.get("date") or row.get("created_at", "")[:10])[:10],
+            "date": _adjustment_date_str(row),
             "quantity": abs(float(row.get("delta", 0) or 0)),
             "reason": row.get("reason", ""),
             "purchase_cost": amount,
@@ -5081,7 +5095,6 @@ async def _net_profit_lifetime() -> float:
     returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
     expenses = await db.expenses.find({"deleted": {"$ne": True}}).to_list(None)
     stock_adjustments = await db.inventory_adjustments.find({
-        "adjustment_type": {"$in": ["lost_product", "profit_product"]},
         "deleted": {"$ne": True},
     }).to_list(None)
     totals = calculate_finance_totals(

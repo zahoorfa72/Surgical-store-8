@@ -16,6 +16,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { useAdjustmentHistory, useTransferHistory, adjustmentTotalFor, transferNetFor, historyCount, adjustmentLabel } from "@/src/stock-adjustments";
 
 const formatDetailDate = (value: string) => new Date(value).toLocaleString();
 
@@ -56,6 +57,8 @@ export default function Products() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [detailsProduct, setDetailsProduct] = useState<Product | null>(null);
   const { data: stockMovements = [] } = useStockMovements(detailsProduct?.id);
+  const { data: adjustmentHistory = [] } = useAdjustmentHistory();
+  const { data: transferHistory = [] } = useTransferHistory();
 
   useFocusEffect(
     useCallback(() => {
@@ -649,17 +652,25 @@ export default function Products() {
               if (!p) return null;
               const productPurchases = purchases.flatMap((purchase) => purchase.items.filter((line) => line.product_id === p.id).map((line) => ({ purchase, line })));
               const productSales = sales.flatMap((sale) => sale.items.filter((line) => line.product_id === p.id).map((line, index) => ({ sale, line, index })));
-              // Manual history count, exactly as counted by hand from the
-              // lists below: bought - sold + customer returns - supplier
-              // returns. Shown next to current stock so any drift between
-              // the stored quantity and the recorded history is visible
-              // instead of silently wrong. Adjustments/transfers/lost are
-              // separate movements (listed below) and are not in this count.
+              // Manual history count from ALL recorded movements:
+              // bought - sold + customer returns - supplier returns
+              // + adjustments (signed; lost -, added +) + transfers net.
+              // Previously adjustments/transfers/lost were left out, so an
+              // adjusted product showed a false red difference (N/S:
+              // 127 - 108 = 19 vs stock 35, Difference +16).
               const boughtQty = productPurchases.reduce((sum, { line }) => sum + Number(line.quantity ?? 0), 0);
               const soldQty = productSales.reduce((sum, { line }) => sum + Number(line.quantity ?? 0), 0);
               const customerReturnQty = returns.flatMap((row: any) => (row.items ?? []).filter((line: any) => line.product_id === p.id)).reduce((sum: number, line: any) => sum + Number(line.quantity ?? 0), 0);
               const supplierReturnQty = purchaseReturns.flatMap((row: any) => (row.items ?? []).filter((line: any) => line.product_id === p.id)).reduce((sum: number, line: any) => sum + Number(line.quantity ?? 0), 0);
-              const historyQty = boughtQty - soldQty + customerReturnQty - supplierReturnQty;
+              const productAdjustments = adjustmentHistory.filter((row) => row.product_id === p.id);
+              const adjustmentQty = adjustmentTotalFor(adjustmentHistory, p.id);
+              const productTransfers = transferHistory.filter((row) => row.from_product_id === p.id || row.to_product_id === p.id);
+              const transferQty = transferNetFor(transferHistory, p.id);
+              const historyQty = historyCount({ bought: boughtQty, sold: soldQty, customerReturns: customerReturnQty, supplierReturns: supplierReturnQty, adjustments: adjustmentQty, transfersNet: transferQty });
+              const salesProfit = productSales.reduce((sum, { line }) => sum + (Number(line.unit_price ?? 0) - Number(line.purchase_price ?? 0)) * Number(line.quantity ?? 0), 0);
+              const lostQty = productAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Math.abs(Number(row.delta ?? 0)), 0);
+              const lostValue = productAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Number(row.loss_cost ?? 0), 0);
+              const addedQty = productAdjustments.filter((row) => Number(row.delta ?? 0) > 0).reduce((sum, row) => sum + Number(row.delta ?? 0), 0);
               const stockDifference = Number(p.quantity ?? 0) - historyQty;
               return (
                 <View style={{ gap: 12 }}>
@@ -667,9 +678,9 @@ export default function Products() {
                     <Text style={styles.detailTitle}>Current stock</Text>
                     <Text style={styles.detailBig}>{Number(p.quantity ?? 0)} units</Text>
                     <Text style={styles.meta}>Sale price {money(p.sale_price)} · Latest buy {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(p.cost_layers?.[p.cost_layers.length - 1]?.unit_cost ?? p.purchase_price ?? 0)) : Number(p.cost_layers?.[p.cost_layers.length - 1]?.unit_cost ?? p.purchase_price ?? 0))}</Text>
-                    <Text style={styles.meta}>History count: bought {boughtQty} − sold {soldQty} + customer returns {customerReturnQty} − supplier returns {supplierReturnQty} = {historyQty} units</Text>
+                    <Text style={styles.meta}>History count: bought {boughtQty} − sold {soldQty} + customer returns {customerReturnQty} − supplier returns {supplierReturnQty} + adjustments {adjustmentQty} + transfers {transferQty} = {historyQty} units</Text>
                     {Math.abs(stockDifference) > 1e-9 && (
-                      <Text style={[styles.meta, { color: colors.error }]}>Difference {stockDifference > 0 ? "+" : ""}{stockDifference} vs history count. Check adjustments, transfers and lost stock below; if none explain it, stock has drifted — do not edit history, report this product.</Text>
+                      <Text style={[styles.meta, { color: colors.error }]}>Difference {stockDifference > 0 ? "+" : ""}{stockDifference} vs history count. Adjustments, lost/added and transfers below are already counted; if nothing explains it, stock has drifted — do not edit history, report this product.</Text>
                     )}
                   </Card>
                   <Card>
@@ -714,6 +725,51 @@ export default function Products() {
                       </View>;
                     })}
                   </Card>
+                  <Card>
+                    <Text style={styles.detailTitle}>Adjustment, lost &amp; added history ({productAdjustments.length})</Text>
+                    {productAdjustments.length === 0 && <Text style={styles.meta}>No adjustment, lost or added-product entries recorded for this product.</Text>}
+                    {productAdjustments.map((row) => (
+                      <View key={String(row.client_id || row.id)} style={styles.detailRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.detailName}>{adjustmentLabel(row)}{row.pending ? " · pending sync" : ""}</Text>
+                          <Text style={styles.meta}>{row.date || (row.created_at ? formatDetailDate(row.created_at) : "")}{row.reason ? ` · ${row.reason}` : ""}</Text>
+                          {row.adjustment_type === "lost_product" && <Text style={styles.meta}>Loss value {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(row.loss_cost ?? 0)) : Number(row.loss_cost ?? 0))}</Text>}
+                          {row.adjustment_type === "profit_product" && <Text style={styles.meta}>Added stock value {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(row.profit_value ?? row.loss_cost ?? 0)) : Number(row.profit_value ?? row.loss_cost ?? 0))}</Text>}
+                        </View>
+                        <Text style={[styles.detailValue, { color: Number(row.delta ?? 0) >= 0 ? colors.success : colors.error }]}>
+                          {Number(row.delta ?? 0) > 0 ? "+" : ""}{Number(row.delta ?? 0)}
+                        </Text>
+                      </View>
+                    ))}
+                  </Card>
+                  <Card>
+                    <Text style={styles.detailTitle}>Transfer history ({productTransfers.length})</Text>
+                    {productTransfers.length === 0 && <Text style={styles.meta}>No stock transfers recorded for this product.</Text>}
+                    {productTransfers.map((row) => {
+                      const incoming = row.to_product_id === p.id;
+                      const otherId = incoming ? row.from_product_id : row.to_product_id;
+                      const otherName = (products ?? []).find((x) => x.id === otherId)?.name || "another product";
+                      return (
+                        <View key={String(row.client_id || row.id)} style={styles.detailRow}>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.detailName}>{incoming ? `Transfer in from ${otherName}` : `Transfer out to ${otherName}`}{row.pending ? " · pending sync" : ""}</Text>
+                            <Text style={styles.meta}>{row.created_at ? formatDetailDate(row.created_at) : ""}{row.reason ? ` · ${row.reason}` : ""}</Text>
+                          </View>
+                          <Text style={[styles.detailValue, { color: incoming ? colors.success : colors.error }]}>
+                            {incoming ? "+" : "-"}{Number(row.quantity ?? 0)}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </Card>
+                  {!grossHidden && (
+                    <Card>
+                      <Text style={styles.detailTitle}>Product profit history</Text>
+                      <Text style={styles.meta}>Profit from sales of this product (sell price − buy cost, per sale line below): {money(fakeFinanceDisplay ? fakeDisplayAmount(salesProfit) : salesProfit)}</Text>
+                      <Text style={styles.meta}>Lost/damaged: {lostQty} units · loss value {money(fakeFinanceDisplay ? fakeDisplayAmount(lostValue) : lostValue)}</Text>
+                      <Text style={styles.meta}>Added by adjustment/added-product: {addedQty} units</Text>
+                    </Card>
+                  )}
                   <Card>
                     <Text style={styles.detailTitle}>Stock movement history</Text>
                     {stockMovements.filter((movement) => movement.product_id === p.id).length === 0 && (

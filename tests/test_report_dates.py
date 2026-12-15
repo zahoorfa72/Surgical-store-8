@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "backend")))
-from report_dates import range_end, range_start
+from report_dates import local_business_date, range_end, range_start
 
 
 class ReportDateBoundaryTests(unittest.TestCase):
@@ -32,6 +32,19 @@ class ReportDateBoundaryTests(unittest.TestCase):
         end = range_end("month:2026-11", offset)
         self.assertEqual(start, datetime(2026, 10, 31, 19, 0, tzinfo=timezone.utc))
         self.assertEqual(end, datetime(2026, 11, 30, 19, 0, tzinfo=timezone.utc))
+
+    def test_local_business_date_uses_local_day_not_utc_slice(self):
+        # 2026-12-14T20:00Z is 2026-12-15 01:00 in Karachi (offset -300):
+        # a dateless adjustment belongs to Dec 15, not Dec 14.
+        self.assertEqual(
+            local_business_date(None, "2026-12-14T20:00:00+00:00", -300).isoformat(),
+            "2026-12-15")
+        # Explicit business date always wins.
+        self.assertEqual(
+            local_business_date("2026-12-10", "2026-12-14T20:00:00+00:00", -300).isoformat(),
+            "2026-12-10")
+        self.assertIsNone(local_business_date(None, None, -300))
+        self.assertIsNone(local_business_date("", "not-a-date", -300))
 
 
 if __name__ == "__main__":

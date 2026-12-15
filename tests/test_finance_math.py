@@ -300,6 +300,48 @@ class MoneyAuditRound2Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             price_lot_segments(lines, already_returned_qty=9, return_qty=2)
 
+    def test_deleted_rows_never_count_in_remaining_balance(self):
+        # Remaining Balance audit: a deleted Rs1,000 sale (profit 400),
+        # deleted Rs100 operating expense and deleted Rs50 supplier payment
+        # in a stale cache must not move the balance. Live: revenue 2000,
+        # gross 1000, supplier payments 300, operating 100, COGS 200,
+        # refunds 20, budgets 30+10, adjustment -5 => Rs455.
+        result = calculate_finance_totals(
+            sales=[{"subtotal": 2000, "total": 2000, "cogs": 1000, "profit": 1000},
+                   {"subtotal": 1000, "total": 1000, "cogs": 600, "profit": 400,
+                    "deleted": True}],
+            returns=[{"refund_total": 999, "refund_cogs": 1, "refund_profit": 1,
+                      "deleted": True}],
+            expenses=[{"bucket": "operating", "amount": 100},
+                      {"bucket": "cogs", "amount": 200},
+                      {"bucket": "operating", "amount": 100, "deleted": True}],
+            payments=[{"kind": "pay", "amount": 300},
+                      {"kind": "supplier_refund", "amount": 20},
+                      {"kind": "pay", "amount": 50, "deleted": True}],
+            stock_adjustments=[{
+                "adjustment_type": "adjustment",
+                "accounting_target": "remaining_balance",
+                "remaining_balance_adjustment": -5,
+            }],
+            opening_purchase_budget=30,
+            monthly_expenses_budget=10,
+        )
+        self.assertEqual(result["revenue"], 2000)
+        self.assertEqual(result["remaining_balance"], 455)
+
+    def test_generic_adjustment_explicitly_routed_counts(self):
+        # A generic-type adjustment explicitly routed to Remaining Balance
+        # counts (offline always did; online report used to drop it).
+        result = calculate_finance_totals(
+            sales=[], returns=[], expenses=[], payments=[],
+            stock_adjustments=[{
+                "adjustment_type": "adjustment",
+                "accounting_target": "remaining_balance",
+                "remaining_balance_adjustment": 500,
+            }],
+        )
+        self.assertEqual(result["remaining_balance"], 500)
+
     def test_net_refund_allocation_sums_exactly(self):
         self.assertEqual(allocate_net_refund([500, 500], 900), [450, 450])
         parts = allocate_net_refund([33.33, 33.33, 33.33], 90)

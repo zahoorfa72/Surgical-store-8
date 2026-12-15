@@ -1087,7 +1087,29 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
   } else if (entity === "budget") {
     if (method === "PUT") {
       const old = queryClient.getQueryData<any>(["budget"]) ?? {};
-      queryClient.setQueryData(["budget"], { ...old, monthly_amount: Number(body.monthly_amount ?? old.monthly_amount ?? 0), opening_amount: body.opening_amount != null ? Math.max(0, Number(body.opening_amount) || 0) : Number(old.opening_amount ?? 0), opening_transactions: old.opening_transactions ?? [], pending: true });
+      const transactions = [...(old.opening_transactions ?? [])];
+      if (body.opening_amount != null) {
+        // Mirror the server: an opening-budget edit is a dated ledger
+        // delta, and reports sum the ledger. Updating opening_amount
+        // alone left Remaining Balance unchanged offline until sync
+        // (Rs1,000 -> Rs1,500 must add +Rs500 today immediately).
+        const target = Math.max(0, Number(body.opening_amount) || 0);
+        const current = transactions.reduce((sum: number, row: any) => sum + Number(row.amount ?? 0), 0);
+        const delta = Math.round((target - current) * 100) / 100;
+        if (Math.abs(delta) >= 0.005) {
+          const nowDate = new Date();
+          const today = nowDate.getFullYear() + "-" + String(nowDate.getMonth() + 1).padStart(2, "0") + "-" + String(nowDate.getDate()).padStart(2, "0");
+          transactions.unshift({
+            id: "local-opening-budget-" + Date.now(),
+            amount: delta,
+            date: today,
+            note: "Opening budget adjustment",
+            created_at: nowDate.toISOString(),
+            pending: true,
+          });
+        }
+      }
+      queryClient.setQueryData(["budget"], { ...old, monthly_amount: Number(body.monthly_amount ?? old.monthly_amount ?? 0), opening_amount: body.opening_amount != null ? Math.max(0, Number(body.opening_amount) || 0) : Number(old.opening_amount ?? 0), opening_transactions: transactions, pending: true });
     }
   } else if (entity === "sales") {
     if (method === "POST") {
