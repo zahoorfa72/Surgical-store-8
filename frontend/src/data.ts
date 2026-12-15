@@ -308,12 +308,11 @@ function localReport(range: string): ReportSummary {
     net_profit_adjustment: netProfitAdjustment,
     remaining_balance_adjustment: remainingBalanceAdjustment,
     // Expense buckets mirror backend/finance_math.py exactly (online =
-    // offline): COGS expenses route to Remaining Balance only, operating
-    // reduces both Net Profit and Remaining Balance, personal Net Profit.
-    // Old offline code deducted COGS from Net Profit and omitted operating
-    // from Remaining Balance, so the same period disagreed online/offline.
+    // offline): COGS expenses route to Remaining Balance only; operating
+    // and personal reduce Net Profit only. Operating is cut from Gross
+    // Profit only (user, 2026-12-15), never from Remaining Balance.
     remaining_balance: remainingBalanceFromReport({
-      revenue, grossProfit, supplierPayments, operatingExpenses: operating,
+      revenue, grossProfit, supplierPayments,
       cogsExpenses, supplierRefunds, openingBudget: openingBudgetForRange,
       monthlyBudget: Number(budget.monthly_amount ?? 0),
       remainingBalanceAdjustment,

@@ -267,7 +267,6 @@ export default function Dashboard() {
     balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_cogs ?? 0), 0);
   const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + Number(s.profit ?? 0), 0) - balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_profit ?? 0), 0);
   const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
-  const balanceDayOperatingExpense = balanceDayExpenses.filter((e: any) => e.bucket === "operating").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
   const balanceSupplierPayments = balanceDayPayments.filter((p: any) => p.kind === "pay").reduce((n: number, p: any) => n + Number(p.amount ?? 0), 0);
   const balanceSupplierRefunds = balanceDayPayments.filter((p: any) => p.kind === "supplier_refund").reduce((n: number, p: any) => n + Number(p.amount ?? 0), 0);
   const monthlyExpensesBudget = Number(budget?.monthly_amount ?? 0);
@@ -275,8 +274,10 @@ export default function Dashboard() {
     .filter((entry: any) => inBalanceRange(entry.date))
     .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
   const balanceAllTime = Number(allTimeReport?.remaining_balance ?? 0);
+  // Operating expenses are cut from Gross Profit only (Net Profit), not
+  // from Remaining Balance (user, 2026-12-15).
   const balanceDayRemaining =
-    balanceDayRevenue - balanceDayGrossProfit - balanceDayCogsExpense - balanceDayOperatingExpense
+    balanceDayRevenue - balanceDayGrossProfit - balanceDayCogsExpense
     - balanceSupplierPayments + balanceSupplierRefunds
     + openingBudgetForBalanceRange + monthlyExpensesBudget;
   // Use the same canonical report calculation for a custom range. This includes
@@ -285,13 +286,12 @@ export default function Dashboard() {
   const balanceSelectedRemaining = Number(balanceSelectedReport?.remaining_balance ?? balanceDayRemaining);
   const balanceSelectedAdjustment = Number(balanceSelectedReport?.remaining_balance_adjustment ?? 0);
   // Statement rows come from the same canonical report as the headline so
-  // they always add up (local lists are only a loading fallback). The old
-  // modal omitted operating expenses, so its rows summed Rs100 over the
-  // headline in the audit example (Rs555 shown vs Rs455 balance).
+  // they always add up (local lists are only a loading fallback). No
+  // operating-expenses row: operating is cut from Gross Profit only, so
+  // showing it here would make rows sum under the headline.
   const balanceStatement = {
     revenue: Number(balanceSelectedReport?.revenue ?? balanceDayRevenue),
     grossProfit: Number(balanceSelectedReport?.gross_profit ?? balanceDayGrossProfit),
-    operatingExpenses: Number(balanceSelectedReport?.operating_expenses ?? balanceDayOperatingExpense),
     cogsExpenses: Number(balanceSelectedReport?.cogs_expenses ?? balanceDayCogsExpense),
     supplierPayments: Number(balanceSelectedReport?.supplier_payments ?? balanceSupplierPayments),
     supplierRefunds: Number(balanceSelectedReport?.supplier_refunds ?? balanceSupplierRefunds),
@@ -743,7 +743,6 @@ export default function Dashboard() {
                       <Text style={styles.detailHeader}>Remaining balance — {selectedBalanceFrom ? isoToDisplay(selectedBalanceFrom) : "All dates"}{selectedBalanceTo ? " to " + isoToDisplay(selectedBalanceTo) : " onward"}</Text>
                       <PLRow label="Sale / Net sales" value={money(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
                       {!grossHidden && <PLRow label="Gross profit" value={"- " + money(displayFinanceAmount(balanceStatement.grossProfit, fakeFinanceDisplay))} muted />}
-                      <PLRow label="Operating expenses" value={"- " + money(displayFinanceAmount(balanceStatement.operatingExpenses, fakeFinanceDisplay))} muted />
                       <PLRow label="COGS expenses" value={"- " + money(displayFinanceAmount(balanceStatement.cogsExpenses, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier payments" value={"- " + money(displayFinanceAmount(balanceStatement.supplierPayments, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier refunds" value={"+ " + money(displayFinanceAmount(balanceStatement.supplierRefunds, fakeFinanceDisplay))} muted />
@@ -756,7 +755,7 @@ export default function Dashboard() {
                         <Text style={styles.detailHeader}>All-time remaining balance</Text>
                         <Text style={styles.detailBig}>{money(displayFinanceAmount(balanceAllTime, fakeFinanceDisplay))}</Text>
                       </View>
-                      <Text style={styles.balanceHint}>{grossHidden ? "Remaining balance statement for the selected period." : "Net sales − Gross profit − supplier payments − operational expenses − COGS expenses + supplier refunds + opening purchase budget + monthly expenses budget ± admin-selected adjustment. Period figure only: it does not carry any earlier balance, and the monthly budget is added in full."}</Text>
+                      <Text style={styles.balanceHint}>{grossHidden ? "Remaining balance statement for the selected period." : "Net sales − Gross profit − supplier payments − COGS expenses + supplier refunds + opening purchase budget + monthly expenses budget ± admin-selected adjustment. Period figure only: it does not carry any earlier balance, and the monthly budget is added in full."}</Text>
                     </Card>
                     <Card>
                       <Text style={styles.detailHeader}>Sales and supplier cash movements</Text>
@@ -869,7 +868,6 @@ export default function Dashboard() {
             <PLRow label="Net sales" value={money(displayFinanceAmount(data.revenue, fakeFinanceDisplay))} />
             {!grossHidden && <PLRow label="Gross profit" value={"- " + money(displayFinanceAmount(data.gross_profit, fakeFinanceDisplay))} muted />}
             <PLRow label="Supplier payments (paid out)" value={"- " + money(displayFinanceAmount(data.supplier_payments, fakeFinanceDisplay))} muted />
-            <PLRow label="Operating expenses" value={"- " + money(displayFinanceAmount(data.operating_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Direct / purchase expenses" value={"- " + money(displayFinanceAmount(data.cogs_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Supplier refunds" value={"+ " + money(displayFinanceAmount(data.supplier_refunds ?? 0, fakeFinanceDisplay))} muted />
             <PLRow label="Opening purchase budget" value={"+ " + money(displayFinanceAmount(data.opening_purchase_budget ?? openingBudgetForOverviewPeriod, fakeFinanceDisplay))} muted />
@@ -882,7 +880,7 @@ export default function Dashboard() {
               bold
               tone={data.remaining_balance >= 0 ? "success" : "error"}
             />
-            <Text style={styles.balanceHint}>Selected period only — earlier balance is not carried in, and the monthly budget is added in full. Supplier payments reduce remaining balance; supplier refunds increase it. Personal expenses are not deducted.</Text>
+            <Text style={styles.balanceHint}>Selected period only — earlier balance is not carried in, and the monthly budget is added in full. Supplier payments reduce remaining balance; supplier refunds increase it. Operating expenses are cut from Gross Profit only, not deducted here; personal expenses are not deducted.</Text>
           </Card>
 
           {/* Cash & payments */}

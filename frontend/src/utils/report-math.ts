@@ -6,8 +6,10 @@
  *   Net Profit        = Gross Profit - operating - personal (+ adjustments)
  *                       COGS expenses do NOT reduce Net Profit.
  *   Remaining Balance = Net Sales - Gross Profit - supplier payments
- *                       - operating - COGS expenses + supplier refunds
+ *                       - COGS expenses + supplier refunds
  *                       + opening budget + monthly budget (+ adjustments)
+ *                       Operating expenses are cut from Gross Profit only
+ *                       (user, 2026-12-15), never from Remaining Balance.
  * No imports: guard tests load this file directly in Node.
  */
 
@@ -42,7 +44,6 @@ export function remainingBalanceFromReport(input: {
   revenue: number;
   grossProfit: number;
   supplierPayments: number;
-  operatingExpenses: number;
   cogsExpenses: number;
   supplierRefunds?: number;
   openingBudget?: number;
@@ -53,7 +54,6 @@ export function remainingBalanceFromReport(input: {
     Number(input.revenue ?? 0)
     - Number(input.grossProfit ?? 0)
     - Number(input.supplierPayments ?? 0)
-    - Number(input.operatingExpenses ?? 0)
     - Number(input.cogsExpenses ?? 0)
     + Number(input.supplierRefunds ?? 0)
     + Number(input.openingBudget ?? 0)
