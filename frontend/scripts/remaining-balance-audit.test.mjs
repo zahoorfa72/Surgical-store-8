@@ -1,18 +1,18 @@
 // Guard tests for the Remaining Balance (Overview) audit.
 // Run: node --test frontend/scripts/remaining-balance-audit.test.mjs [repo-root]
 //
-// Current formula (user, 2026-12-15: "Operating cut from only gross
-// profit only" — operating expenses reduce Gross Profit to Net Profit,
-// NOT Remaining Balance):
-//   Remaining = Net sales - Gross profit - supplier payments
-//             - COGS expenses + supplier refunds
-//             + opening purchase budget only (Settings, dated in period;
-//               monthly expense budget removed 2026-12-19)
-//             + admin-selected remaining_balance_adjustment
-// Worked example used below: revenue 2000, gross profit 1000, supplier
-// payments 300, operating 100 (NOT deducted here), COGS 200, supplier
-// refunds 20, opening 30, monthly 10 IGNORED, adjustment -5 => Rs545
-// (was Rs555 with monthly, Rs455 when operating was also cut).
+// Current formula (user 2026-12-20: "remaining balance must show income
+// balance from sells ... by selected date and how much income in and
+// out with date by date compression and monthly compression"):
+//   Closing Remaining = opening carry + income in - income out
+//   Income in = sales income (full net sales) + supplier refunds
+//             + opening budget entries in period + positive adjustment
+//   Income out = supplier payments + COGS expenses + negative adjustment
+// Gross Profit is NOT subtracted (old formula hid profit portion).
+// Operating still NOT deducted (user 2026-12-15, cuts Gross only).
+// Worked example: revenue 2000, gross 1000 ignored, supplier payments
+// 300, COGS 200, refunds 20, opening 30, monthly 10 IGNORED,
+// adjustment -5 => in 2050, out 505, movement Rs1,545.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -29,8 +29,8 @@ const EXAMPLE = {
   openingBudget: 30, monthlyBudget: 10, remainingBalanceAdjustment: -5,
 };
 
-test("formula arithmetic: worked example is Rs545, operating/monthly not counted", () => {
-  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 545);
+test("formula arithmetic: sales income in full, worked example Rs1545, operating/monthly not counted", () => {
+  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 1545);
   // Net Profit still cuts operating from Gross Profit: 1000-100-50=850.
   assert.equal(rm.netProfitFromGross({
     grossProfit: 1000, operatingExpenses: 100, personalExpenses: 50,
@@ -48,7 +48,9 @@ test("Overview statement rows include every formula component", () => {
     index.indexOf("Sales and supplier cash movements", modalStart));
   assert.doesNotMatch(modal, /label="Operating expenses"/,
     "balance modal must not deduct operating expenses again");
-  assert.match(modal, /label="Gross profit"/);
+  assert.match(modal, /Income in — Sales income/);
+  assert.match(modal, /Opening balance \(carried/);
+  assert.doesNotMatch(modal, /label="Gross profit"/);
   assert.match(modal, /label="COGS expenses"/);
   assert.match(modal, /label="Supplier payments"/);
   assert.match(modal, /label="Supplier refunds"/);
@@ -62,12 +64,12 @@ test("Overview statement rows include every formula component", () => {
   const card = index.slice(cardStart, index.indexOf("Cash & payments", cardStart));
   assert.doesNotMatch(card, /label="Operating expenses"/,
     "period card must not deduct operating expenses again");
-  // Pre-allocation Gross Profit: partner allocation cuts headline Gross
-  // but must not inflate Remaining Balance, so this row shows the
-  // before-allocation figure and rows still add to the headline.
-  assert.match(card, /Gross profit before partner allocation/,
-    "period card must show pre-allocation gross profit (rows were Rs965 over headline)");
-  assert.match(card, /grossProfitBeforeAllocation/);
+  assert.match(card, /Opening balance \(carried forward\)/);
+  assert.match(card, /Income in — Sales income/);
+  assert.match(card, /Total income in/);
+  assert.match(card, /Total income out/);
+  assert.match(card, /Date-by-date comparison/);
+  assert.match(card, /Monthly comparison/);
   assert.match(card, /label="Opening purchase budget"/);
   assert.doesNotMatch(card, /label="Monthly expenses budget"/, "monthly budget removed 2026-12-19");
   assert.match(card, /remaining_balance_adjustment/);
@@ -194,12 +196,15 @@ test("balance movements list only Remaining Balance movements", () => {
 
 // 13. Dateless opening-budget entry Rs5,000 counted offline all-time,
 // never online. Valid date required both sides; deleted rows excluded.
-test("opening budget entries need a valid date and are not deleted", () => {
+test("opening budget entries: deleted excluded, dateless counts all-time/carry not vanish", () => {
   const data = read("frontend/src/data.ts");
-  assert.match(data, /opening_transactions \?\? \[\]\)\.filter\(\(row\) => \{\s*if \(\(row as any\)\.deleted === true\) return false;/);
-  assert.match(data, /if \(!\/\^\\d\{4\}-\\d\{2\}-\\d\{2\}\$\/\.test\(String\(row\.date \?\? ""\)\)\) return false;/);
+  // One-count permanent helper: deleted tombstone wins, legacy only
+  // when no ledger row ever existed, dateless carries forward.
+  assert.match(data, /openingBudgetMovement\(/);
+  assert.match(data, /openingDay/);
   const server = read("backend/server.py");
-  assert.match(server, /opening_rows = await db\.opening_budget_transactions\.find\(\{"deleted": \{"\$ne": True\}\}\)/);
+  assert.match(server, /opening_rows = await db\.opening_budget_transactions\.find\(\{\}\)/);
+  assert.match(server, /opening_budget_movement\(/);
 });
 
 // 14. Sub-cent components: backend rounds each component first; offline
@@ -208,12 +213,13 @@ test("opening budget entries need a valid date and are not deleted", () => {
 // poison the balance to Rs0.
 test("offline Remaining Balance rounds components and survives corrupt amounts", () => {
   const data = read("frontend/src/data.ts");
-  assert.match(data, /revenue: roundMoneyHalfUp\(revenue\),\s*grossProfit: roundMoneyHalfUp\(grossProfitBeforeLostStock\)/);
+  assert.match(data, /closingRemainingBalance/);
+  assert.match(data, /rbOpeningCarry/);
   assert.equal(rm.remainingBalanceFromReport({
     revenue: 1000, grossProfit: 400, supplierPayments: 100,
     cogsExpenses: 0, supplierRefunds: 0, openingBudget: 0,
     monthlyBudget: 0, remainingBalanceAdjustment: "abc",
-  }), 500);
+  }), 900);
 });
 
 // 15. Negative components rendered "- Rs -500" (loss period) /

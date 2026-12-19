@@ -21,8 +21,8 @@ test("all supplier payments cut RB once: canonical, legacy alias, dedupe", () =>
     { kind: "pay", party_type: "supplier", amount: 999, deleted: true },
   ];
   assert.equal(rm.supplierPaymentsTotal(rows), 175);
-  // RB example: 10000 - 2000 - 175 = 7825; edit pay 100->150 cuts extra 50
-  assert.equal(rm.remainingBalanceFromReport({ revenue: 10000, grossProfit: 2000, supplierPayments: 175, cogsExpenses: 0 }), 7825);
+  // RB movement: sales income 10000 - supplier payments 175 = 9825 (gross not subtracted, user 2026-12-20)
+  assert.equal(rm.remainingBalanceFromReport({ revenue: 10000, grossProfit: 2000, supplierPayments: 175, cogsExpenses: 0 }), 9825);
   assert.equal(rm.supplierRefundsTotal([{ kind: "supplier_refund", party_type: "supplier", amount: 40 }]), 40);
 });
 
@@ -49,7 +49,7 @@ test("payment date cuts RB in its period, adjustment labelled non-cash", () => {
   assert.match(payments, /non-cash — does not cut Remaining Balance/);
   assert.match(payments, /if \(busy\) return;/);
   const data = read("frontend/src/data.ts");
-  assert.match(data, /p\.transaction_date \|\| p\.created_at/);
+  assert.match(data, /rowDay\(p, "transaction_date"\)/);
   assert.match(data, /supplierPaymentsTotal\(payments/);
   const server = read("backend/server.py");
   assert.match(server, /local_business_date\(p\.get\("transaction_date"\)/);

@@ -115,7 +115,7 @@ export function profitAfterPartnerAllocation(input: {
   };
 }
 
-export type PaymentRow = { kind?: string; party_type?: string; amount?: number; client_id?: string; deleted?: boolean };
+export type PaymentRow = { kind?: string; party_type?: string; amount?: number; client_id?: string | null; deleted?: boolean };
 const SUPPLIER_PAYMENT_KINDS = new Set(["pay", "supplier_payment", "payment", "paid"]);
 const SUPPLIER_REFUND_KINDS = new Set(["supplier_refund", "refund_from_supplier"]);
 function isSupplierParty(row: PaymentRow): boolean {
@@ -137,6 +137,98 @@ export function dedupePayments<T extends PaymentRow>(rows: T[] = []): T[] {
     out.push(row);
   }
   return out;
+}
+export function dedupeRows<T extends { client_id?: string | null }>(rows: T[] = []): T[] {
+  const seen = new Set<string>(); const out: T[] = [];
+  for (const row of rows ?? []) {
+    const cid = String((row as any)?.client_id ?? "").trim();
+    if (cid) { if (seen.has(cid)) continue; seen.add(cid); }
+    out.push(row);
+  }
+  return out;
+}
+export type OpeningBudgetRow = {
+  id?: string; _id?: string; client_id?: string | null; amount?: number;
+  date?: string | null; deleted?: boolean;
+};
+/**
+ * Opening budget counts ONLY ONCE and remains permanent (user,
+ * 2026-12-20: "The opening budget count only one and it remain
+ * permanent if i delete transaction of opening budget or add
+ * transaction then amount change").
+ * - An entry is Income In only in its own transaction period; in every
+ *   later selected period it sits in opening carry, never In again.
+ * - Delete removes exactly that entry once (a deleted tombstone wins
+ *   over a replayed active copy with same client_id/id); add/edit move
+ *   the balance by exactly the amount/delta, then carry permanently.
+ * - Duplicate replay (same client_id or id) counts once.
+ * - Legacy singleton amount counts once ONLY when no ledger row has
+ *   ever existed; once any row exists (even deleted) the ledger is the
+ *   truth, so deleting the last entry cannot resurrect the singleton,
+ *   and ledger + Settings total never double-count.
+ * - Dateless entries are permanent: carry before a selected period,
+ *   In for all-time / to-date selections, never vanishing.
+ * Mirrors opening_budget_movement in backend/finance_math.py.
+ */
+export function openingBudgetMovement(
+  rows: OpeningBudgetRow[] = [],
+  legacyAmount = 0,
+  periodStart: string | null = null,
+  periodEnd: string | null = null,
+) {
+  const raw = rows ?? [];
+  const keyOf = (row: OpeningBudgetRow) =>
+    String(row?.client_id ?? "").trim() || String(row?.id ?? row?._id ?? "").trim();
+  const deletedKeys = new Set(raw.filter((r) => r?.deleted === true).map(keyOf).filter(Boolean));
+  const seen = new Set<string>();
+  const active: OpeningBudgetRow[] = [];
+  for (const row of raw) {
+    if (!row || row.deleted === true) continue;
+    const key = keyOf(row);
+    if (key && (deletedKeys.has(key) || seen.has(key))) continue;
+    if (key) seen.add(key);
+    active.push(row);
+  }
+  const dayOf = (row: OpeningBudgetRow): string | null => {
+    const rawDay = String(row?.date ?? "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDay)) return null;
+    const d = new Date(rawDay + "T00:00:00Z");
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === rawDay ? rawDay : null;
+  };
+  let inPeriod = 0; let carryBefore = 0; let total = 0;
+  const inPeriodRows: OpeningBudgetRow[] = [];
+  const classify = (amount: number, day: string | null, row?: OpeningBudgetRow) => {
+    total += amount;
+    if (day && periodStart && day < periodStart) { carryBefore += amount; return; }
+    if (day && periodEnd && day >= periodEnd) { total -= amount; return; }
+    if (!day && periodStart) { carryBefore += amount; return; }
+    inPeriod += amount;
+    if (row) inPeriodRows.push(row);
+  };
+  for (const row of active) classify(num(row.amount), dayOf(row), row);
+  const legacy = raw.length === 0 ? num(legacyAmount) : 0;
+  if (legacy) classify(legacy, null);
+  return {
+    inPeriod: roundMoneyHalfUp(inPeriod),
+    carryBefore: roundMoneyHalfUp(carryBefore),
+    total: roundMoneyHalfUp(total),
+    totalActive: roundMoneyHalfUp(active.reduce((n, r) => n + num(r.amount), 0) + legacy),
+    legacyCounted: legacy !== 0,
+    activeRows: active,
+    inPeriodRows,
+  };
+}
+/** Corrupt/non-numeric amount counts as 0 (backend _amount), never NaN-poisons a total. */
+export function num(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+/** Legacy sale profit fallback: total - cogs when profit is missing. */
+export function saleProfit(row: { profit?: number; total?: number; cogs?: number }): number {
+  return row.profit == null ? num(row.total) - num(row.cogs) : num(row.profit);
+}
+export function returnProfit(row: { refund_profit?: number; refund_total?: number; refund_cogs?: number }): number {
+  return row.refund_profit == null ? num(row.refund_total) - num(row.refund_cogs) : num(row.refund_profit);
 }
 export function supplierPaymentsTotal(rows: PaymentRow[] = []): number {
   return roundMoneyHalfUp(dedupePayments(rows).filter(isSupplierPayment).reduce((n, p) => n + (Number(p.amount ?? 0) || 0), 0));
@@ -161,9 +253,11 @@ export function remainingBalanceFromReport(input: {
     const num = Number(value ?? 0);
     return Number.isFinite(num) ? num : 0;
   };
+  // Income-balance model (user 2026-12-20): full sales income is IN,
+  // Gross Profit is no longer subtracted (grossProfit param kept for
+  // caller compatibility and deliberately ignored).
   return roundMoneyHalfUp(
     n(input.revenue)
-    - n(input.grossProfit)
     - n(input.supplierPayments)
     - n(input.cogsExpenses)
     + n(input.supplierRefunds)
@@ -187,8 +281,9 @@ export function paymentBalanceEffect(
 ): number {
   const amt = Number(amount ?? 0);
   const adj = Number(adjustment ?? 0);
-  if (kind === "pay" || kind === "receive") return -(amt + adj);
-  if (kind === "supplier_refund" || kind === "customer_refund") return amt - adj;
+  const k = String(kind ?? "").trim().toLowerCase();
+  if (k === "receive" || SUPPLIER_PAYMENT_KINDS.has(k)) return -(amt + adj);
+  if (k === "customer_refund" || SUPPLIER_REFUND_KINDS.has(k)) return amt - adj;
   return 0;
 }
 

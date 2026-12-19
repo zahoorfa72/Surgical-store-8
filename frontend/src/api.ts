@@ -1645,8 +1645,9 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
     //   supplier_refund /  -> cash that clears the credit a return created
     //   customer_refund       (balance was negative)     => balance increases
     const balanceEffect = (kind: string, amount: number, adjustment: number) => {
-      if (kind === "pay" || kind === "receive") return -(Number(amount || 0) + Number(adjustment || 0));
-      if (kind === "supplier_refund" || kind === "customer_refund") return Number(amount || 0) - Number(adjustment || 0);
+      const k = String(kind ?? "").trim().toLowerCase();
+      if (k === "receive" || ["pay", "supplier_payment", "payment", "paid"].includes(k)) return -(Number(amount || 0) + Number(adjustment || 0));
+      if (k === "customer_refund" || ["supplier_refund", "refund_from_supplier"].includes(k)) return Number(amount || 0) - Number(adjustment || 0);
       return 0;
     };
     const applyBalance = (type: string, partyId: string, delta: number) => {

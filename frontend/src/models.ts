@@ -73,7 +73,7 @@ export type CustomerBalanceTransfer = {
   created_at: string;
 };
 
-export type OpeningBudgetTransaction = { id: string; amount: number; date: string; note: string; created_at: string; updated_at?: string; pending?: boolean };
+export type OpeningBudgetTransaction = { id: string; amount: number; date: string; note: string; created_at: string; updated_at?: string; pending?: boolean; client_id?: string | null; deleted?: boolean };
 export type Budget = { monthly_amount: number; opening_amount?: number; opening_transactions?: OpeningBudgetTransaction[]; spent_this_month: number; purchase_spent?: number; purchase_remaining?: number };
 
 export type InventoryUsageRow = {
@@ -238,6 +238,12 @@ export type ReportSummary = {
   monthly_expenses_budget?: number;
   net_profit: number;
   remaining_balance: number;
+  remaining_balance_opening_carry?: number;
+  income_in?: number;
+  income_out?: number;
+  sales_income?: number;
+  rb_daily?: Array<{ date: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
+  rb_monthly?: Array<{ month: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
   units_sold: number;
   transactions: number;
   purchase_total: number;

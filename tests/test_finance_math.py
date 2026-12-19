@@ -57,8 +57,12 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit"], 27.00)
         # Operating Rs3 cut from Gross Profit only, not Remaining Balance.
         # Monthly budget Rs4 removed from calculations (user, 2026-12-19),
-        # opening Rs20 only: 80 - 32 - 10 - 5 + 3 + 20 = 56.
-        self.assertEqual(result["remaining_balance"], 56.00)
+        # opening Rs20 only, sales income in full (2026-12-20):
+        # in 80+3+20=103, out 10+5=15 => 88. Gross 32 not subtracted.
+        self.assertEqual(result["remaining_balance"], 88.00)
+        self.assertEqual(result["income_in"], 103.00)
+        self.assertEqual(result["income_out"], 15.00)
+        self.assertEqual(result["sales_income"], 80.00)
         self.assertEqual(result["customer_receipts"], 25.00)
         self.assertEqual(result["customer_refunds"], 4.00)
 
@@ -71,7 +75,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], 0)
         self.assertEqual(result["remaining_balance_adjustment"], 0)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 36.00)  # +Rs3 operating no longer cut here
+        self.assertEqual(result["remaining_balance"], 68.00)  # sales income 80+refund3-pay10-cogs5
 
     def test_each_selected_destination_is_isolated(self):
         adjustments = [
@@ -85,7 +89,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], 10.25)
         self.assertEqual(result["remaining_balance_adjustment"], 0.25)
         self.assertEqual(result["net_profit"], 37.25)
-        self.assertEqual(result["remaining_balance"], 36.25)
+        self.assertEqual(result["remaining_balance"], 68.25)
 
     def test_lost_product_transfer_moves_same_amount_from_net_profit_to_remaining_balance(self):
         adjustments = [{
@@ -97,7 +101,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], -12.34)
         self.assertEqual(result["remaining_balance_adjustment"], 12.34)
         self.assertEqual(result["net_profit"], 14.66)
-        self.assertEqual(result["remaining_balance"], 48.34)
+        self.assertEqual(result["remaining_balance"], 80.34)
 
     def test_soft_deleted_transfer_is_ignored_even_if_present_in_a_stale_cache(self):
         deleted_transfer = {
@@ -171,7 +175,7 @@ class FinanceMathTests(unittest.TestCase):
         result = calculate_finance_totals(self.sales, self.returns, self.expenses, self.payments, adjustments)
         self.assertEqual(result["gross_profit"], 32.00)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 36.00)  # +Rs3 operating no longer cut here
+        self.assertEqual(result["remaining_balance"], 68.00)
 
 class PartnerAllocationProfitTests(unittest.TestCase):
     # User example 2026-12-19: Gross Rs2,850, operating Rs400, personal
@@ -382,7 +386,7 @@ class MoneyAuditRound2Tests(unittest.TestCase):
         # in a stale cache must not move the balance. Live: revenue 2000,
         # gross 1000, supplier payments 300, operating 100 (cut from Gross
         # Profit only, not here), COGS 200, refunds 20, budgets 30+10,
-        # adjustment -5 => Rs555 (was Rs455 before 2026-12-15 rule).
+        # adjustment -5 => in 2050, out 505 => Rs1545 (sales income full).
         result = calculate_finance_totals(
             sales=[{"subtotal": 2000, "total": 2000, "cogs": 1000, "profit": 1000},
                    {"subtotal": 1000, "total": 1000, "cogs": 600, "profit": 400,
@@ -404,8 +408,10 @@ class MoneyAuditRound2Tests(unittest.TestCase):
             monthly_expenses_budget=10,
         )
         self.assertEqual(result["revenue"], 2000)
-        # Monthly Rs10 ignored (removed 2026-12-19): 555 - 10 = 545.
-        self.assertEqual(result["remaining_balance"], 545)
+        # Monthly Rs10 ignored (removed 2026-12-19).
+        self.assertEqual(result["remaining_balance"], 1545)
+        self.assertEqual(result["income_in"], 2050)
+        self.assertEqual(result["income_out"], 505)
         # Net Profit still cuts operating: 1000 - 100 - 0 personal = 900.
         self.assertEqual(result["net_profit"], 900)
 
@@ -430,7 +436,7 @@ class MoneyAuditRound2Tests(unittest.TestCase):
 
 class SupplierPaymentRemainingBalanceTests(unittest.TestCase):
     def test_all_supplier_payments_cut_once(self):
-        # Net sales 10000, gross 2000 -> RB 8000 before payments.
+        # Sales income 10000 in full (gross 2000 not subtracted).
         result = calculate_finance_totals(
             sales=[{"subtotal": 10000, "total": 10000, "cogs": 8000, "profit": 2000}],
             returns=[], expenses=[],
@@ -448,4 +454,73 @@ class SupplierPaymentRemainingBalanceTests(unittest.TestCase):
         )
         self.assertEqual(result["supplier_payments"], 175)
         self.assertEqual(result["supplier_refunds"], 40)
-        self.assertEqual(result["remaining_balance"], 8000 - 175 + 40)
+        self.assertEqual(result["remaining_balance"], 10000 - 175 + 40)
+
+
+class RemainingBalanceDeepAuditTests(unittest.TestCase):
+    def test_sales_income_includes_profit_customer_receipt_not_double_counted(self):
+        # Credit sale Rs10,000 (COGS 7,000, profit 3,000), customer pays
+        # later Rs10,000 receipt: income in once, receipt is collection.
+        result = calculate_finance_totals(
+            sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
+            returns=[], expenses=[],
+            payments=[{"kind": "receive", "party_type": "customer", "amount": 10000}],
+            stock_adjustments=[], opening_purchase_budget=178100,
+        )
+        self.assertEqual(result["sales_income"], 10000)
+        self.assertEqual(result["income_in"], 188100)
+        self.assertEqual(result["income_out"], 0)
+        self.assertEqual(result["remaining_balance"], 188100)
+        self.assertEqual(result["customer_receipts"], 10000)
+
+    def test_duplicate_client_id_rows_count_once_and_corrupt_amount_zero(self):
+        result = calculate_finance_totals(
+            sales=[{"subtotal": 1000, "total": 1000, "cogs": 600, "client_id": "s1"},
+                   {"subtotal": 1000, "total": 1000, "cogs": 600, "client_id": "s1"},
+                   {"subtotal": "abc", "total": "abc", "cogs": 0}],
+            returns=[], expenses=[{"bucket": "cogs", "amount": "abc"}],
+            payments=[{"kind": "supplier_payment", "party_type": "supplier", "amount": 100, "client_id": "p1"},
+                      {"kind": "supplier_payment", "party_type": "supplier", "amount": 100, "client_id": "p1"}],
+            stock_adjustments=[],
+        )
+        # Missing profit falls back total-cogs=400 for Gross; RB in 1000 out 100.
+        self.assertEqual(result["gross_profit"], 400)
+        self.assertEqual(result["remaining_balance"], 900)
+
+
+class OpeningBudgetPermanentTests(unittest.TestCase):
+    """User 2026-12-20: opening counts once, permanent; delete/add
+    transaction changes amount exactly once."""
+
+    def test_once_permanent_delete_add_edit_duplicate_legacy(self):
+        from datetime import date
+        from finance_math import opening_budget_movement
+        opening = [{"id": "o1", "client_id": "legacy-opening-budget",
+                    "amount": 178100, "date": "2026-11-15"}]
+        m = opening_budget_movement(opening, 178100, date(2026, 11, 1), date(2026, 12, 1))
+        self.assertEqual((m["in_period"], m["carry_before"], m["total"]), (178100, 0, 178100))
+        m = opening_budget_movement(opening, 178100, date(2026, 12, 1), date(2027, 1, 1))
+        self.assertEqual((m["in_period"], m["carry_before"]), (0, 178100))
+        m = opening_budget_movement(opening, 178100, date(2026, 10, 1), date(2026, 11, 1))
+        self.assertEqual(m["total"], 0)
+        deleted = [{**opening[0], "deleted": True}]
+        for start, end in [(date(2026, 11, 1), date(2026, 12, 1)),
+                           (date(2026, 12, 1), date(2027, 1, 1)), (None, None)]:
+            m = opening_budget_movement(deleted, 178100, start, end)
+            self.assertEqual((m["total"], m["total_active"]), (0, 0))
+        m = opening_budget_movement(deleted + opening, 178100)
+        self.assertEqual(m["total"], 0)
+        m = opening_budget_movement(opening + [{**opening[0], "id": "copy"}])
+        self.assertEqual(m["total"], 178100)
+        added = opening + [{"id": "o2", "client_id": "add-1", "amount": 10000, "date": "2026-12-10"}]
+        m = opening_budget_movement(added, 178100, date(2026, 12, 1), date(2027, 1, 1))
+        self.assertEqual((m["carry_before"], m["in_period"], m["total"]), (178100, 10000, 188100))
+        m = opening_budget_movement(added, 178100, date(2027, 1, 1), date(2027, 2, 1))
+        self.assertEqual((m["in_period"], m["carry_before"]), (0, 188100))
+        edited = [opening[0], {"id": "o2", "client_id": "add-1", "amount": 12500, "date": "2026-12-10"}]
+        m = opening_budget_movement(edited, 0, date(2027, 1, 1), date(2027, 2, 1))
+        self.assertEqual(m["carry_before"], 190600)
+        m = opening_budget_movement([], 178100, date(2026, 12, 1), date(2027, 1, 1))
+        self.assertEqual((m["carry_before"], m["in_period"]), (178100, 0))
+        m = opening_budget_movement([], 178100)
+        self.assertEqual((m["in_period"], m["total"]), (178100, 178100))

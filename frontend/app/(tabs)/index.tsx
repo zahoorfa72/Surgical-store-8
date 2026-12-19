@@ -16,7 +16,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportRevenue, fakeReportProfit, fakeReportNetProfit, getFinanceDetailDrilldown, setFakeFinanceDisplay, notifyFakeFinanceDisplay } from "@/src/utils/finance-display";
 import { useProfitVisibility, updateProfitVisibilityCache } from "@/src/security/finance-security";
 import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
-import { isSupplierPayment, isSupplierRefund, supplierPaymentsTotal, supplierRefundsTotal } from "@/src/utils/report-math";
+import { isSupplierPayment, isSupplierRefund, supplierPaymentsTotal, supplierRefundsTotal, openingBudgetMovement } from "@/src/utils/report-math";
 
 const displayFinanceAmount = (value: unknown, fake: boolean) => fake ? fakeDisplayAmount(value) : Number(value ?? 0) || 0;
 // Remaining Balance statement rows: a negative component flips the sign
@@ -287,9 +287,15 @@ export default function Dashboard() {
   const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
   const balanceSupplierPayments = supplierPaymentsTotal(balanceDayPayments);
   const balanceSupplierRefunds = supplierRefundsTotal(balanceDayPayments);
-  const openingBudgetForBalanceRange = (budget?.opening_transactions ?? [])
-    .filter((entry: any) => inBalanceRange(entry.date))
-    .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
+  // Opening counts once, permanent: In in transaction period, carry
+  // in later periods; deleted/duplicate never counts again.
+  const openingMovementForBalance = openingBudgetMovement(
+    (budget?.opening_transactions ?? []) as any[],
+    Number((budget as any)?.opening_amount ?? 0),
+    selectedBalanceFrom || null,
+    selectedBalanceTo ? (() => { const d = new Date(selectedBalanceTo + "T00:00:00"); d.setDate(d.getDate() + 1); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0"); })() : null,
+  );
+  const openingBudgetForBalanceRange = openingMovementForBalance.inPeriod;
   const balanceAllTime = Number(allTimeReport?.remaining_balance ?? 0);
   // Operating expenses are cut from Gross Profit only (Net Profit), not
   // from Remaining Balance (user, 2026-12-15).
@@ -298,8 +304,11 @@ export default function Dashboard() {
       && ["remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))
       && inBalanceRange(row.date ? String(row.date) + "T00:00:00" : row.created_at))
     .reduce((sum: number, row: any) => sum + Number(row.remaining_balance_adjustment ?? 0), 0);
+  // Fallback only while canonical report loads: sales income in full
+  // (gross profit is no longer subtracted, user 2026-12-20).
   const balanceDayRemaining =
-    balanceDayRevenue - balanceDayGrossProfit - balanceDayCogsExpense
+    openingMovementForBalance.carryBefore
+    + balanceDayRevenue - balanceDayCogsExpense
     - balanceSupplierPayments + balanceSupplierRefunds
     + openingBudgetForBalanceRange
     + balanceDayAdjustment;
@@ -416,8 +425,11 @@ export default function Dashboard() {
   // Recomputing locally from the list caches while taking the adjustment
   // from the report mixed two sources and could disagree with both.
   const selectedPeriodRemaining = Number(data?.remaining_balance ?? 0);
-  const openingBudgetForOverviewPeriod = (budget?.opening_transactions ?? [])
-    .filter((entry: any) => inOverviewBalancePeriod(entry.date))
+  const openingBudgetForOverviewPeriod = openingBudgetMovement(
+    (budget?.opening_transactions ?? []) as any[],
+    Number((budget as any)?.opening_amount ?? 0),
+  ).activeRows
+    .filter((entry: any) => inOverviewBalancePeriod(entry.date ?? undefined))
     .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
   const periodBalanceLabel = range === "day" ? "Selected Day Remaining" : range === "week" ? "Selected Week Remaining" : range === "month" ? "Selected Month Remaining" : range === "year" ? "Selected Year Remaining" : range === "custom" ? "Selected Dates Remaining" : "Period Remaining";
 
@@ -769,8 +781,8 @@ export default function Dashboard() {
                     />
                     <Card>
                       <Text style={styles.detailHeader}>Remaining balance — {selectedBalanceFrom ? isoToDisplay(selectedBalanceFrom) : "All dates"}{selectedBalanceTo ? " to " + isoToDisplay(selectedBalanceTo) : " onward"}</Text>
-                      <PLRow label="Sale / Net sales" value={money(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
-                      {!grossHidden && <PLRow label="Gross profit" value={minusRow(displayFinanceAmount(balanceStatement.grossProfit, fakeFinanceDisplay))} muted />}
+                      <PLRow label="Opening balance (carried from before selected date)" value={money(displayFinanceAmount(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore, fakeFinanceDisplay))} />
+                      <PLRow label="Income in — Sales income (net sales)" value={plusRow(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
                       <PLRow label="COGS expenses" value={minusRow(displayFinanceAmount(balanceStatement.cogsExpenses, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier payments" value={minusRow(displayFinanceAmount(balanceStatement.supplierPayments, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(balanceStatement.supplierRefunds, fakeFinanceDisplay))} muted />
@@ -781,7 +793,7 @@ export default function Dashboard() {
                         <Text style={styles.detailHeader}>All-time remaining balance</Text>
                         <Text style={styles.detailBig}>{money(displayFinanceAmount(balanceAllTime, fakeFinanceDisplay))}</Text>
                       </View>
-                      <Text style={styles.balanceHint}>{grossHidden ? "Remaining balance statement for the selected period." : "Net sales − Gross profit − supplier payments − COGS expenses + supplier refunds + opening purchase budget (from Settings) ± admin-selected adjustment. Period figure only: it does not carry any earlier balance."}</Text>
+                      <Text style={styles.balanceHint}>{grossHidden ? "Remaining balance for the selected date." : "Opening balance carried from before the selected date + income in (sales income + supplier refunds + opening budget entries) − income out (supplier payments + COGS expenses) ± admin-selected adjustment = closing remaining balance. Customer receipts are cash collected from already-counted sales, shown separately, not counted twice."}</Text>
                     </Card>
                     <Card>
                       <Text style={styles.detailHeader}>Sales and supplier cash movements</Text>
@@ -892,8 +904,8 @@ export default function Dashboard() {
           {/* Remaining balance (cash) */}
           <Card>
             <Text style={styles.cardTitle}>Remaining balance</Text>
-            <PLRow label="Net sales" value={money(displayFinanceAmount(data.revenue, fakeFinanceDisplay))} />
-            {!grossHidden && <PLRow label={allocatedGrossForPeriod !== 0 ? "Gross profit before partner allocation" : "Gross profit"} value={minusRow(displayFinanceAmount(grossProfitBeforeAllocation, fakeFinanceDisplay))} muted />}
+            <PLRow label="Opening balance (carried forward)" value={money(displayFinanceAmount(data.remaining_balance_opening_carry ?? 0, fakeFinanceDisplay))} />
+            <PLRow label="Income in — Sales income (net sales)" value={plusRow(displayFinanceAmount(data.sales_income ?? data.revenue, fakeFinanceDisplay))} />
             <PLRow label="Supplier payments (paid out)" value={minusRow(displayFinanceAmount(data.supplier_payments, fakeFinanceDisplay))} muted />
             <PLRow label="Direct / purchase expenses" value={minusRow(displayFinanceAmount(data.cogs_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(data.supplier_refunds ?? 0, fakeFinanceDisplay))} muted />
@@ -905,7 +917,21 @@ export default function Dashboard() {
               bold
               tone={data.remaining_balance >= 0 ? "success" : "error"}
             />
-            <Text style={styles.balanceHint}>Selected period only — earlier balance is not carried in. Opening purchase budget is set in Settings only. Supplier payments reduce remaining balance; supplier refunds increase it. Operating expenses are cut from Gross Profit only, not deducted here; personal expenses are not deducted.</Text>
+            <PLRow label="Total income in (selected period)" value={plusRow(displayFinanceAmount(data.income_in ?? 0, fakeFinanceDisplay))} muted />
+            <PLRow label="Total income out (selected period)" value={minusRow(displayFinanceAmount(data.income_out ?? 0, fakeFinanceDisplay))} muted />
+            {!!data.rb_daily?.length && <>
+              <Text style={[styles.detailHeader, { marginTop: 12 }]}>Date-by-date comparison</Text>
+              {data.rb_daily.slice(-31).map((row) => (
+                <PLRow key={"rb-day-"+row.date} label={`${row.date} · In ${money(displayFinanceAmount(row.income_in, fakeFinanceDisplay))} · Out ${money(displayFinanceAmount(row.income_out, fakeFinanceDisplay))} · Net ${row.net >= 0 ? "+" : "-"}${money(displayFinanceAmount(Math.abs(row.net), fakeFinanceDisplay))}`} value={money(displayFinanceAmount(row.closing_balance, fakeFinanceDisplay))} muted />
+              ))}
+            </>}
+            {!!data.rb_monthly?.length && <>
+              <Text style={[styles.detailHeader, { marginTop: 12 }]}>Monthly comparison</Text>
+              {data.rb_monthly.slice(-12).map((row) => (
+                <PLRow key={"rb-month-"+row.month} label={`${row.month} · In ${money(displayFinanceAmount(row.income_in, fakeFinanceDisplay))} · Out ${money(displayFinanceAmount(row.income_out, fakeFinanceDisplay))} · Net ${row.net >= 0 ? "+" : "-"}${money(displayFinanceAmount(Math.abs(row.net), fakeFinanceDisplay))}`} value={money(displayFinanceAmount(row.closing_balance, fakeFinanceDisplay))} muted />
+              ))}
+            </>}
+            <Text style={styles.balanceHint}>Closing balance for the selected date: opening balance carried forward + income in − income out. Income in includes full sales income. Opening purchase budget is set in Settings only. Supplier payments reduce remaining balance; supplier refunds increase it. Operating expenses are cut from Gross Profit only, not deducted here; personal expenses are not deducted. Cash received from customers is collection of sales already counted, not counted twice.</Text>
           </Card>
 
           {/* Cash & payments */}
