@@ -133,10 +133,10 @@ export default function Reports() {
           {/* Remaining Balance income in/out + comparison */}
           <Card>
             <SectionHead icon="wallet" title="Remaining Balance — income in / out" tone={colors.success} />
-            <Row label="Opening balance (carried forward)" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance_opening_carry ?? 0) : data.remaining_balance_opening_carry ?? 0)} />
+            <Row label="Opening balance carried forward (includes opening budget once)" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance_opening_carry ?? 0) : data.remaining_balance_opening_carry ?? 0)} />
             <Row label="Income in — Sales income (net sales)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.sales_income ?? data.revenue) : data.sales_income ?? data.revenue)} />
             <Row label="Income in — Supplier refunds" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_refunds ?? 0) : data.supplier_refunds ?? 0)} muted />
-            <Row label="Income in — Opening budget entries" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.opening_purchase_budget ?? 0) : data.opening_purchase_budget ?? 0)} muted />
+            {Number(data.opening_purchase_budget ?? 0) !== 0 && <Row label="Income in — Opening budget (one time, this period only)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.opening_purchase_budget ?? 0) : data.opening_purchase_budget ?? 0)} muted />}
             <Row label="Income out — Supplier payments" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_payments) : data.supplier_payments)} muted />
             <Row label="Income out — Direct / purchase expenses" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.cogs_expenses) : data.cogs_expenses)} muted />
             {Number(data.remaining_balance_adjustment ?? 0) !== 0 && <Row label="Admin-selected adjustment" value={(Number(data.remaining_balance_adjustment) > 0 ? "+ " : "- ") + money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(Number(data.remaining_balance_adjustment))) : Math.abs(Number(data.remaining_balance_adjustment)))} muted />}

@@ -529,10 +529,10 @@ export default function Dashboard() {
       {range === "custom" && (
         <View style={styles.customDateRow}>
           <View style={[styles.dateFilter, styles.customDateBox]}>
-            <Pressable testID="finance-from-date" style={styles.dateFilter} onPress={() => setCalendarTarget("from")}><MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} /><Text style={styles.dateValue}>{fromDate || "DD-MM-YYYY"}</Text></Pressable>
+            <Pressable testID="finance-from-date" style={styles.dateBoxInner} onPress={() => setCalendarTarget("from")}><MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} /><Text style={styles.dateValue}>{fromDate || "DD-MM-YYYY"}</Text></Pressable>
           </View>
           <View style={[styles.dateFilter, styles.customDateBox]}>
-            <Pressable testID="finance-to-date" style={styles.dateFilter} onPress={() => setCalendarTarget("to")}><MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} /><Text style={styles.dateValue}>{toDate || "DD-MM-YYYY"}</Text></Pressable>
+            <Pressable testID="finance-to-date" style={styles.dateBoxInner} onPress={() => setCalendarTarget("to")}><MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} /><Text style={styles.dateValue}>{toDate || "DD-MM-YYYY"}</Text></Pressable>
           </View>
         </View>
       )}
@@ -672,14 +672,14 @@ export default function Dashboard() {
                   <>
                     <View style={styles.customDateRow}>
                       <View style={[styles.dateFilter, styles.customDateBox]}>
-                        <Pressable testID="detail-from-date" style={styles.dateFilter} onPress={() => setDetailCalendarTarget("from")}>
+                        <Pressable testID="detail-from-date" style={styles.dateBoxInner} onPress={() => setDetailCalendarTarget("from")}>
                           <MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} />
                           <Text style={styles.dateValue}>{detailFromDate || "From date"}</Text>
                         </Pressable>
                         {!!detailFromDate && <Pressable hitSlop={8} onPress={() => setDetailFromDate("")}><MaterialDesignIcons name="close-circle" size={17} color={colors.muted} /></Pressable>}
                       </View>
                       <View style={[styles.dateFilter, styles.customDateBox]}>
-                        <Pressable testID="detail-to-date" style={styles.dateFilter} onPress={() => setDetailCalendarTarget("to")}>
+                        <Pressable testID="detail-to-date" style={styles.dateBoxInner} onPress={() => setDetailCalendarTarget("to")}>
                           <MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} />
                           <Text style={styles.dateValue}>{detailToDate || "To date"}</Text>
                         </Pressable>
@@ -771,16 +771,16 @@ export default function Dashboard() {
                   <>
                     <View style={styles.customDateRow}>
                       <View style={[styles.dateFilter, styles.customDateBox]}>
-                        <Pressable testID="remaining-balance-from-picker" style={styles.dateFilter} onPress={() => setBalanceCalendarTarget("from")}>
+                        <Pressable testID="remaining-balance-from-picker" style={styles.dateBoxInner} onPress={() => setBalanceCalendarTarget("from")}>
                           <MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} />
-                          <Text style={styles.dateValue}>{selectedBalanceFrom ? isoToDisplay(selectedBalanceFrom) : "From date"}</Text>
+                          <Text style={styles.dateValue}>{selectedBalanceFrom ? "From " + isoToDisplay(selectedBalanceFrom) : "From date"}</Text>
                         </Pressable>
                         {!!selectedBalanceFrom && <Pressable hitSlop={8} onPress={() => setBalanceFromDate("")}><MaterialDesignIcons name="close-circle" size={17} color={colors.muted} /></Pressable>}
                       </View>
                       <View style={[styles.dateFilter, styles.customDateBox]}>
-                        <Pressable testID="remaining-balance-to-picker" style={styles.dateFilter} onPress={() => setBalanceCalendarTarget("to")}>
+                        <Pressable testID="remaining-balance-to-picker" style={styles.dateBoxInner} onPress={() => setBalanceCalendarTarget("to")}>
                           <MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} />
-                          <Text style={styles.dateValue}>{selectedBalanceTo ? isoToDisplay(selectedBalanceTo) : "To date"}</Text>
+                          <Text style={styles.dateValue}>{selectedBalanceTo ? "To " + isoToDisplay(selectedBalanceTo) : "To date"}</Text>
                         </Pressable>
                         {!!selectedBalanceTo && <Pressable hitSlop={8} onPress={() => setBalanceToDate("")}><MaterialDesignIcons name="close-circle" size={17} color={colors.muted} /></Pressable>}
                       </View>
@@ -805,12 +805,12 @@ export default function Dashboard() {
                     />
                     <Card>
                       <Text style={styles.detailHeader}>Remaining balance — {selectedBalanceFrom ? isoToDisplay(selectedBalanceFrom) : "All dates"}{selectedBalanceTo ? " to " + isoToDisplay(selectedBalanceTo) : " onward"}</Text>
-                      <PLRow label="Opening balance (carried from before selected date)" value={money(displayFinanceAmount(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore, fakeFinanceDisplay))} />
+                      <PLRow label="Opening balance carried forward (includes opening budget once)" value={money(displayFinanceAmount(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore, fakeFinanceDisplay))} />
                       <PLRow label="Income in — Sales income (net sales)" value={plusRow(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
                       <PLRow label="COGS expenses" value={minusRow(displayFinanceAmount(balanceStatement.cogsExpenses, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier payments" value={minusRow(displayFinanceAmount(balanceStatement.supplierPayments, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(balanceStatement.supplierRefunds, fakeFinanceDisplay))} muted />
-                      <PLRow label="Opening purchase budget" value={plusRow(displayFinanceAmount(balanceStatement.openingBudget, fakeFinanceDisplay))} muted />                      {balanceSelectedAdjustment !== 0 && <PLRow label="Admin-selected Remaining Balance adjustment" value={(balanceSelectedAdjustment > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(balanceSelectedAdjustment), fakeFinanceDisplay))} muted />}
+                      {balanceStatement.openingBudget !== 0 && <PLRow label="Opening purchase budget (one time, this period only)" value={plusRow(displayFinanceAmount(balanceStatement.openingBudget, fakeFinanceDisplay))} muted />}                      {balanceSelectedAdjustment !== 0 && <PLRow label="Admin-selected Remaining Balance adjustment" value={(balanceSelectedAdjustment > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(balanceSelectedAdjustment), fakeFinanceDisplay))} muted />}
                       <View style={styles.plDivider} />
                       <PLRow label="Remaining balance" value={money(displayFinanceAmount(balanceSelectedRemaining, fakeFinanceDisplay))} bold tone={balanceSelectedRemaining >= 0 ? "success" : "error"} />
                       <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.divider }}>
@@ -933,7 +933,7 @@ export default function Dashboard() {
             <PLRow label="Supplier payments (paid out)" value={minusRow(displayFinanceAmount(data.supplier_payments, fakeFinanceDisplay))} muted />
             <PLRow label="Direct / purchase expenses" value={minusRow(displayFinanceAmount(data.cogs_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(data.supplier_refunds ?? 0, fakeFinanceDisplay))} muted />
-            <PLRow label="Opening purchase budget" value={plusRow(displayFinanceAmount(data.opening_purchase_budget ?? openingBudgetForOverviewPeriod, fakeFinanceDisplay))} muted />            {Number(data.remaining_balance_adjustment ?? 0) !== 0 && <PLRow label="Admin-selected Remaining Balance adjustment" value={(Number(data.remaining_balance_adjustment) > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(Number(data.remaining_balance_adjustment)), fakeFinanceDisplay))} muted />}
+            {Number(data.opening_purchase_budget ?? openingBudgetForOverviewPeriod) !== 0 && <PLRow label="Opening purchase budget (one time, this period only)" value={plusRow(displayFinanceAmount(data.opening_purchase_budget ?? openingBudgetForOverviewPeriod, fakeFinanceDisplay))} muted />}            {Number(data.remaining_balance_adjustment ?? 0) !== 0 && <PLRow label="Admin-selected Remaining Balance adjustment" value={(Number(data.remaining_balance_adjustment) > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(Number(data.remaining_balance_adjustment)), fakeFinanceDisplay))} muted />}
             <View style={styles.plDivider} />
             <PLRow
               label="Remaining balance"
@@ -1039,6 +1039,7 @@ const useStyles = makeStyles((colors) => ({
   dateValue: { flex: 1, fontSize: 15, fontWeight: "800", color: colors.onSurface },
   customDateRow: { flexDirection: "row", gap: 8, marginHorizontal: 16 },
   customDateBox: { flex: 1, marginHorizontal: 0 },
+  dateBoxInner: { flex: 1, flexDirection: "row", alignItems: "center", gap: 8 },
   cardTitle: { fontSize: 15, fontWeight: "800", color: colors.onSurface, marginBottom: 10 },
   chartHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 10 },
   chartSub: { fontSize: 12, color: colors.muted, marginTop: -6, marginBottom: 8 },

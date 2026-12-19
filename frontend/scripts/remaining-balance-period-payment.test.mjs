@@ -70,3 +70,32 @@ test("Overview headline is selected period, not always all-time", () => {
   const data = read("frontend/src/data.ts");
   assert.match(data, /staleTime: 0, queryKey: qk\.report/);
 });
+
+test("user screenshot numbers: opening once all-time, not merged every period", () => {
+  // 2026-12-20 01:51 screenshot: sales 625,269, supplier payments
+  // 519,604.3, opening 178,100, adjustment 1,781.8 => 285,546.5.
+  // Supplier payments ARE cutting; opening counted once all-time.
+  assert.equal(625269 - 519604.3 + 178100 + 1781.8, 285546.5);
+  const opening = [{ id: "o1", amount: 178100, date: "2026-11-15" }];
+  // Period containing opening date: +178,100 once, carry 0.
+  let m = rm.openingBudgetMovement(opening, 178100, "2026-11-01", "2026-12-01");
+  assert.equal(m.inPeriod, 178100); assert.equal(m.carryBefore, 0);
+  // Later selected date/month: NO +178,100 row again; it is inside
+  // opening carry only. Opening it again must not merge it again.
+  for (const [start, end] of [["2026-12-01","2027-01-01"],["2026-12-20","2026-12-21"],["2027-01-01","2027-02-01"]]) {
+    m = rm.openingBudgetMovement(opening, 178100, start, end);
+    assert.equal(m.inPeriod, 0);
+    assert.equal(m.carryBefore, 178100);
+    assert.equal(m.total, 178100);
+  }
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.match(index, /Opening purchase budget \(one time, this period only\)/);
+  assert.match(index, /balanceStatement\.openingBudget !== 0/);
+  assert.match(index, /includes opening budget once/);
+  // Selected From/To dates visible, not squeezed by nested margins.
+  assert.match(index, /"From " \+ isoToDisplay\(selectedBalanceFrom\)/);
+  assert.match(index, /"To " \+ isoToDisplay\(selectedBalanceTo\)/);
+  assert.match(index, /dateBoxInner/);
+  const reports = read("frontend/app/reports.tsx");
+  assert.match(reports, /one time, this period only/);
+});
