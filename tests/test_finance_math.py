@@ -57,12 +57,14 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit"], 27.00)
         # Operating Rs3 cut from Gross Profit only, not Remaining Balance.
         # Monthly budget Rs4 removed from calculations (user, 2026-12-19),
-        # opening Rs20 only, sales income in full (2026-12-20):
-        # in 80+3+20=103, out 10+5=15 => 88. Gross 32 not subtracted.
-        self.assertEqual(result["remaining_balance"], 88.00)
-        self.assertEqual(result["income_in"], 103.00)
+        # opening Rs20 only, Total Sell - Gross before allocation
+        # (user correction 2026-12-20): in (80-32)+3+20=71, out 15 => 56.
+        self.assertEqual(result["remaining_balance"], 56.00)
+        self.assertEqual(result["income_in"], 71.00)
         self.assertEqual(result["income_out"], 15.00)
-        self.assertEqual(result["sales_income"], 80.00)
+        self.assertEqual(result["sales_income"], 48.00)
+        self.assertEqual(result["total_sell"], 80.00)
+        self.assertEqual(result["total_sell_minus_gross_profit_before_partner_allocation"], 48.00)
         self.assertEqual(result["customer_receipts"], 25.00)
         self.assertEqual(result["customer_refunds"], 4.00)
 
@@ -75,7 +77,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], 0)
         self.assertEqual(result["remaining_balance_adjustment"], 0)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 68.00)  # sales income 80+refund3-pay10-cogs5
+        self.assertEqual(result["remaining_balance"], 36.00)  # 80-32+3-10-5
 
     def test_each_selected_destination_is_isolated(self):
         adjustments = [
@@ -89,7 +91,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], 10.25)
         self.assertEqual(result["remaining_balance_adjustment"], 0.25)
         self.assertEqual(result["net_profit"], 37.25)
-        self.assertEqual(result["remaining_balance"], 68.25)
+        self.assertEqual(result["remaining_balance"], 36.25)
 
     def test_lost_product_transfer_moves_same_amount_from_net_profit_to_remaining_balance(self):
         adjustments = [{
@@ -101,7 +103,7 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["net_profit_adjustment"], -12.34)
         self.assertEqual(result["remaining_balance_adjustment"], 12.34)
         self.assertEqual(result["net_profit"], 14.66)
-        self.assertEqual(result["remaining_balance"], 80.34)
+        self.assertEqual(result["remaining_balance"], 48.34)
 
     def test_soft_deleted_transfer_is_ignored_even_if_present_in_a_stale_cache(self):
         deleted_transfer = {
@@ -175,7 +177,7 @@ class FinanceMathTests(unittest.TestCase):
         result = calculate_finance_totals(self.sales, self.returns, self.expenses, self.payments, adjustments)
         self.assertEqual(result["gross_profit"], 32.00)
         self.assertEqual(result["net_profit"], 27.00)
-        self.assertEqual(result["remaining_balance"], 68.00)
+        self.assertEqual(result["remaining_balance"], 36.00)
 
 class PartnerAllocationProfitTests(unittest.TestCase):
     # User example 2026-12-19: Gross Rs2,850, operating Rs400, personal
@@ -386,7 +388,7 @@ class MoneyAuditRound2Tests(unittest.TestCase):
         # in a stale cache must not move the balance. Live: revenue 2000,
         # gross 1000, supplier payments 300, operating 100 (cut from Gross
         # Profit only, not here), COGS 200, refunds 20, budgets 30+10,
-        # adjustment -5 => in 2050, out 505 => Rs1545 (sales income full).
+        # adjustment -5 => in (2000-1000)+20+30=1050, out 505 => Rs545.
         result = calculate_finance_totals(
             sales=[{"subtotal": 2000, "total": 2000, "cogs": 1000, "profit": 1000},
                    {"subtotal": 1000, "total": 1000, "cogs": 600, "profit": 400,
@@ -409,8 +411,8 @@ class MoneyAuditRound2Tests(unittest.TestCase):
         )
         self.assertEqual(result["revenue"], 2000)
         # Monthly Rs10 ignored (removed 2026-12-19).
-        self.assertEqual(result["remaining_balance"], 1545)
-        self.assertEqual(result["income_in"], 2050)
+        self.assertEqual(result["remaining_balance"], 545)
+        self.assertEqual(result["income_in"], 1050)
         self.assertEqual(result["income_out"], 505)
         # Net Profit still cuts operating: 1000 - 100 - 0 personal = 900.
         self.assertEqual(result["net_profit"], 900)
@@ -436,7 +438,7 @@ class MoneyAuditRound2Tests(unittest.TestCase):
 
 class SupplierPaymentRemainingBalanceTests(unittest.TestCase):
     def test_all_supplier_payments_cut_once(self):
-        # Sales income 10000 in full (gross 2000 not subtracted).
+        # Total Sell 10000 - Gross before allocation 2000 = 8000 in.
         result = calculate_finance_totals(
             sales=[{"subtotal": 10000, "total": 10000, "cogs": 8000, "profit": 2000}],
             returns=[], expenses=[],
@@ -454,23 +456,25 @@ class SupplierPaymentRemainingBalanceTests(unittest.TestCase):
         )
         self.assertEqual(result["supplier_payments"], 175)
         self.assertEqual(result["supplier_refunds"], 40)
-        self.assertEqual(result["remaining_balance"], 10000 - 175 + 40)
+        self.assertEqual(result["remaining_balance"], 8000 - 175 + 40)
 
 
 class RemainingBalanceDeepAuditTests(unittest.TestCase):
-    def test_sales_income_includes_profit_customer_receipt_not_double_counted(self):
-        # Credit sale Rs10,000 (COGS 7,000, profit 3,000), customer pays
-        # later Rs10,000 receipt: income in once, receipt is collection.
+    def test_total_sell_minus_gross_before_allocation_receipt_not_double_counted(self):
+        # Credit sale Total Sell Rs10,000, Gross before allocation
+        # Rs3,000, customer pays later Rs10,000 receipt: RB in is
+        # 10,000-3,000=7,000, receipt is collection info only.
         result = calculate_finance_totals(
             sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
             returns=[], expenses=[],
             payments=[{"kind": "receive", "party_type": "customer", "amount": 10000}],
             stock_adjustments=[], opening_purchase_budget=178100,
         )
-        self.assertEqual(result["sales_income"], 10000)
-        self.assertEqual(result["income_in"], 188100)
+        self.assertEqual(result["sales_income"], 7000)
+        self.assertEqual(result["total_sell"], 10000)
+        self.assertEqual(result["income_in"], 185100)
         self.assertEqual(result["income_out"], 0)
-        self.assertEqual(result["remaining_balance"], 188100)
+        self.assertEqual(result["remaining_balance"], 185100)
         self.assertEqual(result["customer_receipts"], 10000)
 
     def test_duplicate_client_id_rows_count_once_and_corrupt_amount_zero(self):
@@ -483,9 +487,9 @@ class RemainingBalanceDeepAuditTests(unittest.TestCase):
                       {"kind": "supplier_payment", "party_type": "supplier", "amount": 100, "client_id": "p1"}],
             stock_adjustments=[],
         )
-        # Missing profit falls back total-cogs=400 for Gross; RB in 1000 out 100.
+        # Missing profit falls back total-cogs=400 Gross; RB in 1000-400=600, out 100.
         self.assertEqual(result["gross_profit"], 400)
-        self.assertEqual(result["remaining_balance"], 900)
+        self.assertEqual(result["remaining_balance"], 500)
 
 
 class OpeningBudgetPermanentTests(unittest.TestCase):
@@ -531,15 +535,15 @@ class RemainingBalancePeriodPaymentTests(unittest.TestCase):
     supplier payment not cutting. Period closing = carry + In - Out."""
 
     def test_dec_closing_and_supplier_payment_100_cut(self):
-        # Dec period flow: sales 10,000, supplier pay 4,000, COGS 300.
+        # Dec: Total Sell 10,000 - Gross 3,000 - pay 4,000 - COGS 300.
         dec = calculate_finance_totals(
             sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
             returns=[], expenses=[{"bucket": "cogs", "amount": 300}],
             payments=[{"kind": "pay", "party_type": "supplier", "amount": 4000}],
             stock_adjustments=[],
         )
-        self.assertEqual((dec["income_in"], dec["income_out"]), (10000, 4300))
-        self.assertEqual(178100 + dec["remaining_balance"], 183800)  # Dec/all-time closing
+        self.assertEqual((dec["income_in"], dec["income_out"]), (7000, 4300))
+        self.assertEqual(178100 + dec["remaining_balance"], 180800)  # Dec/all-time closing
         # Pay supplier Rs100 more today: Dec, month and all-time drop 100.
         after = calculate_finance_totals(
             sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
@@ -547,9 +551,47 @@ class RemainingBalancePeriodPaymentTests(unittest.TestCase):
             payments=[{"kind": "pay", "party_type": "supplier", "amount": 4100}],
             stock_adjustments=[],
         )
-        self.assertEqual(178100 + after["remaining_balance"], 183700)
-        # Jan no movement: period net 0, closing carried 183,800.
+        self.assertEqual(178100 + after["remaining_balance"], 180700)
+        # Jan no movement: period net 0, closing carried 180,800.
         jan = calculate_finance_totals(sales=[], returns=[], expenses=[],
                                        payments=[], stock_adjustments=[])
         self.assertEqual((jan["income_in"], jan["income_out"], jan["remaining_balance"]), (0, 0, 0))
-        self.assertEqual(183800 + jan["remaining_balance"], 183800)
+        self.assertEqual(180800 + jan["remaining_balance"], 180800)
+
+
+class RemainingBalanceTotalSellMinusGrossTests(unittest.TestCase):
+    """User 2026-12-20 01:55: RB show total sell - gross profit before
+    partner allocation, then other formula as before, not direct revenue."""
+
+    def test_exact_example_and_allocation_does_not_move_rb(self):
+        base = dict(
+            sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
+            returns=[], expenses=[{"bucket": "cogs", "amount": 300}],
+            payments=[{"kind": "pay", "party_type": "supplier", "amount": 4000}],
+            stock_adjustments=[], opening_purchase_budget=178100,
+        )
+        result = calculate_finance_totals(**base)
+        # 178100 + 10000 - 3000 - 4000 - 300 = 180800, not 183800.
+        self.assertEqual(result["remaining_balance"], 180800)
+        for source in ("gross_profit_allocation", "net_profit", "other"):
+            allocated = calculate_finance_totals(
+                **base,
+                partner_allocations=[{"kind": "profit_allocation",
+                                      "source": source, "amount": 500}],
+            )
+            self.assertEqual(allocated["remaining_balance"], 180800, source)
+            self.assertEqual(
+                allocated["gross_profit_before_partner_allocation"], 3000)
+        # Screenshot all-time: old direct-revenue RB 285546.5 drops by
+        # Gross before allocation (example gross 200000 here).
+        shot = calculate_finance_totals(
+            sales=[{"subtotal": 625269, "total": 625269, "cogs": 425269,
+                    "profit": 200000}],
+            returns=[], expenses=[],
+            payments=[{"kind": "pay", "party_type": "supplier",
+                       "amount": 519604.3}],
+            stock_adjustments=[{"accounting_target": "remaining_balance",
+                                "remaining_balance_adjustment": 1781.8}],
+            opening_purchase_budget=178100,
+        )
+        self.assertEqual(shot["remaining_balance"], 285546.5 - 200000)

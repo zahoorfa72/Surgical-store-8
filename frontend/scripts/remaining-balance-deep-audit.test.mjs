@@ -12,13 +12,13 @@ const read = (rel) => readFileSync(join(root, rel), "utf8");
 const rm = await import(pathToFileURL(join(root, "frontend/src/utils/report-math.ts")).href);
 
 test("worked example: opening 178100, Day1/Day2/monthly in-out", () => {
-  // Day1 sales income 10000, supplier payment 4000, COGS expense 300.
+  // User correction 2026-12-20: Total Sell 10000 - Gross before
+  // allocation 3000 - supplier payment 4000 - COGS 300 + opening
+  // carry 178100 = 180800 (NOT direct revenue 183800).
   const day1 = rm.remainingBalanceFromReport({ revenue: 10000, grossProfit: 3000, supplierPayments: 4000, cogsExpenses: 300, openingBudget: 178100 });
-  assert.equal(day1, 183800); // in 188100, out 4300
-  // Day2 movement sales 5000 out 1000; closing with carry 183800 = 187800.
-  assert.equal(183800 + rm.remainingBalanceFromReport({ revenue: 5000, supplierPayments: 1000, cogsExpenses: 0 }), 187800);
-  // Monthly in 15000 out 5300 net 9700; 178100+9700=187800.
-  assert.equal(178100 + 15000 - 5300, 187800);
+  assert.equal(day1, 180800);
+  // Supplier payment Rs100 more drops closing by exactly 100.
+  assert.equal(day1 - rm.remainingBalanceFromReport({ revenue: 10000, grossProfit: 3000, supplierPayments: 4100, cogsExpenses: 300, openingBudget: 178100 }), 100);
 });
 
 test("selected-date closing carry + daily/monthly comparison online+offline+UI", () => {
@@ -37,7 +37,9 @@ test("selected-date closing carry + daily/monthly comparison online+offline+UI",
     const ui = read(rel);
     assert.match(ui, /Date-by-date comparison/);
     assert.match(ui, /Monthly comparison/);
-    assert.match(ui, /Income in — Sales income/);
+    assert.match(ui, /Total Sell \(net sales\)/);
+    assert.match(ui, /Less: Gross Profit before partner allocation/);
+    assert.doesNotMatch(ui, /Income in — Sales income/);
     assert.match(ui, /Total income in/);
     assert.match(ui, /Total income out/);
   }

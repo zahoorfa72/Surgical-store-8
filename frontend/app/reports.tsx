@@ -132,9 +132,11 @@ export default function Reports() {
 
           {/* Remaining Balance income in/out + comparison */}
           <Card>
-            <SectionHead icon="wallet" title="Remaining Balance — income in / out" tone={colors.success} />
+            <SectionHead icon="wallet" title="Remaining Balance — Total Sell − Gross Profit before partner allocation" tone={colors.success} />
             <Row label="Opening balance carried forward (includes opening budget once)" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance_opening_carry ?? 0) : data.remaining_balance_opening_carry ?? 0)} />
-            <Row label="Income in — Sales income (net sales)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.sales_income ?? data.revenue) : data.sales_income ?? data.revenue)} />
+            <Row label="Total Sell (net sales)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.total_sell ?? data.revenue) : data.total_sell ?? data.revenue)} />
+            <Row label="Less: Gross Profit before partner allocation" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.gross_profit_before_partner_allocation ?? 0) : data.gross_profit_before_partner_allocation ?? 0)} muted />
+            <Row label="Total Sell − Gross Profit before partner allocation" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.total_sell_minus_gross_profit_before_partner_allocation ?? data.sales_income ?? 0) : data.total_sell_minus_gross_profit_before_partner_allocation ?? data.sales_income ?? 0)} muted />
             <Row label="Income in — Supplier refunds" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_refunds ?? 0) : data.supplier_refunds ?? 0)} muted />
             {Number(data.opening_purchase_budget ?? 0) !== 0 && <Row label="Income in — Opening budget (one time, this period only)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.opening_purchase_budget ?? 0) : data.opening_purchase_budget ?? 0)} muted />}
             <Row label="Income out — Supplier payments" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_payments) : data.supplier_payments)} muted />
@@ -144,7 +146,7 @@ export default function Reports() {
             <Row label="Total income out" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.income_out ?? 0) : data.income_out ?? 0)} />
             <Divider />
             <Row label="Closing Remaining Balance" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance) : data.remaining_balance)} bold tone={Number(data.remaining_balance ?? 0) >= 0 ? "success" : "error"} />
-            <Text style={{ color: colors.muted, fontSize: 12, marginTop: 8 }}>Selected date closing balance = opening balance carried forward + income in − income out. Sales income is shown in full. Cash received from customers ({money(fakeFinanceDisplay ? fakeDisplayAmount(data.customer_receipts) : data.customer_receipts)}) is collection of sales already counted, not counted twice. Operating/personal expenses are not deducted here (operating cuts Gross Profit only).</Text>
+            <Text style={{ color: colors.muted, fontSize: 12, marginTop: 8 }}>Selected date closing balance = opening balance carried forward + Total Sell − Gross Profit before partner allocation − supplier payments − COGS expenses + supplier refunds + opening entries ± adjustment. Partner allocation does not change Remaining Balance. Cash received from customers ({money(fakeFinanceDisplay ? fakeDisplayAmount(data.customer_receipts) : data.customer_receipts)}) is collection of sales already counted, not counted twice. Operating/personal expenses are not deducted here (operating cuts Gross Profit only).</Text>
             {!!data.rb_daily?.length && <>
               <Text style={{ color: colors.onSurface, fontWeight: "700", marginTop: 12, marginBottom: 4 }}>Date-by-date comparison</Text>
               {data.rb_daily.slice(-31).map((row) => (

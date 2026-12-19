@@ -242,6 +242,8 @@ export type ReportSummary = {
   income_in?: number;
   income_out?: number;
   sales_income?: number;
+  total_sell?: number;
+  total_sell_minus_gross_profit_before_partner_allocation?: number;
   rb_daily?: Array<{ date: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
   rb_monthly?: Array<{ month: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
   units_sold: number;
