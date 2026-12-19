@@ -59,6 +59,10 @@ try:
         partner_allocation_totals,
         is_supplier_payment,
         is_supplier_refund,
+        dedupe_payments,
+        dedupe_rows,
+        sale_profit,
+        return_profit,
     )
 except ImportError:
     from finance_math import (
@@ -76,6 +80,10 @@ except ImportError:
         partner_allocation_totals,
         is_supplier_payment,
         is_supplier_refund,
+        dedupe_payments,
+        dedupe_rows,
+        sale_profit,
+        return_profit,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -960,10 +968,30 @@ async def lifespan(app: FastAPI):
         await db.users.create_index("email", unique=True)
         await db.password_resets.create_index("expires_at", expireAfterSeconds=0)
         await db.opening_budget_transactions.create_index("date")
-        # Opening Purchase Budget is now a dated ledger. Clear the old single
-        # amount once, but never touch purchase or other transaction records.
+        # Opening Purchase Budget is now a dated ledger. A legacy single
+        # amount with no ledger rows must be migrated, never cleared:
+        # clearing it silently removed the whole opening fund (e.g.
+        # Rs178,100) from Remaining Balance.
         if not await db.opening_budget_transactions.find({}).to_list(1):
-            await db.budget.update_one({"_id": "singleton"}, {"$set": {"opening_amount": 0.0}})
+            legacy_budget = await db.budget.find_one({"_id": "singleton"})
+            try:
+                legacy_opening = round(float((legacy_budget or {}).get("opening_amount", 0) or 0), 2)
+            except (TypeError, ValueError):
+                legacy_opening = 0.0
+            if legacy_opening:
+                legacy_date = str((legacy_budget or {}).get("updated_at") or (legacy_budget or {}).get("created_at") or "")[:10]
+                try:
+                    datetime.strptime(legacy_date, "%Y-%m-%d")
+                except ValueError:
+                    legacy_date = _store_today()
+                await db.opening_budget_transactions.insert_one({
+                    "amount": legacy_opening,
+                    "date": legacy_date,
+                    "note": "Opening budget (migrated)",
+                    "client_id": "legacy-opening-budget",
+                    "created_at": now_iso(),
+                    "updated_at": now_iso(),
+                })
         await seed_user(ADMIN_EMAIL, "Administrator", ADMIN_PASSWORD, Role.admin)
         await seed_user(PARTNER_EMAIL, "Store Partner", PARTNER_PASSWORD, Role.partner)
         await seed_user(CASHIER_EMAIL, "Front Cashier", CASHIER_PASSWORD, Role.cashier)
@@ -1762,7 +1790,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
             {"_id": ObjectId(adjustment_id)},
             {"$set": {
                 "reason": body.reason.strip(),
-                "date": normalize_transaction_date(body.date, row.get("date") or row.get("created_at")),
+                "date": normalize_transaction_date(body.date, old.get("date") or old.get("created_at")),
                 "net_profit_adjustment": net_adjustment,
                 "remaining_balance_adjustment": balance_adjustment,
                 "gross_profit_adjustment": gross_adjustment,
@@ -1869,7 +1897,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
             "delta": delta,
             "reason": body.reason.strip(),
             "adjustment_type": body.adjustment_type,
-            "date": normalize_transaction_date(body.date, row.get("date") or row.get("created_at")),
+            "date": normalize_transaction_date(body.date, old.get("date") or old.get("created_at")),
             "loss_cost": round(cost, 2),
             "cost_layers_used": cost_layers_used,
             "net_profit_adjustment": net_adjustment,
@@ -2047,17 +2075,21 @@ async def _party_balances() -> dict:
         cid = r.get("customer_id")
         if cid:
             balances[cid] = balances.get(cid, 0.0) - r.get("refund_total", 0)
-    payments = await db.payments.find({"deleted": {"$ne": True}}).to_list(None)
+    payments = dedupe_payments(await db.payments.find({"deleted": {"$ne": True}}).to_list(None))
     for pay in payments:
         pid = pay.get("party_id")
         if not pid:
             continue
         kind = pay.get("kind")
-        if kind in ("pay", "receive"):
+        # Canonical supplier kinds/aliases exactly as Remaining Balance
+        # counts them: an alias payment that cut RB but not the supplier
+        # balance left the amount showing as still owed, so the user
+        # could pay it a second time and cut RB twice.
+        if kind == "receive" or is_supplier_payment(pay):
             # Settling what is owed reduces the outstanding balance.
             settled = float(pay.get("amount", 0) or 0) + float(pay.get("adjustment", 0) or 0)
             balances[pid] = balances.get(pid, 0.0) - settled
-        elif kind in ("supplier_refund", "customer_refund"):
+        elif kind == "customer_refund" or is_supplier_refund(pay):
             # A cash refund clears the credit/receivable that a return created
             # (which had pushed the balance negative), moving it back toward 0.
             amt = float(pay.get("amount", 0) or 0)
@@ -2313,6 +2345,8 @@ async def edit_payment(payment_id: str, body: PaymentIn, _: AdminOnly):
     if not ObjectId.is_valid(body.party_id): raise HTTPException(status_code=404, detail="Party not found")
     party = await db.parties.find_one({"_id": ObjectId(body.party_id), "deleted": {"$ne": True}})
     if not party: raise HTTPException(status_code=404, detail="Party not found")
+    if body.amount < 0:
+        raise HTTPException(status_code=400, detail="Cash amount cannot be negative")
     allowed = ("pay", "supplier_refund") if party["type"] == "supplier" else ("receive", "customer_refund")
     if body.kind.value not in allowed: raise HTTPException(status_code=400, detail=f"Use one of {', '.join(allowed)} for this party")
     bill_ref = await _validate_bill_payment_link(body, party, exclude_payment_id=payment_id)
@@ -2419,8 +2453,14 @@ def opening_budget_public(doc: dict) -> dict:
 
 
 async def _opening_budget_total() -> float:
-    rows = await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).to_list(None)
-    return round(sum(float(row.get("amount", 0) or 0) for row in rows), 2)
+    rows = dedupe_rows(await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).to_list(None))
+    total = 0.0
+    for row in rows:
+        try:
+            total += float(row.get("amount", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+    return round(total, 2)
 
 
 async def _save_opening_budget_total() -> float:
@@ -2528,7 +2568,7 @@ async def get_budget(_: Staff, tz_offset_minutes: int = Query(-300, ge=-840, le=
     doc = await db.budget.find_one({"_id": "singleton"})
     monthly = doc.get("monthly_amount", 0.0) if doc else 0.0
     opening_transactions = await list_opening_budget_transactions(_)
-    opening = round(sum(float(row.get("amount", 0) or 0) for row in opening_transactions), 2)
+    opening = await _opening_budget_total()
     start = range_start("month", tz_offset_minutes)
     end = range_end("month", tz_offset_minutes)
     month_expenses = await db.expenses.find({
@@ -3192,8 +3232,18 @@ async def _ensure_purchase_paid_payment(purchase_doc: dict, body, user: dict) ->
         raise HTTPException(status_code=400, detail=f"Paid amount cannot exceed purchase total Rs {total:.2f}")
     purchase_id = oid(purchase_doc["_id"])
     client_id = f"{body.client_id}:paid" if getattr(body, "client_id", None) else f"purchase:{purchase_id}:paid"
-    existing = await db.payments.find_one({"client_id": client_id, "deleted": {"$ne": True}})
+    existing = await db.payments.find_one({"client_id": client_id})
     if existing:
+        # A deleted paid-at-purchase payment was deliberately reversed;
+        # an offline replay of the purchase must not resurrect it and
+        # cut Remaining Balance again.
+        if existing.get("deleted") is True:
+            return
+        # Replay with a corrected paid amount/date updates the one
+        # linked payment instead of leaving the old cut in place.
+        new_date = normalize_transaction_date(getattr(body, "transaction_date", None) or purchase_doc.get("transaction_date"), purchase_doc.get("created_at"))
+        if round(float(existing.get("amount", 0) or 0), 2) != paid or str(existing.get("transaction_date") or "")[:10] != str(new_date)[:10]:
+            await db.payments.update_one({"_id": existing["_id"]}, {"$set": {"amount": paid, "transaction_date": new_date}})
         return
     supplier_id = purchase_doc.get("supplier_id")
     supplier = await db.parties.find_one({"_id": ObjectId(supplier_id)}) if supplier_id and ObjectId.is_valid(supplier_id) else None
@@ -3215,6 +3265,20 @@ async def _ensure_purchase_paid_payment(purchase_doc: dict, body, user: dict) ->
         "created_at": now_iso(),
     })
 
+
+async def _sync_purchase_paid_payment_date(purchase_id: str, transaction_date: str) -> None:
+    """Paid-at-purchase cash belongs to the purchase's business date.
+
+    Editing the purchase date without moving its linked payment left the
+    Remaining Balance cut in the old period and the purchase in the new.
+    Only the automatic paid-at-purchase payment moves; manual Pay
+    Supplier payments keep their own business date.
+    """
+    rows = await db.payments.find({"purchase_id": purchase_id, "deleted": {"$ne": True}}).to_list(None)
+    for row in rows:
+        cid = str(row.get("client_id") or "")
+        if cid.endswith(":paid") or row.get("note") == "Paid at purchase":
+            await db.payments.update_one({"_id": row["_id"]}, {"$set": {"transaction_date": transaction_date}})
 
 @api.post("/purchases", status_code=201)
 async def create_purchase(body: PurchaseIn, user: Staff):
@@ -3482,6 +3546,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
                 {"$inc": {"quantity": it["quantity"]},
                  "$set": {"purchase_price": it["unit_cost"], "cost_layers": layers, "updated_at": now_iso()}},
             )
+        await _sync_purchase_paid_payment_date(purchase_id, transaction_date)
         updated = await db.purchases.find_one({"_id": ObjectId(purchase_id)})
         return purchase_public(updated)
 
@@ -3526,6 +3591,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
             {"$inc": {"quantity": it.quantity},
              "$set": {"purchase_price": it.unit_cost, "cost_layers": layers, "updated_at": now_iso()}},
         )
+    await _sync_purchase_paid_payment_date(purchase_id, transaction_date)
     updated = await db.purchases.find_one({"_id": ObjectId(purchase_id)})
     return purchase_public(updated)
 
@@ -4599,8 +4665,8 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # Gross Profit must match the profit recorded by Sell for every invoice.
     # This preserves sale-level discounts and the exact purchase-cost layer used
     # when the sale was created/edited. Returns reverse the original sale profit.
-    stored_sale_profit = money_round(sum(_num(s.get("profit", 0)) for s in sales))
-    stored_return_profit = money_round(sum(_num(r.get("refund_profit", 0)) for r in returns))
+    stored_sale_profit = money_round(sum(sale_profit(s) for s in sales))
+    stored_return_profit = money_round(sum(return_profit(r) for r in returns))
     gross_profit = money_round(stored_sale_profit - stored_return_profit)
 
     cogs_goods = money_round(sum(_num(s.get("cogs", 0)) for s in sales) - returns_cogs)
@@ -4621,6 +4687,13 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # Payments cut Remaining Balance in their business-date period
     # (transaction_date, legacy fallback created_at), so a backdated or
     # offline-synced supplier payment does not move period on sync.
+    # Dedupe by client_id BEFORE period filtering, in deterministic
+    # order: deduping inside each period let the same payment cut two
+    # months while All-Time cut once (months summed to double).
+    all_payments = dedupe_payments(sorted(
+        all_payments,
+        key=lambda r: (str(r.get("created_at") or ""), str(r.get("_id") or "")),
+    ))
     payments = []
     for p in all_payments:
         entry = local_business_date(p.get("transaction_date"), p.get("created_at"), tz_offset_minutes)
@@ -4785,16 +4858,32 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     lost_stock_gross_profit_transfer = 0.0
 
     opening_total = 0.0
-    for opening_row in opening_rows:
+    for opening_row in dedupe_rows(opening_rows):
+        # Dateless/invalid opening entries still count in All-Time (and
+        # in a period via created_at fallback): skipping them made the
+        # whole opening fund vanish from Remaining Balance while
+        # Settings still showed it. Corrupt amounts count as 0, never
+        # crash the report into the offline fallback.
+        entry_date = local_business_date(opening_row.get("date"), opening_row.get("created_at"), tz_offset_minutes)
+        if entry_date is None:
+            if opening_period_start is not None or opening_period_end is not None:
+                continue
+        else:
+            if opening_period_start is not None and entry_date < opening_period_start:
+                continue
+            if opening_period_end is not None and entry_date >= opening_period_end:
+                continue
         try:
-            entry_date = datetime.strptime(opening_row.get("date", ""), "%Y-%m-%d").date()
+            opening_total += float(opening_row.get("amount", 0) or 0)
         except (TypeError, ValueError):
             continue
-        if opening_period_start is not None and entry_date < opening_period_start:
-            continue
-        if opening_period_end is not None and entry_date >= opening_period_end:
-            continue
-        opening_total += float(opening_row.get("amount", 0) or 0)
+    if not opening_rows and opening_period_start is None and opening_period_end is None:
+        # Legacy singleton not yet migrated (empty ledger): count it in
+        # All-Time rather than dropping the opening fund entirely.
+        try:
+            opening_total += float((budget_doc or {}).get("opening_amount", 0) or 0)
+        except (TypeError, ValueError):
+            pass
     opening_purchase_budget = money_round(opening_total)
     # Monthly expense budget removed from Remaining Balance (user,
     # 2026-12-19); stored monthly_amount is ignored, not deleted.
@@ -4840,8 +4929,108 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # increasing Remaining Balance. Use pre-transfer gross profit here.
     remaining_balance = finance_totals["remaining_balance"]
 
-    purchase_total = money_round(sum(p.get("total", 0) for p in purchases))
-    purchase_returns_total = money_round(sum(r.get("refund_total", 0) for r in purchase_returns))
+    # Selected-date Remaining Balance (user 2026-12-20): closing balance
+    # = opening carry (all income in/out before the selected period)
+    # + income in - income out inside the selected period. Previously
+    # a period report was only that period's flow and opening budget
+    # counted only in its entry month, so Month/Day Remaining Balance
+    # lost the whole opening fund and prior balance.
+    def _row_date(row, *keys):
+        for key in keys:
+            if row.get(key):
+                return local_business_date(row.get(key) if key != "created_at" else None, row.get("created_at"), tz_offset_minutes)
+        return local_business_date(None, row.get("created_at"), tz_offset_minutes)
+    def _before(row, *keys):
+        if opening_period_start is None:
+            return False
+        d = _row_date(row, *keys)
+        return d is None or d < opening_period_start
+    rb_opening_carry = 0.0
+    if opening_period_start is not None:
+        all_returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
+        all_expenses = await db.expenses.find({"deleted": {"$ne": True}}).to_list(None)
+        opening_before = 0.0
+        for opening_row in dedupe_rows(opening_rows):
+            d = local_business_date(opening_row.get("date"), opening_row.get("created_at"), tz_offset_minutes)
+            if d is None or d < opening_period_start:
+                try:
+                    opening_before += float(opening_row.get("amount", 0) or 0)
+                except (TypeError, ValueError):
+                    pass
+        if not opening_rows:
+            try:
+                opening_before += float((budget_doc or {}).get("opening_amount", 0) or 0)
+            except (TypeError, ValueError):
+                pass
+        carry_totals = calculate_finance_totals(
+            sales=[r for r in all_sales if _before(r, "transaction_date")],
+            returns=[r for r in all_returns if _before(r, "created_at")],
+            expenses=[r for r in all_expenses if _before(r, "transaction_date")],
+            payments=[r for r in all_payments if _before(r, "transaction_date")],
+            stock_adjustments=[r for r in all_adjustments if _before(r, "date")],
+            opening_purchase_budget=money_round(opening_before),
+        )
+        rb_opening_carry = carry_totals["remaining_balance"]
+    remaining_balance = money_round(rb_opening_carry + finance_totals["remaining_balance"])
+    income_in = finance_totals["income_in"]
+    income_out = finance_totals["income_out"]
+
+    # Date-by-date and monthly income in/out comparison for the
+    # selected period. In = sales income (net of returns) + supplier
+    # refunds + opening entries in period + positive RB adjustment.
+    # Out = supplier payments + COGS expenses + negative adjustment.
+    _daily = {}
+    def _add_day(d, inn=0.0, out=0.0):
+        key = d.isoformat() if d is not None else "No date"
+        row = _daily.setdefault(key, {"date": key, "income_in": 0.0, "income_out": 0.0})
+        row["income_in"] += inn
+        row["income_out"] += out
+    for r in dedupe_rows(sales):
+        _add_day(_row_date(r, "transaction_date"), inn=_num(r.get("total", 0)))
+    for r in dedupe_rows(returns):
+        _add_day(_row_date(r, "created_at"), inn=-_num(r.get("refund_total", 0)))
+    for r in payments:
+        if is_supplier_payment(r):
+            _add_day(_row_date(r, "transaction_date"), out=_num(r.get("amount", 0)))
+        elif is_supplier_refund(r):
+            _add_day(_row_date(r, "transaction_date"), inn=_num(r.get("amount", 0)))
+    for r in dedupe_rows(expenses):
+        if r.get("bucket") == "cogs":
+            _add_day(_row_date(r, "transaction_date"), out=_num(r.get("amount", 0)))
+    for opening_row in dedupe_rows(opening_rows):
+        d = local_business_date(opening_row.get("date"), opening_row.get("created_at"), tz_offset_minutes)
+        if (d is None and opening_period_start is None and opening_period_end is None) or (d is not None and (opening_period_start is None or d >= opening_period_start) and (opening_period_end is None or d < opening_period_end)):
+            try:
+                _add_day(d, inn=float(opening_row.get("amount", 0) or 0))
+            except (TypeError, ValueError):
+                pass
+    if not opening_rows and opening_period_start is None and opening_period_end is None:
+        try:
+            legacy_amt = float((budget_doc or {}).get("opening_amount", 0) or 0)
+        except (TypeError, ValueError):
+            legacy_amt = 0.0
+        if legacy_amt:
+            _add_day(local_business_date(None, now_iso(), tz_offset_minutes), inn=legacy_amt)
+    for r in adjustments_in_period:
+        if str(r.get("accounting_target") or "none") in ("remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"):
+            adj = _num(r.get("remaining_balance_adjustment", 0))
+            _add_day(_row_date(r, "date"), inn=max(0.0, adj), out=max(0.0, -adj))
+    rb_daily = []
+    _running = rb_opening_carry
+    for key in sorted(_daily, key=lambda k: (k != "No date", k)):
+        row = _daily[key]
+        net = money_round(row["income_in"] - row["income_out"])
+        _running = money_round(_running + net)
+        rb_daily.append({"date": key, "income_in": money_round(row["income_in"]), "income_out": money_round(row["income_out"]), "net": net, "closing_balance": _running})
+    _monthly = {}
+    for row in rb_daily:
+        mk = row["date"][:7] if row["date"] != "No date" else "No date"
+        m = _monthly.setdefault(mk, {"month": mk, "income_in": 0.0, "income_out": 0.0, "net": 0.0, "closing_balance": row["closing_balance"]})
+        m["income_in"] += row["income_in"]; m["income_out"] += row["income_out"]; m["net"] += row["net"]; m["closing_balance"] = row["closing_balance"]
+    rb_monthly = [{"month": m["month"], "income_in": money_round(m["income_in"]), "income_out": money_round(m["income_out"]), "net": money_round(m["net"]), "closing_balance": m["closing_balance"]} for m in (_monthly[k] for k in sorted(_monthly, key=lambda k: (k != "No date", k)))]
+
+    purchase_total = money_round(sum(_num(p.get("total", 0)) for p in purchases))
+    purchase_returns_total = money_round(sum(_num(r.get("refund_total", 0)) for r in purchase_returns))
     purchase_net = money_round(purchase_total - purchase_returns_total)
 
     # Values returned by the report must always be explicitly derived here.
@@ -4923,6 +5112,12 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "purchase_return_refunds": purchase_return_refunds,
         "net_profit": net_profit,
         "remaining_balance": remaining_balance,
+        "remaining_balance_opening_carry": rb_opening_carry,
+        "income_in": income_in,
+        "income_out": income_out,
+        "sales_income": finance_totals["sales_income"],
+        "rb_daily": rb_daily,
+        "rb_monthly": rb_monthly,
         "units_sold": units_sold,
         "transactions": transactions,
         "purchase_total": purchase_net,

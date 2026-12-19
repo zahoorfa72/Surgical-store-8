@@ -58,11 +58,12 @@ test("online, offline and UI wiring all cut headline profit once", () => {
   assert.match(server, /_check_partner_allocation_cap/);
   assert.match(server, /gross_profit_allocation\|net_profit\|other/);
   const finance = read("backend/finance_math.py");
-  assert.match(finance, /revenue - gross_profit_before_partner_allocation/);
+  assert.doesNotMatch(finance, /revenue - gross_profit_before_partner_allocation/);
+  assert.match(finance, /income_in =/);
 
   const data = read("frontend/src/data.ts");
   assert.match(data, /profitAfterPartnerAllocation\(/);
-  assert.match(data, /grossProfit: roundMoneyHalfUp\(grossProfitBeforeLostStock\)/);
+  assert.match(data, /gross_profit_before_partner_allocation: roundMoneyHalfUp\(grossProfitBeforeLostStock\)/);
   const api = read("frontend/src/api.ts");
   assert.match(api, /available_net_profit: net_profit_before - allocated\.gross - allocated\.net/);
   assert.doesNotMatch(api, /available_net_profit: net_profit - allocated_profit/);

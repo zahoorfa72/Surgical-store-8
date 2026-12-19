@@ -238,6 +238,12 @@ export type ReportSummary = {
   monthly_expenses_budget?: number;
   net_profit: number;
   remaining_balance: number;
+  remaining_balance_opening_carry?: number;
+  income_in?: number;
+  income_out?: number;
+  sales_income?: number;
+  rb_daily?: Array<{ date: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
+  rb_monthly?: Array<{ month: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
   units_sold: number;
   transactions: number;
   purchase_total: number;

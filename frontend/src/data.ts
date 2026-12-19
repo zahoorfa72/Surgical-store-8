@@ -19,6 +19,7 @@ import {
   dayCloseNetCollected, effectiveDiscountTotal, inventoryValue as inventoryValueOf,
   netProfitFromGross, partnerAllocationTotals, profitAfterPartnerAllocation,
   remainingBalanceFromReport, roundMoneyHalfUp, supplierPaymentsTotal, supplierRefundsTotal, unitsSoldNet,
+  dedupeRows, num, saleProfit, returnProfit, isSupplierPayment, isSupplierRefund,
 } from "@/src/utils/report-math";
 
 export const qk = {
@@ -196,48 +197,57 @@ function localReport(range: string): ReportSummary {
     return inRange(iso, range);
   };
   const customPeriod = !!(exactStart || fromStart || toEnd || (monthStart && monthEnd) || (yearStart && yearEnd));
-  const active = <T extends { deleted?: boolean }>(rows: T[]) => rows.filter(r => (r as any).deleted !== true);
-  const filterRows = <T extends { created_at?: string }>(rows: T[]) => active(rows).filter(r => customPeriod ? matchesDate(r.created_at) : inRange(r.created_at, range));
-  const saleRows = active(queryClient.getQueryData<Sale[]>(qk.sales) ?? []);
-  const sales = customPeriod
-    ? saleRows.filter((sale) => matchesDate(sale.transaction_date || sale.created_at))
-    : saleRows.filter((sale) => inRange(sale.transaction_date || sale.created_at, range));
-  const purchaseRows = active(queryClient.getQueryData<Purchase[]>(qk.purchases) ?? []);
-  const purchases = customPeriod
-    ? purchaseRows.filter((purchase) => matchesDate(purchase.transaction_date || purchase.created_at))
-    : purchaseRows.filter((purchase) => inRange(purchase.transaction_date || purchase.created_at, range));
-  const returns = filterRows(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? []);
+  // Valid calendar date only; invalid transaction_date falls back to
+  // created_at like backend local_business_date (2026-13-01 must not
+  // vanish offline while online counts it in December).
+  const validDay = (value: unknown): Date | null => {
+    const raw = String(value ?? "").slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) return null;
+    const d = new Date(raw + "T00:00:00");
+    return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === raw || (!Number.isNaN(d.getTime()) && `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}` === raw) ? d : null;
+  };
+  const rowDay = (row: any, ...keys: string[]): Date | null => {
+    for (const key of keys) {
+      if (key === "created_at") continue;
+      const d = validDay(row?.[key]);
+      if (d) return d;
+    }
+    const created = row?.created_at ? new Date(row.created_at) : null;
+    return created && !Number.isNaN(created.getTime()) ? new Date(created.getFullYear(), created.getMonth(), created.getDate()) : null;
+  };
+  const periodStart: Date | null = exactStart || fromStart || monthStart || yearStart || startOfRange(range);
+  const periodEnd: Date | null = exactEnd || toEnd || monthEnd || yearEnd || (periodStart ? (() => { const e = new Date(periodStart); if (range === "today" || range === "day") e.setDate(e.getDate()+1); else if (range === "week") e.setDate(e.getDate()+7); else if (range === "month") e.setMonth(e.getMonth()+1); else if (range === "year") e.setFullYear(e.getFullYear()+1); else return null; return e; })() : null);
+  const inPeriodDay = (d: Date | null) => {
+    if (!periodStart && !periodEnd) return true;
+    if (!d) return false;
+    return (!periodStart || d >= periodStart) && (!periodEnd || d < periodEnd);
+  };
+  const active = (rows: any[]): any[] => (rows ?? []).filter(r => r?.deleted !== true);
+  const filterRows = (rows: any[]): any[] => active(rows).filter(r => inPeriodDay(rowDay(r, "created_at")));
+  const saleRows = dedupeRows(active(queryClient.getQueryData<Sale[]>(qk.sales) ?? []) as any[]);
+  const sales = saleRows.filter((sale: any) => inPeriodDay(rowDay(sale, "transaction_date")));
+  const purchaseRows = dedupeRows(active(queryClient.getQueryData<Purchase[]>(qk.purchases) ?? []) as any[]);
+  const purchases = purchaseRows.filter((purchase: any) => inPeriodDay(rowDay(purchase, "transaction_date")));
+  const returnRowsAll = dedupeRows(active(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? []) as any[]);
+  const returns = returnRowsAll.filter((r: any) => inPeriodDay(rowDay(r, "created_at")));
   const purchaseReturns = filterRows(queryClient.getQueryData<any[]>(qk.purchaseReturns) ?? []);
-  const expenseRows = active(queryClient.getQueryData<Expense[]>(qk.expenses(undefined)) ?? []);
-  const expenses = customPeriod
-    ? expenseRows.filter((expense) => matchesDate(expense.transaction_date || expense.created_at))
-    : expenseRows.filter((expense) => inRange(expense.transaction_date || expense.created_at, range));
-  const paymentRows = active(queryClient.getQueryData<Payment[]>(qk.payments()) ?? []);
-  const payments = paymentRows.filter((p: any) => customPeriod ? matchesDate(p.transaction_date || p.created_at) : inRange(p.transaction_date || p.created_at, range));
+  const expenseRows = dedupeRows(active(queryClient.getQueryData<Expense[]>(qk.expenses(undefined)) ?? []) as any[]);
+  const expenses = expenseRows.filter((expense: any) => inPeriodDay(rowDay(expense, "transaction_date")));
+  // Dedupe payments before period filtering (same as backend).
+  const paymentRows = dedupeRows(active(queryClient.getQueryData<Payment[]>(qk.payments()) ?? []) as any[]);
+  const payments = paymentRows.filter((p: any) => inPeriodDay(rowDay(p, "transaction_date")));
   const products = active(queryClient.getQueryData<Product[]>(qk.products) ?? []);
   const budget = queryClient.getQueryData<Budget>(qk.budget) ?? { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 };
-  const openingBudgetForRange = (budget.opening_transactions ?? []).filter((row) => {
-    if ((row as any).deleted === true) return false;
-    // Backend skips opening entries with no/invalid date in every range,
-    // including all-time; counting them offline inflated Remaining
-    // Balance by the full entry amount vs online.
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(row.date ?? ""))) return false;
-    if (customPeriod) return matchesDate(row.date);
-    if (range === "all" || range === "custom") return true;
-    const start = startOfRange(range);
-    if (!start) return true;
-    const end = new Date(start);
-    if (range === "today" || range === "day") end.setDate(end.getDate() + 1);
-    else if (range === "week") end.setDate(end.getDate() + 7);
-    else if (range === "month") end.setMonth(end.getMonth() + 1);
-    else if (range === "year") end.setFullYear(end.getFullYear() + 1);
-    const date = new Date(row.date + "T00:00:00");
-    return date >= start && date < end;
-  }).reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
+  const openingRows = dedupeRows((budget.opening_transactions ?? []).filter((row: any) => row.deleted !== true) as any[]);
+  const openingDay = (row: any) => validDay(row.date) || rowDay(row, "created_at");
+  const openingBudgetForRange = openingRows
+    .filter((row: any) => inPeriodDay(openingDay(row)) || (!openingDay(row) && !periodStart && !periodEnd))
+    .reduce((sum: number, row: any) => sum + num(row.amount), 0)
+    + (!openingRows.length && !periodStart && !periodEnd ? num((budget as any).opening_amount) : 0);
 
-  const grossRevenue = sales.reduce((n, s) => n + Number(s.subtotal ?? s.total ?? 0), 0);
-  const salesRevenue = sales.reduce((n, s) => n + Number(s.total ?? 0), 0);
-  const returnsTotal = returns.reduce((n, r) => n + Number(r.refund_total ?? 0), 0);
+  const grossRevenue = sales.reduce((n, s) => n + num(s.subtotal ?? s.total ?? 0), 0);
+  const salesRevenue = sales.reduce((n, s) => n + num(s.total ?? 0), 0);
+  const returnsTotal = returns.reduce((n, r) => n + num(r.refund_total ?? 0), 0);
   const periodAdjustments = uniqueStockAdjustmentRows(filterRows((queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? [])
     .filter((row) => row && row.deleted !== true)
     // Invalid adjustment date falls back to created_at, matching backend
@@ -255,8 +265,8 @@ function localReport(range: string): ReportSummary {
       const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw + "T00:00:00" : raw;
       return customPeriod ? matchesDate(iso) : inRange(iso, range);
     });
-  const storedSaleProfit = sales.reduce((n, s) => n + Number(s.profit ?? 0), 0);
-  const storedReturnProfit = returns.reduce((n, r) => n + Number(r.refund_profit ?? 0), 0);
+  const storedSaleProfit = sales.reduce((n: number, s: any) => n + saleProfit(s), 0);
+  const storedReturnProfit = returns.reduce((n: number, r: any) => n + returnProfit(r), 0);
   const grossProfitBeforeLostStock = storedSaleProfit - storedReturnProfit;
   // Lost/profit stock movements do not rewrite Gross Profit. Any admin-selected
   // effect is routed only through its explicitly selected Net Profit and/or
@@ -269,16 +279,16 @@ function localReport(range: string): ReportSummary {
   // Do not add found-stock value to Net Profit or deduct lost-stock value from it.
   const automaticLostRows: any[] = [];
   const automaticProfitRows: any[] = [];
-  const lostProductsNetProfitDeduction = automaticLostRows.reduce((sum, row) => sum + Math.max(0, Number(row.loss_cost ?? 0)), 0);
-  const profitProductsNetProfitAddition = automaticProfitRows.reduce((sum, row) => sum + Math.max(0, Number(row.loss_cost ?? row.profit_value ?? 0)), 0);
+  const lostProductsNetProfitDeduction = automaticLostRows.reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? 0)), 0);
+  const profitProductsNetProfitAddition = automaticProfitRows.reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)), 0);
   const stockAdjustmentDetail = (row: any, isLoss: boolean) => {
-    const amount = Math.round(Math.max(0, Number(row.loss_cost ?? row.profit_value ?? 0)) * 100) / 100;
+    const amount = Math.round(Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)) * 100) / 100;
     const product = products.find((item) => item.id === String(row.product_id || ""));
     return {
       product_id: String(row.product_id || ""),
       product_name: product?.name ?? row.product_name ?? "Product",
       date: String(row.date || row.created_at || "").slice(0, 10),
-      quantity: Math.abs(Number(row.delta ?? 0)),
+      quantity: Math.abs(num(row.delta ?? 0)),
       reason: String(row.reason || ""),
       purchase_cost: amount,
       net_profit_change: isLoss ? -amount : amount,
@@ -286,31 +296,89 @@ function localReport(range: string): ReportSummary {
   };
   const lostProductsNetProfitDetails = automaticLostRows.map((row) => stockAdjustmentDetail(row, true));
   const profitProductsNetProfitDetails = automaticProfitRows.map((row) => stockAdjustmentDetail(row, false));
-  const cogsGoods = sales.reduce((n, s) => n + Number(s.cogs ?? 0), 0) - returns.reduce((n, r) => n + Number(r.refund_cogs ?? 0), 0);
-  const cogsExpenses = expenses.filter(e => e.bucket === "cogs").reduce((n, e) => n + Number(e.amount ?? 0), 0);
-  const personal = expenses.filter(e => e.bucket === "personal").reduce((n, e) => n + Number(e.amount ?? 0), 0);
-  const operating = expenses.filter(e => e.bucket === "operating").reduce((n, e) => n + Number(e.amount ?? 0), 0);
-  const lostProductsCost = periodAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Math.max(0, Number(row.loss_cost ?? 0)), 0);
-  const profitProductsValue = periodAdjustments.filter((row) => row.adjustment_type === "profit_product").reduce((sum, row) => sum + Math.max(0, Number(row.loss_cost ?? row.profit_value ?? 0)), 0);
+  const cogsGoods = sales.reduce((n, s) => n + num(s.cogs ?? 0), 0) - returns.reduce((n, r) => n + num(r.refund_cogs ?? 0), 0);
+  const cogsExpenses = expenses.filter(e => e.bucket === "cogs").reduce((n, e) => n + num(e.amount ?? 0), 0);
+  const personal = expenses.filter(e => e.bucket === "personal").reduce((n, e) => n + num(e.amount ?? 0), 0);
+  const operating = expenses.filter(e => e.bucket === "operating").reduce((n, e) => n + num(e.amount ?? 0), 0);
+  const lostProductsCost = periodAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? 0)), 0);
+  const profitProductsValue = periodAdjustments.filter((row) => row.adjustment_type === "profit_product").reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)), 0);
   // Route each field independently. Ignore stale values in the non-selected
   // destination on legacy rows so the offline result matches the server exactly.
   const netProfitAdjustment = periodAdjustments
     .filter((row) => ["net_profit", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none")))
-    .reduce((sum, row) => sum + Number(row.net_profit_adjustment ?? 0), 0);
+    .reduce((sum, row) => sum + num(row.net_profit_adjustment ?? 0), 0);
   const remainingBalanceAdjustment = periodAdjustments
     .filter((row) => ["remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none")))
-    .reduce((sum, row) => sum + Number(row.remaining_balance_adjustment ?? 0), 0);
+    .reduce((sum, row) => sum + num(row.remaining_balance_adjustment ?? 0), 0);
   const revenue = salesRevenue - returnsTotal;
   // Cash movement is the actual amount field only. Adjustment is a
   // non-cash settlement/discount and must not be counted as money in hand.
   const supplierPayments = supplierPaymentsTotal(payments as any);
-  const customerReceipts = payments.filter(p => p.kind === "receive").reduce((n, p) => n + Number(p.amount ?? 0), 0);
+  const customerReceipts = payments.filter(p => p.kind === "receive").reduce((n, p) => n + num(p.amount ?? 0), 0);
   const supplierRefunds = supplierRefundsTotal(payments as any);
-  const customerRefunds = payments.filter(p => p.kind === "customer_refund").reduce((n, p) => n + Number(p.amount ?? 0), 0);
-  const purchaseGross = purchases.reduce((n, p) => n + Number(p.total ?? 0), 0);
-  const purchaseReturnsTotal = purchaseReturns.reduce((n, r) => n + Number(r.refund_total ?? 0), 0);
+  const customerRefunds = payments.filter(p => p.kind === "customer_refund").reduce((n, p) => n + num(p.amount ?? 0), 0);
+  const purchaseGross = purchases.reduce((n, p) => n + num(p.total ?? 0), 0);
+  const purchaseReturnsTotal = purchaseReturns.reduce((n, r) => n + num(r.refund_total ?? 0), 0);
   const purchaseTotal = purchaseGross - purchaseReturnsTotal;
   const inventoryValue = inventoryValueOf(products as any);
+
+  // Selected-date closing Remaining Balance (user 2026-12-20):
+  // opening carry (all income in/out before selected period) +
+  // period income in - period income out. Sales income is full net
+  // sales; customer receipts are collection info, not double-counted.
+  const allAdjustmentRows = uniqueStockAdjustmentRows(active(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []));
+  const rbMovement = (rows: { sales: any[]; returns: any[]; expenses: any[]; payments: any[]; adjustments: any[]; opening: number }) => {
+    const inn = rows.sales.reduce((n, r) => n + num(r.total), 0)
+      - rows.returns.reduce((n, r) => n + num(r.refund_total), 0)
+      + supplierRefundsTotal(rows.payments as any) + rows.opening
+      + rows.adjustments.filter((r) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).reduce((n, r) => n + Math.max(0, num(r.remaining_balance_adjustment)), 0);
+    const out = supplierPaymentsTotal(rows.payments as any)
+      + rows.expenses.filter((e) => e.bucket === "cogs").reduce((n, e) => n + num(e.amount), 0)
+      + rows.adjustments.filter((r) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).reduce((n, r) => n + Math.max(0, -num(r.remaining_balance_adjustment)), 0);
+    return { income_in: roundMoneyHalfUp(inn), income_out: roundMoneyHalfUp(out), net: roundMoneyHalfUp(inn - out) };
+  };
+  const beforePeriod = (d: Date | null) => !!periodStart && (!d || d < periodStart);
+  const openingBefore = periodStart ? openingRows.filter((r: any) => { const d = openingDay(r); return !d || d < periodStart; }).reduce((n: number, r: any) => n + num(r.amount), 0) + (!openingRows.length ? num((budget as any).opening_amount) : 0) : 0;
+  const rbOpeningCarry = periodStart ? rbMovement({
+    sales: saleRows.filter((r: any) => beforePeriod(rowDay(r, "transaction_date"))),
+    returns: returnRowsAll.filter((r: any) => beforePeriod(rowDay(r, "created_at"))),
+    expenses: expenseRows.filter((r: any) => beforePeriod(rowDay(r, "transaction_date"))),
+    payments: paymentRows.filter((r: any) => beforePeriod(rowDay(r, "transaction_date"))),
+    adjustments: allAdjustmentRows.filter((r: any) => beforePeriod(validDay(r.date) || rowDay(r, "created_at"))),
+    opening: openingBefore,
+  }).net : 0;
+  const periodMovement = rbMovement({ sales, returns, expenses, payments, adjustments: periodAdjustments, opening: openingBudgetForRange });
+  const incomeIn = periodMovement.income_in;
+  const incomeOut = periodMovement.income_out;
+  const closingRemainingBalance = roundMoneyHalfUp(rbOpeningCarry + periodMovement.net);
+  // Date-by-date + monthly comparison rows for selected period.
+  const dailyMap = new Map<string, { date: string; income_in: number; income_out: number }>();
+  const addDay = (d: Date | null, inn = 0, out = 0) => {
+    const key = d ? `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}` : "No date";
+    const row = dailyMap.get(key) ?? { date: key, income_in: 0, income_out: 0 };
+    row.income_in += inn; row.income_out += out; dailyMap.set(key, row);
+  };
+  sales.forEach((r: any) => addDay(rowDay(r, "transaction_date"), num(r.total)));
+  returns.forEach((r: any) => addDay(rowDay(r, "created_at"), -num(r.refund_total)));
+  payments.forEach((r: any) => { if (isSupplierPayment(r)) addDay(rowDay(r, "transaction_date"), 0, num(r.amount)); else if (isSupplierRefund(r)) addDay(rowDay(r, "transaction_date"), num(r.amount)); });
+  expenses.filter((e: any) => e.bucket === "cogs").forEach((r: any) => addDay(rowDay(r, "transaction_date"), 0, num(r.amount)));
+  openingRows.filter((r: any) => inPeriodDay(openingDay(r)) || (!openingDay(r) && !periodStart && !periodEnd)).forEach((r: any) => addDay(openingDay(r), num(r.amount)));
+  if (!openingRows.length && !periodStart && !periodEnd && num((budget as any).opening_amount)) addDay(new Date(), num((budget as any).opening_amount));
+  periodAdjustments.filter((r: any) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).forEach((r: any) => { const adj = num(r.remaining_balance_adjustment); addDay(validDay(r.date) || rowDay(r, "created_at"), Math.max(0, adj), Math.max(0, -adj)); });
+  let runningBalance = rbOpeningCarry;
+  const rbDaily = [...dailyMap.values()].sort((a, b) => (a.date === "No date" ? -1 : b.date === "No date" ? 1 : a.date.localeCompare(b.date))).map((row) => {
+    const net = roundMoneyHalfUp(row.income_in - row.income_out);
+    runningBalance = roundMoneyHalfUp(runningBalance + net);
+    return { date: row.date, income_in: roundMoneyHalfUp(row.income_in), income_out: roundMoneyHalfUp(row.income_out), net, closing_balance: runningBalance };
+  });
+  const monthlyMap = new Map<string, any>();
+  rbDaily.forEach((row) => {
+    const key = row.date === "No date" ? "No date" : row.date.slice(0, 7);
+    const m = monthlyMap.get(key) ?? { month: key, income_in: 0, income_out: 0, net: 0, closing_balance: row.closing_balance };
+    m.income_in += row.income_in; m.income_out += row.income_out; m.net += row.net; m.closing_balance = row.closing_balance;
+    monthlyMap.set(key, m);
+  });
+  const rbMonthly = [...monthlyMap.values()].map((m) => ({ month: m.month, income_in: roundMoneyHalfUp(m.income_in), income_out: roundMoneyHalfUp(m.income_out), net: roundMoneyHalfUp(m.net), closing_balance: m.closing_balance }));
 
   return {
     range, revenue: roundMoneyHalfUp(revenue), gross_revenue: roundMoneyHalfUp(grossRevenue),
@@ -343,20 +411,13 @@ function localReport(range: string): ReportSummary {
     // offline): COGS expenses route to Remaining Balance only; operating
     // and personal reduce Net Profit only. Operating is cut from Gross
     // Profit only (user, 2026-12-15), never from Remaining Balance.
-    remaining_balance: remainingBalanceFromReport({
-      // Pre-allocation Gross: allocation is a profit share, not cash in,
-      // so it must not inflate Remaining Balance.
-      // Backend rounds each component before the formula; passing
-      // unrounded sums made offline headline differ from its own
-      // displayed rows (and online) by a cent on sub-cent data.
-      revenue: roundMoneyHalfUp(revenue),
-      grossProfit: roundMoneyHalfUp(grossProfitBeforeLostStock),
-      supplierPayments: roundMoneyHalfUp(supplierPayments),
-      cogsExpenses: roundMoneyHalfUp(cogsExpenses),
-      supplierRefunds: roundMoneyHalfUp(supplierRefunds),
-      openingBudget: roundMoneyHalfUp(openingBudgetForRange),
-      remainingBalanceAdjustment: roundMoneyHalfUp(remainingBalanceAdjustment),
-    }),
+    remaining_balance: closingRemainingBalance,
+    remaining_balance_opening_carry: rbOpeningCarry,
+    income_in: incomeIn,
+    income_out: incomeOut,
+    sales_income: roundMoneyHalfUp(revenue),
+    rb_daily: rbDaily,
+    rb_monthly: rbMonthly,
     units_sold: unitsSoldNet(sales, returns),
     net_profit: profitAfterPartnerAllocation({
       grossProfitBeforeAllocation: grossProfitBeforeLostStock,
@@ -367,7 +428,7 @@ function localReport(range: string): ReportSummary {
     }).netProfit,
     transactions: sales.length, purchase_total: roundMoneyHalfUp(purchaseTotal), purchase_gross: roundMoneyHalfUp(purchaseGross), purchase_returns_total: roundMoneyHalfUp(purchaseReturnsTotal), inventory_value: inventoryValue,
     product_count: products.length,
-    low_stock: products.filter(p => Number(p.quantity ?? 0) <= Number(p.low_stock_threshold ?? 0)),
+    low_stock: products.filter(p => num(p.quantity ?? 0) <= num(p.low_stock_threshold ?? 0)),
   };
 }
 
@@ -441,18 +502,41 @@ export function useBudget() {
 export function useUsers() {
   return useQuery({ queryKey: qk.users, queryFn: () => localOrFetch(qk.users, () => apiRequest<AppUser[]>("/users"), []) });
 }
+async function loadReportCaches(): Promise<void> {
+  // Reports/Offline Tools may open before Overview ever loaded the
+  // ledgers localReport sums; missing cache silently dropped opening
+  // budget / supplier payments / adjustments offline. Fill missing
+  // caches only (localOrFetch never overwrites pending optimistic data).
+  const jobs: Array<[readonly unknown[], string, any]> = [
+    [qk.sales, "/sales", []], [qk.purchases, "/purchases", []],
+    [qk.returns, "/returns", []], [qk.purchaseReturns, "/purchase-returns", []],
+    [qk.expenses(undefined), "/expenses", []], [qk.payments(), "/payments", []],
+    [qk.products, "/products", []],
+    [qk.budget, "/budget", { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 }],
+    [["partner-transactions"], "/partner-transactions", []],
+  ];
+  await Promise.all(jobs.map(async ([key, path, fallback]) => {
+    if (queryClient.getQueryData(key as any) !== undefined) return;
+    try {
+      const value = await localOrFetch(key as any, () => apiRequest<any>(path), fallback);
+      if (queryClient.getQueryData(key as any) === undefined) queryClient.setQueryData(key as any, value);
+    } catch { /* offline fresh install: localReport uses what exists */ }
+  }));
+  await loadLocalStockAdjustments();
+}
+
 export function useReport(range: string, enabled = true) {
   const exactDate = range.startsWith("date:") ? range.slice(5) : null;
   const cacheRange = exactDate ? `date:${exactDate}` : range;
   return useQuery({ enabled, queryKey: qk.report(cacheRange), queryFn: async () => {
     if ((await getConnectionMode()) === "offline") {
-      await loadLocalStockAdjustments();
+      await loadReportCaches();
       return localReport(range);
     }
     if (!(await online()) || await hasPendingWrites()) {
       // Pending writes are only in the local cache; a server report
       // would silently exclude them.
-      await loadLocalStockAdjustments();
+      await loadReportCaches();
       return localReport(range);
     }
     try {
@@ -462,7 +546,7 @@ export function useReport(range: string, enabled = true) {
         : `/reports/summary?range=${encodeURIComponent(range)}&tz_offset_minutes=${tzOffsetMinutes}`;
       return await apiRequest<ReportSummary>(url);
     } catch {
-      await loadLocalStockAdjustments();
+      await loadReportCaches();
       return localReport(range);
     }
   }});

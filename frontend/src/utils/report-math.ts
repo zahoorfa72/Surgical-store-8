@@ -115,7 +115,7 @@ export function profitAfterPartnerAllocation(input: {
   };
 }
 
-export type PaymentRow = { kind?: string; party_type?: string; amount?: number; client_id?: string; deleted?: boolean };
+export type PaymentRow = { kind?: string; party_type?: string; amount?: number; client_id?: string | null; deleted?: boolean };
 const SUPPLIER_PAYMENT_KINDS = new Set(["pay", "supplier_payment", "payment", "paid"]);
 const SUPPLIER_REFUND_KINDS = new Set(["supplier_refund", "refund_from_supplier"]);
 function isSupplierParty(row: PaymentRow): boolean {
@@ -137,6 +137,27 @@ export function dedupePayments<T extends PaymentRow>(rows: T[] = []): T[] {
     out.push(row);
   }
   return out;
+}
+export function dedupeRows<T extends { client_id?: string | null }>(rows: T[] = []): T[] {
+  const seen = new Set<string>(); const out: T[] = [];
+  for (const row of rows ?? []) {
+    const cid = String((row as any)?.client_id ?? "").trim();
+    if (cid) { if (seen.has(cid)) continue; seen.add(cid); }
+    out.push(row);
+  }
+  return out;
+}
+/** Corrupt/non-numeric amount counts as 0 (backend _amount), never NaN-poisons a total. */
+export function num(value: unknown): number {
+  const n = Number(value ?? 0);
+  return Number.isFinite(n) ? n : 0;
+}
+/** Legacy sale profit fallback: total - cogs when profit is missing. */
+export function saleProfit(row: { profit?: number; total?: number; cogs?: number }): number {
+  return row.profit == null ? num(row.total) - num(row.cogs) : num(row.profit);
+}
+export function returnProfit(row: { refund_profit?: number; refund_total?: number; refund_cogs?: number }): number {
+  return row.refund_profit == null ? num(row.refund_total) - num(row.refund_cogs) : num(row.refund_profit);
 }
 export function supplierPaymentsTotal(rows: PaymentRow[] = []): number {
   return roundMoneyHalfUp(dedupePayments(rows).filter(isSupplierPayment).reduce((n, p) => n + (Number(p.amount ?? 0) || 0), 0));
@@ -161,9 +182,11 @@ export function remainingBalanceFromReport(input: {
     const num = Number(value ?? 0);
     return Number.isFinite(num) ? num : 0;
   };
+  // Income-balance model (user 2026-12-20): full sales income is IN,
+  // Gross Profit is no longer subtracted (grossProfit param kept for
+  // caller compatibility and deliberately ignored).
   return roundMoneyHalfUp(
     n(input.revenue)
-    - n(input.grossProfit)
     - n(input.supplierPayments)
     - n(input.cogsExpenses)
     + n(input.supplierRefunds)
@@ -187,8 +210,9 @@ export function paymentBalanceEffect(
 ): number {
   const amt = Number(amount ?? 0);
   const adj = Number(adjustment ?? 0);
-  if (kind === "pay" || kind === "receive") return -(amt + adj);
-  if (kind === "supplier_refund" || kind === "customer_refund") return amt - adj;
+  const k = String(kind ?? "").trim().toLowerCase();
+  if (k === "receive" || SUPPLIER_PAYMENT_KINDS.has(k)) return -(amt + adj);
+  if (k === "customer_refund" || SUPPLIER_REFUND_KINDS.has(k)) return amt - adj;
   return 0;
 }
 

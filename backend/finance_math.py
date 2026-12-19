@@ -78,6 +78,31 @@ def dedupe_payments(rows):
     return out
 
 
+# Replay/restore duplicates must count once in every finance collection,
+# not only payments: a duplicated sale/return/expense/adjustment client_id
+# otherwise moves Remaining Balance twice online while the offline report
+# dedupes adjustments.
+dedupe_rows = dedupe_payments
+
+
+def sale_profit(row) -> float:
+    """Stored profit, with legacy fallback total-cogs when profit missing.
+
+    RB uses revenue - gross profit; a legacy/restored sale with profit
+    missing counted as 0 inflated RB by the whole COGS (sale 1,500,
+    cogs 1,000, profit missing -> RB +1,500 instead of +1,000).
+    """
+    if row.get("profit") is None:
+        return _amount(row, "total") - _amount(row, "cogs")
+    return _amount(row, "profit")
+
+
+def return_profit(row) -> float:
+    if row.get("refund_profit") is None:
+        return _amount(row, "refund_total") - _amount(row, "refund_cogs")
+    return _amount(row, "refund_profit")
+
+
 def partner_allocation_source(row: Mapping[str, Any]):
     """Which profit a partner allocation cuts: "gross", "net" or "other".
 
@@ -122,11 +147,11 @@ def calculate_finance_totals(
     # collection here defensively so a stale cache/caller cannot resurrect
     # a deleted sale, return, expense, payment or reversed adjustment
     # (e.g. a deleted Rs1,000 sale must not add Rs1,000 to Net Sales).
-    sales = [row for row in sales if row.get("deleted") is not True]
-    returns = [row for row in returns if row.get("deleted") is not True]
-    expenses = [row for row in expenses if row.get("deleted") is not True]
+    sales = dedupe_rows([row for row in sales if row.get("deleted") is not True])
+    returns = dedupe_rows([row for row in returns if row.get("deleted") is not True])
+    expenses = dedupe_rows([row for row in expenses if row.get("deleted") is not True])
     payments = dedupe_payments([row for row in payments if row.get("deleted") is not True])
-    stock_adjustments = [row for row in stock_adjustments if row.get("deleted") is not True]
+    stock_adjustments = dedupe_rows([row for row in stock_adjustments if row.get("deleted") is not True])
 
     gross_revenue = money_round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales))
     sales_revenue = money_round(sum(_amount(row, "total") for row in sales))
@@ -138,8 +163,8 @@ def calculate_finance_totals(
     discount_total = money_round(max(0.0, gross_revenue - sales_revenue))
 
     gross_profit_before_partner_allocation = money_round(
-        sum(_amount(row, "profit") for row in sales)
-        - sum(_amount(row, "refund_profit") for row in returns)
+        sum(sale_profit(row) for row in sales)
+        - sum(return_profit(row) for row in returns)
     )
     allocation = partner_allocation_totals(partner_allocations)
     # A Gross-source allocation cuts Gross Profit (and therefore Net once,
@@ -200,13 +225,18 @@ def calculate_finance_totals(
     # Remaining Balance keeps the pre-allocation Gross Profit: allocation is
     # a profit share, not cash in, so cutting Gross there would manufacture
     # cash and inflate Remaining Balance by the allocation amount.
-    remaining_balance = money_round(
-        revenue - gross_profit_before_partner_allocation
-        - supplier_payments - cogs_expenses
-        + supplier_refunds
-        + float(opening_purchase_budget or 0.0)
-        + remaining_balance_adjustment
-    )
+    # Income-balance model (user, 2026-12-20: "remaining balance must
+    # show income balance from sells ... how much income in and out"):
+    # sales income (net sales after discount/returns, full amount
+    # including profit) is IN; supplier payments + COGS expenses are
+    # OUT. Previously RB subtracted Gross Profit, so only COGS
+    # recovered showed and sales income/profit was invisible in RB.
+    # Customer receipts are cash collection of already-counted sales
+    # income, shown separately, never double-counted. Operating
+    # expenses still do not cut RB (user setting, PR #75).
+    income_in = money_round(revenue + supplier_refunds + float(opening_purchase_budget or 0.0) + max(0.0, remaining_balance_adjustment))
+    income_out = money_round(supplier_payments + cogs_expenses + max(0.0, -remaining_balance_adjustment))
+    remaining_balance = money_round(income_in - income_out)
 
     return {
         "gross_revenue": gross_revenue,
@@ -234,6 +264,9 @@ def calculate_finance_totals(
         "net_profit_adjustment": net_profit_adjustment,
         "remaining_balance_adjustment": remaining_balance_adjustment,
         "net_profit": net_profit,
+        "income_in": income_in,
+        "income_out": income_out,
+        "sales_income": revenue,
         "remaining_balance": remaining_balance,
     }
 
