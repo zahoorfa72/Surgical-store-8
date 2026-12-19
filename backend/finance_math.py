@@ -85,6 +85,98 @@ def dedupe_payments(rows):
 dedupe_rows = dedupe_payments
 
 
+def opening_budget_movement(rows, legacy_amount=0.0, period_start=None, period_end=None):
+    """Opening budget counts ONLY ONCE and remains permanent (user,
+    2026-12-20: "The opening budget count only one and it remain
+    permanent if i delete transaction of opening budget or add
+    transaction then amount change").
+
+    An entry is Income In only in its transaction period; in every
+    later selected period it is in opening carry, never In again.
+    Delete removes exactly that entry once (deleted tombstone wins
+    over a replayed active copy, same client_id/id); duplicate replay
+    counts once. Legacy singleton counts once ONLY when no ledger row
+    has ever existed, so deleting the last entry cannot resurrect it
+    and ledger + Settings total never double-count. Dateless entries
+    are permanent (carry before a period, In for all-time/to-date).
+    Rows may carry "_entry_date" (date) pre-parsed by the caller;
+    otherwise a YYYY-MM-DD "date" is parsed here.
+    Mirrors openingBudgetMovement in frontend report-math.ts.
+    """
+    from datetime import date as _date
+
+    raw = list(rows or [])
+
+    def _key(row):
+        return str(row.get("client_id") or "").strip() or str(
+            row.get("id") or row.get("_id") or "").strip()
+
+    deleted_keys = {_key(r) for r in raw if r.get("deleted") is True and _key(r)}
+    seen = set()
+    active = []
+    for row in raw:
+        if row.get("deleted") is True:
+            continue
+        key = _key(row)
+        if key and (key in deleted_keys or key in seen):
+            continue
+        if key:
+            seen.add(key)
+        active.append(row)
+
+    def _day(row):
+        entry = row.get("_entry_date")
+        if entry is not None:
+            return entry
+        raw_day = str(row.get("date") or "")[:10]
+        try:
+            return _date.fromisoformat(raw_day)
+        except ValueError:
+            return None
+
+    in_period = 0.0
+    carry_before = 0.0
+    total = 0.0
+    in_period_rows = []
+
+    def _classify(amount, day, row=None):
+        nonlocal in_period, carry_before, total
+        total += amount
+        if day is not None and period_start is not None and day < period_start:
+            carry_before += amount
+            return
+        if day is not None and period_end is not None and day >= period_end:
+            total -= amount
+            return
+        if day is None and period_start is not None:
+            carry_before += amount
+            return
+        in_period += amount
+        if row is not None:
+            in_period_rows.append(row)
+
+    for row in active:
+        _classify(_amount(row, "amount"), _day(row), row)
+    legacy = 0.0
+    if not raw:
+        try:
+            legacy = float(legacy_amount or 0.0)
+        except (TypeError, ValueError):
+            legacy = 0.0
+        if legacy:
+            _classify(legacy, None)
+    return {
+        "in_period": money_round(in_period),
+        "carry_before": money_round(carry_before),
+        "total": money_round(total),
+        "total_active": money_round(
+            sum(_amount(r, "amount") for r in active) + legacy),
+        "legacy_counted": legacy != 0,
+        "active_rows": active,
+        "in_period_rows": in_period_rows,
+    }
+
+
 def sale_profit(row) -> float:
     """Stored profit, with legacy fallback total-cogs when profit missing.
 

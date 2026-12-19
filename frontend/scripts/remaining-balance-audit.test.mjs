@@ -198,10 +198,13 @@ test("balance movements list only Remaining Balance movements", () => {
 // never online. Valid date required both sides; deleted rows excluded.
 test("opening budget entries: deleted excluded, dateless counts all-time/carry not vanish", () => {
   const data = read("frontend/src/data.ts");
-  assert.match(data, /openingRows = dedupeRows\(\(budget\.opening_transactions \?\? \[\]\)\.filter\(\(row: any\) => row\.deleted !== true\)/);
+  // One-count permanent helper: deleted tombstone wins, legacy only
+  // when no ledger row ever existed, dateless carries forward.
+  assert.match(data, /openingBudgetMovement\(/);
   assert.match(data, /openingDay/);
   const server = read("backend/server.py");
-  assert.match(server, /opening_rows = await db\.opening_budget_transactions\.find\(\{"deleted": \{"\$ne": True\}\}\)/);
+  assert.match(server, /opening_rows = await db\.opening_budget_transactions\.find\(\{\}\)/);
+  assert.match(server, /opening_budget_movement\(/);
 });
 
 // 14. Sub-cent components: backend rounds each component first; offline

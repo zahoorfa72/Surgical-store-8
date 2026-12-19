@@ -486,3 +486,41 @@ class RemainingBalanceDeepAuditTests(unittest.TestCase):
         # Missing profit falls back total-cogs=400 for Gross; RB in 1000 out 100.
         self.assertEqual(result["gross_profit"], 400)
         self.assertEqual(result["remaining_balance"], 900)
+
+
+class OpeningBudgetPermanentTests(unittest.TestCase):
+    """User 2026-12-20: opening counts once, permanent; delete/add
+    transaction changes amount exactly once."""
+
+    def test_once_permanent_delete_add_edit_duplicate_legacy(self):
+        from datetime import date
+        from finance_math import opening_budget_movement
+        opening = [{"id": "o1", "client_id": "legacy-opening-budget",
+                    "amount": 178100, "date": "2026-11-15"}]
+        m = opening_budget_movement(opening, 178100, date(2026, 11, 1), date(2026, 12, 1))
+        self.assertEqual((m["in_period"], m["carry_before"], m["total"]), (178100, 0, 178100))
+        m = opening_budget_movement(opening, 178100, date(2026, 12, 1), date(2027, 1, 1))
+        self.assertEqual((m["in_period"], m["carry_before"]), (0, 178100))
+        m = opening_budget_movement(opening, 178100, date(2026, 10, 1), date(2026, 11, 1))
+        self.assertEqual(m["total"], 0)
+        deleted = [{**opening[0], "deleted": True}]
+        for start, end in [(date(2026, 11, 1), date(2026, 12, 1)),
+                           (date(2026, 12, 1), date(2027, 1, 1)), (None, None)]:
+            m = opening_budget_movement(deleted, 178100, start, end)
+            self.assertEqual((m["total"], m["total_active"]), (0, 0))
+        m = opening_budget_movement(deleted + opening, 178100)
+        self.assertEqual(m["total"], 0)
+        m = opening_budget_movement(opening + [{**opening[0], "id": "copy"}])
+        self.assertEqual(m["total"], 178100)
+        added = opening + [{"id": "o2", "client_id": "add-1", "amount": 10000, "date": "2026-12-10"}]
+        m = opening_budget_movement(added, 178100, date(2026, 12, 1), date(2027, 1, 1))
+        self.assertEqual((m["carry_before"], m["in_period"], m["total"]), (178100, 10000, 188100))
+        m = opening_budget_movement(added, 178100, date(2027, 1, 1), date(2027, 2, 1))
+        self.assertEqual((m["in_period"], m["carry_before"]), (0, 188100))
+        edited = [opening[0], {"id": "o2", "client_id": "add-1", "amount": 12500, "date": "2026-12-10"}]
+        m = opening_budget_movement(edited, 0, date(2027, 1, 1), date(2027, 2, 1))
+        self.assertEqual(m["carry_before"], 190600)
+        m = opening_budget_movement([], 178100, date(2026, 12, 1), date(2027, 1, 1))
+        self.assertEqual((m["carry_before"], m["in_period"]), (178100, 0))
+        m = opening_budget_movement([], 178100)
+        self.assertEqual((m["in_period"], m["total"]), (178100, 178100))

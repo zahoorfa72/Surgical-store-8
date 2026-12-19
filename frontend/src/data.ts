@@ -19,7 +19,7 @@ import {
   dayCloseNetCollected, effectiveDiscountTotal, inventoryValue as inventoryValueOf,
   netProfitFromGross, partnerAllocationTotals, profitAfterPartnerAllocation,
   remainingBalanceFromReport, roundMoneyHalfUp, supplierPaymentsTotal, supplierRefundsTotal, unitsSoldNet,
-  dedupeRows, num, saleProfit, returnProfit, isSupplierPayment, isSupplierRefund,
+  dedupeRows, num, saleProfit, returnProfit, isSupplierPayment, isSupplierRefund, openingBudgetMovement,
 } from "@/src/utils/report-math";
 
 export const qk = {
@@ -238,12 +238,21 @@ function localReport(range: string): ReportSummary {
   const payments = paymentRows.filter((p: any) => inPeriodDay(rowDay(p, "transaction_date")));
   const products = active(queryClient.getQueryData<Product[]>(qk.products) ?? []);
   const budget = queryClient.getQueryData<Budget>(qk.budget) ?? { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 };
-  const openingRows = dedupeRows((budget.opening_transactions ?? []).filter((row: any) => row.deleted !== true) as any[]);
+  // Opening budget counts only once and remains permanent (user,
+  // 2026-12-20): In only in its transaction period, opening carry in
+  // every later period; delete/add/edit move it exactly once; legacy
+  // singleton only when no ledger row ever existed (deleted last entry
+  // must not resurrect it, ledger + Settings total never double).
   const openingDay = (row: any) => validDay(row.date) || rowDay(row, "created_at");
-  const openingBudgetForRange = openingRows
-    .filter((row: any) => inPeriodDay(openingDay(row)) || (!openingDay(row) && !periodStart && !periodEnd))
-    .reduce((sum: number, row: any) => sum + num(row.amount), 0)
-    + (!openingRows.length && !periodStart && !periodEnd ? num((budget as any).opening_amount) : 0);
+  const isoDay = (d: Date | null) => d ? `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}` : null;
+  const openingMovement = openingBudgetMovement(
+    ((budget.opening_transactions ?? []) as any[]).map((row: any) => ({ ...row, date: isoDay(openingDay(row)) })),
+    num((budget as any).opening_amount),
+    isoDay(periodStart),
+    isoDay(periodEnd),
+  );
+  const openingRows = openingMovement.activeRows as any[];
+  const openingBudgetForRange = openingMovement.inPeriod;
 
   const grossRevenue = sales.reduce((n, s) => n + num(s.subtotal ?? s.total ?? 0), 0);
   const salesRevenue = sales.reduce((n, s) => n + num(s.total ?? 0), 0);
@@ -338,7 +347,7 @@ function localReport(range: string): ReportSummary {
     return { income_in: roundMoneyHalfUp(inn), income_out: roundMoneyHalfUp(out), net: roundMoneyHalfUp(inn - out) };
   };
   const beforePeriod = (d: Date | null) => !!periodStart && (!d || d < periodStart);
-  const openingBefore = periodStart ? openingRows.filter((r: any) => { const d = openingDay(r); return !d || d < periodStart; }).reduce((n: number, r: any) => n + num(r.amount), 0) + (!openingRows.length ? num((budget as any).opening_amount) : 0) : 0;
+  const openingBefore = openingMovement.carryBefore;
   const rbOpeningCarry = periodStart ? rbMovement({
     sales: saleRows.filter((r: any) => beforePeriod(rowDay(r, "transaction_date"))),
     returns: returnRowsAll.filter((r: any) => beforePeriod(rowDay(r, "created_at"))),
@@ -362,8 +371,11 @@ function localReport(range: string): ReportSummary {
   returns.forEach((r: any) => addDay(rowDay(r, "created_at"), -num(r.refund_total)));
   payments.forEach((r: any) => { if (isSupplierPayment(r)) addDay(rowDay(r, "transaction_date"), 0, num(r.amount)); else if (isSupplierRefund(r)) addDay(rowDay(r, "transaction_date"), num(r.amount)); });
   expenses.filter((e: any) => e.bucket === "cogs").forEach((r: any) => addDay(rowDay(r, "transaction_date"), 0, num(r.amount)));
-  openingRows.filter((r: any) => inPeriodDay(openingDay(r)) || (!openingDay(r) && !periodStart && !periodEnd)).forEach((r: any) => addDay(openingDay(r), num(r.amount)));
-  if (!openingRows.length && !periodStart && !periodEnd && num((budget as any).opening_amount)) addDay(new Date(), num((budget as any).opening_amount));
+  // Daily/monthly: opening is In only on its transaction date (later
+  // months show it in closing carry, never as In again). Legacy
+  // singleton has no transaction date: No-date row, counted once.
+  (openingMovement.inPeriodRows as any[]).forEach((r: any) => addDay(r.date ? new Date(r.date + "T00:00:00") : null, num(r.amount)));
+  if (openingMovement.legacyCounted && openingMovement.inPeriod) addDay(null, num((budget as any).opening_amount));
   periodAdjustments.filter((r: any) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).forEach((r: any) => { const adj = num(r.remaining_balance_adjustment); addDay(validDay(r.date) || rowDay(r, "created_at"), Math.max(0, adj), Math.max(0, -adj)); });
   let runningBalance = rbOpeningCarry;
   const rbDaily = [...dailyMap.values()].sort((a, b) => (a.date === "No date" ? -1 : b.date === "No date" ? 1 : a.date.localeCompare(b.date))).map((row) => {

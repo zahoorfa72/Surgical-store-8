@@ -16,7 +16,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportRevenue, fakeReportProfit, fakeReportNetProfit, getFinanceDetailDrilldown, setFakeFinanceDisplay, notifyFakeFinanceDisplay } from "@/src/utils/finance-display";
 import { useProfitVisibility, updateProfitVisibilityCache } from "@/src/security/finance-security";
 import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
-import { isSupplierPayment, isSupplierRefund, supplierPaymentsTotal, supplierRefundsTotal } from "@/src/utils/report-math";
+import { isSupplierPayment, isSupplierRefund, supplierPaymentsTotal, supplierRefundsTotal, openingBudgetMovement } from "@/src/utils/report-math";
 
 const displayFinanceAmount = (value: unknown, fake: boolean) => fake ? fakeDisplayAmount(value) : Number(value ?? 0) || 0;
 // Remaining Balance statement rows: a negative component flips the sign
@@ -287,9 +287,15 @@ export default function Dashboard() {
   const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
   const balanceSupplierPayments = supplierPaymentsTotal(balanceDayPayments);
   const balanceSupplierRefunds = supplierRefundsTotal(balanceDayPayments);
-  const openingBudgetForBalanceRange = (budget?.opening_transactions ?? [])
-    .filter((entry: any) => entry.deleted !== true && inBalanceRange(entry.date))
-    .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
+  // Opening counts once, permanent: In in transaction period, carry
+  // in later periods; deleted/duplicate never counts again.
+  const openingMovementForBalance = openingBudgetMovement(
+    (budget?.opening_transactions ?? []) as any[],
+    Number((budget as any)?.opening_amount ?? 0),
+    selectedBalanceFrom || null,
+    selectedBalanceTo ? (() => { const d = new Date(selectedBalanceTo + "T00:00:00"); d.setDate(d.getDate() + 1); return d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0"); })() : null,
+  );
+  const openingBudgetForBalanceRange = openingMovementForBalance.inPeriod;
   const balanceAllTime = Number(allTimeReport?.remaining_balance ?? 0);
   // Operating expenses are cut from Gross Profit only (Net Profit), not
   // from Remaining Balance (user, 2026-12-15).
@@ -301,7 +307,8 @@ export default function Dashboard() {
   // Fallback only while canonical report loads: sales income in full
   // (gross profit is no longer subtracted, user 2026-12-20).
   const balanceDayRemaining =
-    balanceDayRevenue - balanceDayCogsExpense
+    openingMovementForBalance.carryBefore
+    + balanceDayRevenue - balanceDayCogsExpense
     - balanceSupplierPayments + balanceSupplierRefunds
     + openingBudgetForBalanceRange
     + balanceDayAdjustment;
@@ -418,8 +425,11 @@ export default function Dashboard() {
   // Recomputing locally from the list caches while taking the adjustment
   // from the report mixed two sources and could disagree with both.
   const selectedPeriodRemaining = Number(data?.remaining_balance ?? 0);
-  const openingBudgetForOverviewPeriod = (budget?.opening_transactions ?? [])
-    .filter((entry: any) => inOverviewBalancePeriod(entry.date))
+  const openingBudgetForOverviewPeriod = openingBudgetMovement(
+    (budget?.opening_transactions ?? []) as any[],
+    Number((budget as any)?.opening_amount ?? 0),
+  ).activeRows
+    .filter((entry: any) => inOverviewBalancePeriod(entry.date ?? undefined))
     .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
   const periodBalanceLabel = range === "day" ? "Selected Day Remaining" : range === "week" ? "Selected Week Remaining" : range === "month" ? "Selected Month Remaining" : range === "year" ? "Selected Year Remaining" : range === "custom" ? "Selected Dates Remaining" : "Period Remaining";
 
@@ -771,7 +781,7 @@ export default function Dashboard() {
                     />
                     <Card>
                       <Text style={styles.detailHeader}>Remaining balance — {selectedBalanceFrom ? isoToDisplay(selectedBalanceFrom) : "All dates"}{selectedBalanceTo ? " to " + isoToDisplay(selectedBalanceTo) : " onward"}</Text>
-                      <PLRow label="Opening balance (carried from before selected date)" value={money(displayFinanceAmount(balanceSelectedReport?.remaining_balance_opening_carry ?? 0, fakeFinanceDisplay))} />
+                      <PLRow label="Opening balance (carried from before selected date)" value={money(displayFinanceAmount(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore, fakeFinanceDisplay))} />
                       <PLRow label="Income in — Sales income (net sales)" value={plusRow(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
                       <PLRow label="COGS expenses" value={minusRow(displayFinanceAmount(balanceStatement.cogsExpenses, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier payments" value={minusRow(displayFinanceAmount(balanceStatement.supplierPayments, fakeFinanceDisplay))} muted />

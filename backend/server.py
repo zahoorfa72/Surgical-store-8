@@ -63,6 +63,7 @@ try:
         dedupe_rows,
         sale_profit,
         return_profit,
+        opening_budget_movement,
     )
 except ImportError:
     from finance_math import (
@@ -84,6 +85,7 @@ except ImportError:
         dedupe_rows,
         sale_profit,
         return_profit,
+        opening_budget_movement,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -2453,14 +2455,46 @@ def opening_budget_public(doc: dict) -> dict:
 
 
 async def _opening_budget_total() -> float:
-    rows = dedupe_rows(await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).to_list(None))
-    total = 0.0
-    for row in rows:
+    # Ledger is truth once any row exists (even deleted): deleting the
+    # last entry must change the amount, never resurrect the legacy
+    # singleton. Singleton counts once only with no ledger rows ever.
+    rows = await db.opening_budget_transactions.find({}).to_list(None)
+    legacy = 0.0
+    if not rows:
+        budget_doc = await db.budget.find_one({"_id": "singleton"})
         try:
-            total += float(row.get("amount", 0) or 0)
+            legacy = float((budget_doc or {}).get("opening_amount", 0) or 0)
         except (TypeError, ValueError):
-            continue
-    return round(total, 2)
+            legacy = 0.0
+    return opening_budget_movement(rows, legacy)["total_active"]
+
+
+async def _migrate_legacy_opening_budget() -> None:
+    """Insert the legacy singleton as one permanent ledger entry before
+    the first add/edit, so adding a transaction cannot lose Rs178,100
+    (ledger total replacing singleton) and it counts exactly once."""
+    if await db.opening_budget_transactions.find({}).to_list(1):
+        return
+    budget_doc = await db.budget.find_one({"_id": "singleton"})
+    try:
+        legacy = round(float((budget_doc or {}).get("opening_amount", 0) or 0), 2)
+    except (TypeError, ValueError):
+        legacy = 0.0
+    if not legacy:
+        return
+    legacy_date = str((budget_doc or {}).get("updated_at") or (budget_doc or {}).get("created_at") or "")[:10]
+    try:
+        datetime.strptime(legacy_date, "%Y-%m-%d")
+    except ValueError:
+        legacy_date = _store_today()
+    await db.opening_budget_transactions.insert_one({
+        "amount": legacy,
+        "date": legacy_date,
+        "note": "Opening budget (migrated)",
+        "client_id": "legacy-opening-budget",
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    })
 
 
 async def _save_opening_budget_total() -> float:
@@ -2484,7 +2518,10 @@ async def create_opening_budget_transaction(body: OpeningBudgetTransactionIn, _:
     if body.client_id:
         existing = await db.opening_budget_transactions.find_one({"client_id": body.client_id})
         if existing:
+            # Replay counts once; replay after delete must not
+            # resurrect the deleted entry (amount stays changed).
             return opening_budget_public(existing)
+    await _migrate_legacy_opening_budget()
     try:
         parsed_date = datetime.strptime(body.date, "%Y-%m-%d")
     except ValueError:
@@ -2517,7 +2554,7 @@ async def update_opening_budget_transaction(transaction_id: str, body: OpeningBu
         "note": body.note.strip(),
         "updated_at": now_iso(),
     }
-    result = await db.opening_budget_transactions.update_one({"_id": parsed_id}, {"$set": update})
+    result = await db.opening_budget_transactions.update_one({"_id": parsed_id, "deleted": {"$ne": True}}, {"$set": update})
     if not result.matched_count:
         raise HTTPException(status_code=404, detail="Opening budget transaction not found")
     await _save_opening_budget_total()
@@ -2531,8 +2568,14 @@ async def delete_opening_budget_transaction(transaction_id: str, _: AdminOnly):
         parsed_id = ObjectId(transaction_id)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid transaction ID")
-    result = await db.opening_budget_transactions.delete_many({"_id": parsed_id})
-    if not result.deleted_count:
+    # Soft-delete tombstone: hard delete let a replayed create with the
+    # same client_id resurrect the entry and let startup migration
+    # re-insert the legacy singleton. Deleted amount stays removed.
+    result = await db.opening_budget_transactions.update_one(
+        {"_id": parsed_id, "deleted": {"$ne": True}},
+        {"$set": {"deleted": True, "deleted_at": now_iso(), "updated_at": now_iso()}},
+    )
+    if not result.matched_count:
         raise HTTPException(status_code=404, detail="Opening budget transaction not found")
     await _save_opening_budget_total()
     return {"ok": True}
@@ -2544,11 +2587,7 @@ async def _enforce_opening_budget_cap(new_total: float, exclude_purchase_id: Opt
     could spend past the cap and only a later edit was blocked."""
     # Ledger total, but never below a legacy singleton value that predates
     # the ledger (the old edit-time cap read the singleton).
-    budget_doc = await db.budget.find_one({"_id": "singleton"})
-    opening_budget = max(
-        await _opening_budget_total(),
-        float((budget_doc or {}).get("opening_amount", 0) or 0),
-    )
+    opening_budget = await _opening_budget_total()
     if opening_budget <= 0:
         return
     query: dict = {"deleted": {"$ne": True}}
@@ -2591,6 +2630,7 @@ async def set_budget(body: BudgetIn, _: AdminOnly):
         # adjustment (negative when reduced) so the edit is real and
         # auditable in the Opening Budget list, never silently ignored.
         target = round(max(0.0, float(body.opening_amount)), 2)
+        await _migrate_legacy_opening_budget()
         current = await _opening_budget_total()
         delta = round(target - current, 2)
         if abs(delta) >= 0.005:
@@ -4719,7 +4759,9 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # Budgets are configured store-level values and are added exactly once
     # to the reported balance, including selected periods and All-Time.
     budget_doc = await db.budget.find_one({"_id": "singleton"})
-    opening_rows = await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).to_list(None)
+    # All rows incl. deleted tombstones: presence of any ledger row
+    # means legacy singleton must not count again (delete stays deleted).
+    opening_rows = await db.opening_budget_transactions.find({}).to_list(None)
     # Use the user's local calendar dates for budget entries (the ledger stores
     # YYYY-MM-DD dates, not timestamps) so the amount is credited to its actual day.
     opening_period_start = None
@@ -4857,34 +4899,17 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     lost_stock_transfers = []
     lost_stock_gross_profit_transfer = 0.0
 
-    opening_total = 0.0
-    for opening_row in dedupe_rows(opening_rows):
-        # Dateless/invalid opening entries still count in All-Time (and
-        # in a period via created_at fallback): skipping them made the
-        # whole opening fund vanish from Remaining Balance while
-        # Settings still showed it. Corrupt amounts count as 0, never
-        # crash the report into the offline fallback.
-        entry_date = local_business_date(opening_row.get("date"), opening_row.get("created_at"), tz_offset_minutes)
-        if entry_date is None:
-            if opening_period_start is not None or opening_period_end is not None:
-                continue
-        else:
-            if opening_period_start is not None and entry_date < opening_period_start:
-                continue
-            if opening_period_end is not None and entry_date >= opening_period_end:
-                continue
-        try:
-            opening_total += float(opening_row.get("amount", 0) or 0)
-        except (TypeError, ValueError):
-            continue
-    if not opening_rows and opening_period_start is None and opening_period_end is None:
-        # Legacy singleton not yet migrated (empty ledger): count it in
-        # All-Time rather than dropping the opening fund entirely.
-        try:
-            opening_total += float((budget_doc or {}).get("opening_amount", 0) or 0)
-        except (TypeError, ValueError):
-            pass
-    opening_purchase_budget = money_round(opening_total)
+    # Opening budget counts only once and remains permanent (user,
+    # 2026-12-20): In only in its transaction period, carry in every
+    # later period, delete/add/edit move it exactly once, legacy
+    # singleton only when no ledger row ever existed.
+    _opening_movement = opening_budget_movement(
+        [{**row, "_entry_date": local_business_date(row.get("date"), row.get("created_at"), tz_offset_minutes)} for row in opening_rows],
+        _num((budget_doc or {}).get("opening_amount", 0)),
+        opening_period_start,
+        opening_period_end,
+    )
+    opening_purchase_budget = _opening_movement["in_period"]
     # Monthly expense budget removed from Remaining Balance (user,
     # 2026-12-19); stored monthly_amount is ignored, not deleted.
     monthly_expenses_budget = 0.0
@@ -4949,19 +4974,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     if opening_period_start is not None:
         all_returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
         all_expenses = await db.expenses.find({"deleted": {"$ne": True}}).to_list(None)
-        opening_before = 0.0
-        for opening_row in dedupe_rows(opening_rows):
-            d = local_business_date(opening_row.get("date"), opening_row.get("created_at"), tz_offset_minutes)
-            if d is None or d < opening_period_start:
-                try:
-                    opening_before += float(opening_row.get("amount", 0) or 0)
-                except (TypeError, ValueError):
-                    pass
-        if not opening_rows:
-            try:
-                opening_before += float((budget_doc or {}).get("opening_amount", 0) or 0)
-            except (TypeError, ValueError):
-                pass
+        opening_before = _opening_movement["carry_before"]
         carry_totals = calculate_finance_totals(
             sales=[r for r in all_sales if _before(r, "transaction_date")],
             returns=[r for r in all_returns if _before(r, "created_at")],
@@ -4997,20 +5010,12 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     for r in dedupe_rows(expenses):
         if r.get("bucket") == "cogs":
             _add_day(_row_date(r, "transaction_date"), out=_num(r.get("amount", 0)))
-    for opening_row in dedupe_rows(opening_rows):
-        d = local_business_date(opening_row.get("date"), opening_row.get("created_at"), tz_offset_minutes)
-        if (d is None and opening_period_start is None and opening_period_end is None) or (d is not None and (opening_period_start is None or d >= opening_period_start) and (opening_period_end is None or d < opening_period_end)):
-            try:
-                _add_day(d, inn=float(opening_row.get("amount", 0) or 0))
-            except (TypeError, ValueError):
-                pass
-    if not opening_rows and opening_period_start is None and opening_period_end is None:
-        try:
-            legacy_amt = float((budget_doc or {}).get("opening_amount", 0) or 0)
-        except (TypeError, ValueError):
-            legacy_amt = 0.0
-        if legacy_amt:
-            _add_day(local_business_date(None, now_iso(), tz_offset_minutes), inn=legacy_amt)
+    # Daily/monthly: opening In only on transaction date; later months
+    # carry it in closing, never In again. Legacy/dateless: No date.
+    for opening_row in _opening_movement["in_period_rows"]:
+        _add_day(opening_row.get("_entry_date"), inn=_num(opening_row.get("amount", 0)))
+    if _opening_movement["legacy_counted"] and _opening_movement["in_period"]:
+        _add_day(None, inn=_opening_movement["in_period"])
     for r in adjustments_in_period:
         if str(r.get("accounting_target") or "none") in ("remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"):
             adj = _num(r.get("remaining_balance_adjustment", 0))
