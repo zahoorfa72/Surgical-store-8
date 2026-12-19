@@ -273,12 +273,27 @@ def _adjustment_date_str(row: dict) -> str:
 
 
 def normalize_transaction_date(value: Optional[str], fallback: Optional[str] = None) -> str:
-    """Return a validated YYYY-MM-DD business date without changing the record timestamp."""
-    raw = str(value or fallback or now_iso()).strip()[:10]
-    try:
-        return datetime.strptime(raw, "%Y-%m-%d").date().isoformat()
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Invalid transaction date. Use YYYY-MM-DD.")
+    """Return a validated YYYY-MM-DD business date without changing the record timestamp.
+
+    A timestamp fallback is converted to the store-local (Karachi) day:
+    slicing the UTC timestamp filed 00:00-04:59 Karachi entries a day
+    early, moving their Remaining Balance effect to the wrong period.
+    """
+    raw_value = str(value or "").strip()
+    if raw_value:
+        try:
+            return datetime.strptime(raw_value[:10], "%Y-%m-%d").date().isoformat()
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid transaction date. Use YYYY-MM-DD.")
+    raw_fallback = str(fallback or "").strip()
+    if raw_fallback:
+        try:
+            if len(raw_fallback) <= 10:
+                return datetime.strptime(raw_fallback[:10], "%Y-%m-%d").date().isoformat()
+            return datetime.fromisoformat(raw_fallback.replace("Z", "+00:00")).astimezone(STORE_TZ).date().isoformat()
+        except (TypeError, ValueError):
+            pass
+    return _store_today()
 
 
 def _transaction_date_matches(row: dict, start: Optional[datetime], end: Optional[datetime], tz_offset_minutes: int = 0) -> bool:
@@ -1625,7 +1640,7 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
     )
     row = {
         "product_id": body.product_id, "product_name": product.get("name", ""), "delta": delta, "reason": body.reason.strip(),
-        "adjustment_type": body.adjustment_type, "date": body.date or _store_today(),
+        "adjustment_type": body.adjustment_type, "date": normalize_transaction_date(body.date),
         "loss_cost": round(loss_cost, 2),
         "cost_layers_used": cost_layers_used,
         # None and inventory-only are strictly stock valuation/quantity changes.
@@ -1741,7 +1756,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
             {"_id": ObjectId(adjustment_id)},
             {"$set": {
                 "reason": body.reason.strip(),
-                "date": body.date or now_iso()[:10],
+                "date": normalize_transaction_date(body.date, row.get("date") or row.get("created_at")),
                 "net_profit_adjustment": net_adjustment,
                 "remaining_balance_adjustment": balance_adjustment,
                 "gross_profit_adjustment": gross_adjustment,
@@ -1848,7 +1863,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
             "delta": delta,
             "reason": body.reason.strip(),
             "adjustment_type": body.adjustment_type,
-            "date": body.date or now[:10],
+            "date": normalize_transaction_date(body.date, row.get("date") or row.get("created_at")),
             "loss_cost": round(cost, 2),
             "cost_layers_used": cost_layers_used,
             "net_profit_adjustment": net_adjustment,
@@ -2389,7 +2404,7 @@ def opening_budget_public(doc: dict) -> dict:
 
 
 async def _opening_budget_total() -> float:
-    rows = await db.opening_budget_transactions.find({}).to_list(None)
+    rows = await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).to_list(None)
     return round(sum(float(row.get("amount", 0) or 0) for row in rows), 2)
 
 
@@ -2405,7 +2420,7 @@ async def _save_opening_budget_total() -> float:
 
 @api.get("/opening-budget-transactions")
 async def list_opening_budget_transactions(_: Staff):
-    rows = await db.opening_budget_transactions.find({}).sort([("date", -1), ("created_at", -1)]).to_list(None)
+    rows = await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).sort([("date", -1), ("created_at", -1)]).to_list(None)
     return [opening_budget_public(row) for row in rows]
 
 
@@ -3863,11 +3878,22 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
         "deleted": {"$ne": True},
         "_id": {"$ne": ObjectId(return_id)},
     }).to_list(None)
+    # Pricing lots: this return keeps its original position. Only returns
+    # created BEFORE it consume earlier price lots; later returns must not
+    # re-price it (no-op edit of first of two returns 3+3 on 5@100+5@200
+    # used to change refund 300 -> 400, phantom -Rs60 Remaining Balance).
+    # The quantity cap still counts every other return.
+    def _return_order(r: dict):
+        return (str(r.get("created_at") or ""), str(r.get("_id") or ""))
     already: dict[str, float] = {}
+    already_all: dict[str, float] = {}
     for previous_return in prev:
         for previous_item in previous_return.get("items", []):
             pid = str(previous_item["product_id"])
-            already[pid] = already.get(pid, 0.0) + float(previous_item.get("quantity", 0) or 0)
+            qty_prev = float(previous_item.get("quantity", 0) or 0)
+            already_all[pid] = already_all.get(pid, 0.0) + qty_prev
+            if _return_order(previous_return) < _return_order(row):
+                already[pid] = already.get(pid, 0.0) + qty_prev
 
     # Reverse the current return in memory (quantity and exact lot composition).
     current_item_qty: dict[str, float] = {}
@@ -3918,12 +3944,15 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
         if not lines:
             raise HTTPException(status_code=400, detail="Item was not part of this sale")
         already_qty = already.get(product_id, 0.0) + returned_in_this_edit.get(product_id, 0.0)
+        if already_all.get(product_id, 0.0) + returned_in_this_edit.get(product_id, 0.0) + qty > sold_qty[product_id] + 1e-9:
+            remaining = sold_qty[product_id] - already_all.get(product_id, 0.0) - returned_in_this_edit.get(product_id, 0.0)
+            raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         try:
             segments = price_lot_segments(
                 lines, already_returned_qty=already_qty, return_qty=qty,
             )
         except ValueError:
-            remaining = sold_qty[product_id] - already_qty
+            remaining = sold_qty[product_id] - already_all.get(product_id, 0.0) - returned_in_this_edit.get(product_id, 0.0)
             raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         original_layers = []
         for line in lines:
@@ -4094,11 +4123,19 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
         "deleted": {"$ne": True},
         "_id": {"$ne": ObjectId(return_id)},
     }).to_list(None)
+    # Same original-position rule as edit_return: only earlier purchase
+    # returns consume earlier cost lots; cap counts every other return.
+    def _return_order(r: dict):
+        return (str(r.get("created_at") or ""), str(r.get("_id") or ""))
     already: dict[str, float] = {}
+    already_all: dict[str, float] = {}
     for previous_return in prev:
         for previous_item in previous_return.get("items", []):
             pid = str(previous_item["product_id"])
-            already[pid] = already.get(pid, 0.0) + float(previous_item.get("quantity", 0) or 0)
+            qty_prev = float(previous_item.get("quantity", 0) or 0)
+            already_all[pid] = already_all.get(pid, 0.0) + qty_prev
+            if _return_order(previous_return) < _return_order(row):
+                already[pid] = already.get(pid, 0.0) + qty_prev
 
     # Duplicate lines at different costs are price lots in bill order
     # (see create_purchase_return).
@@ -4154,13 +4191,16 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
         if not lines:
             raise HTTPException(status_code=400, detail="Item was not part of this purchase")
         already_qty = already.get(product_id, 0.0) + returned_in_this_edit.get(product_id, 0.0)
+        if already_all.get(product_id, 0.0) + returned_in_this_edit.get(product_id, 0.0) + qty > purchased_qty[product_id] + 1e-9:
+            remaining = purchased_qty[product_id] - already_all.get(product_id, 0.0) - returned_in_this_edit.get(product_id, 0.0)
+            raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         try:
             segments = price_lot_segments(
                 lines, already_returned_qty=already_qty, return_qty=qty,
                 price_key="unit_cost",
             )
         except ValueError:
-            remaining = purchased_qty[product_id] - already_qty
+            remaining = purchased_qty[product_id] - already_all.get(product_id, 0.0) - returned_in_this_edit.get(product_id, 0.0)
             raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         state = product_states[product_id]
         if qty > float(state["quantity"]) + 1e-9:
@@ -4389,7 +4429,18 @@ async def report_inventory_usage(
 
 @api.get("/reports/summary")
 async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int = Query(0, ge=-840, le=840), date: Optional[str] = None):
-    start = range_start(range, tz_offset_minutes)
+    # Unknown ranges used to fall through to all-time silently (and
+    # range=day got lifetime opening budget); invalid month/year 500'd
+    # in range_start before the try block. Validate up front.
+    if range.startswith("date:") and not date:
+        date = range.split(":", 1)[1]
+        range = "today"
+    if range not in ("today", "day", "week", "month", "year", "all") and not range.startswith(("month:", "year:", "date-range:")):
+        raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD or YYYY-MM.")
+    try:
+        start = range_start(range, tz_offset_minutes)
+    except (ValueError, IndexError):
+        raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD or YYYY-MM.")
     end = None
     try:
         if date:
@@ -4456,6 +4507,13 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "deleted": {"$ne": True},
         **transaction_date_query(start, end, tz_offset_minutes),
     }).to_list(None)
+    # DB string comparison cannot reject invalid business dates
+    # ("2026-13-01" sorts inside December); re-check with the tolerant
+    # matcher, which falls back to created_at like the offline report.
+    if start is not None or end is not None:
+        sales = [r for r in sales if _transaction_date_matches(r, start, end, tz_offset_minutes)]
+        expenses = [r for r in expenses if _transaction_date_matches(r, start, end, tz_offset_minutes)]
+        purchases = [r for r in purchases if _transaction_date_matches(r, start, end, tz_offset_minutes)]
     returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
     purchase_returns = await db.purchase_returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
     products = await db.products.find({"deleted": {"$ne": True}}).to_list(None)
@@ -4467,37 +4525,42 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
 
     # Gross Revenue is before invoice discounts (subtotal); Revenue is the
     # actual billed sale total after invoice discounts and before returns.
-    gross_revenue = money_round(sum(float(s.get("subtotal", s.get("total", 0)) or 0) for s in sales))
-    sales_revenue = money_round(sum(float(s.get("total", 0) or 0) for s in sales))
-    returns_total = money_round(sum(float(r.get("refund_total", 0) or 0) for r in returns))
-    returns_cogs = money_round(sum(float(r.get("refund_cogs", 0) or 0) for r in returns))
+    def _num(value) -> float:
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    gross_revenue = money_round(sum(_num(s.get("subtotal", s.get("total", 0))) for s in sales))
+    sales_revenue = money_round(sum(_num(s.get("total", 0)) for s in sales))
+    returns_total = money_round(sum(_num(r.get("refund_total", 0)) for r in returns))
+    returns_cogs = money_round(sum(_num(r.get("refund_cogs", 0)) for r in returns))
     revenue = money_round(sales_revenue - returns_total)  # net sales after discounts and returns
     # Gross Profit must match the profit recorded by Sell for every invoice.
     # This preserves sale-level discounts and the exact purchase-cost layer used
     # when the sale was created/edited. Returns reverse the original sale profit.
-    stored_sale_profit = money_round(sum(float(s.get("profit", 0) or 0) for s in sales))
-    stored_return_profit = money_round(sum(float(r.get("refund_profit", 0) or 0) for r in returns))
+    stored_sale_profit = money_round(sum(_num(s.get("profit", 0)) for s in sales))
+    stored_return_profit = money_round(sum(_num(r.get("refund_profit", 0)) for r in returns))
     gross_profit = money_round(stored_sale_profit - stored_return_profit)
 
-    cogs_goods = money_round(sum(s.get("cogs", 0) for s in sales) - returns_cogs)
+    cogs_goods = money_round(sum(_num(s.get("cogs", 0)) for s in sales) - returns_cogs)
     units_sold = (
         sum(sum(float(i.get("quantity", 0) or 0) for i in s.get("items", []) or []) for s in sales)
         - sum(sum(float(i.get("quantity", 0) or 0) for i in r.get("items", []) or []) for r in returns)
     )
     transactions = len(sales)
 
-    cogs_expenses = money_round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "cogs"))
-    operating_expenses = money_round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "operating"))
-    personal_expenses = money_round(sum(e.get("amount", 0) for e in expenses if e.get("bucket") == "personal"))
+    cogs_expenses = money_round(sum(_num(e.get("amount", 0)) for e in expenses if e.get("bucket") == "cogs"))
+    operating_expenses = money_round(sum(_num(e.get("amount", 0)) for e in expenses if e.get("bucket") == "operating"))
+    personal_expenses = money_round(sum(_num(e.get("amount", 0)) for e in expenses if e.get("bucket") == "personal"))
     # Keep every profit component explicit before calculating Remaining Balance.
     cogs_total = money_round(cogs_goods + cogs_expenses)
     total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
     payments = await db.payments.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    supplier_payments = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "pay"))
-    customer_receipts = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "receive"))
-    supplier_refunds = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "supplier_refund"))
-    customer_refunds = money_round(sum(p.get("amount", 0) for p in payments if p.get("kind") == "customer_refund"))
+    supplier_payments = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "pay"))
+    customer_receipts = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "receive"))
+    supplier_refunds = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "supplier_refund"))
+    customer_refunds = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "customer_refund"))
 
     # Required store formula:
     # Remaining Balance = Net Sales - Gross Profit - Supplier Payments
@@ -4507,7 +4570,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # Budgets are configured store-level values and are added exactly once
     # to the reported balance, including selected periods and All-Time.
     budget_doc = await db.budget.find_one({"_id": "singleton"})
-    opening_rows = await db.opening_budget_transactions.find({}).to_list(None)
+    opening_rows = await db.opening_budget_transactions.find({"deleted": {"$ne": True}}).to_list(None)
     # Use the user's local calendar dates for budget entries (the ledger stores
     # YYYY-MM-DD dates, not timestamps) so the amount is credited to its actual day.
     opening_period_start = None
@@ -4527,9 +4590,9 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     elif range.startswith("year:"):
         opening_period_start = datetime.strptime(range.split(":", 1)[1], "%Y").date()
         opening_period_end = opening_period_start.replace(year=opening_period_start.year + 1)
-    elif range in ("today", "week", "month", "year"):
+    elif range in ("today", "day", "week", "month", "year"):
         local_today = (datetime.now(timezone.utc) - timedelta(minutes=tz_offset_minutes)).date()
-        if range == "today":
+        if range in ("today", "day"):
             opening_period_start = local_today
             opening_period_end = local_today + timedelta(days=1)
         elif range == "week":
@@ -4657,7 +4720,9 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             continue
         opening_total += float(opening_row.get("amount", 0) or 0)
     opening_purchase_budget = money_round(opening_total)
-    monthly_expenses_budget = money_round(float((budget_doc or {}).get("monthly_amount", 0) or 0))
+    # Monthly expense budget removed from Remaining Balance (user,
+    # 2026-12-19); stored monthly_amount is ignored, not deleted.
+    monthly_expenses_budget = 0.0
 
     # Single tested calculation source for all server-side finance totals.
     finance_totals = calculate_finance_totals(

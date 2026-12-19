@@ -98,7 +98,13 @@ class DocumentCursor:
     async def to_list(self,length):
         rows=await self.store._find(self.name,self.query)
         if self.sort_key:
-            rows.sort(key=lambda x:_cmp(x.get(self.sort_key)) if x.get(self.sort_key) is not None else "", reverse=self.sort_direction<0)
+            # Mongo-style sort([("date",-1),("created_at",-1)]) used by
+            # opening-budget / partner-transaction lists: storing the list
+            # as sort_key crashed with unhashable type once a row existed,
+            # 500-ing GET /budget and making budget saves report failure.
+            specs = self.sort_key if isinstance(self.sort_key, (list, tuple)) else [(self.sort_key, self.sort_direction)]
+            for key, direction in reversed(specs):
+                rows.sort(key=lambda x, k=key: _cmp(x.get(k)) if x.get(k) is not None else "", reverse=direction<0)
         return rows if not length or length<0 else rows[:length]
 
 class DocumentCollection:

@@ -7,7 +7,8 @@
  *                       COGS expenses do NOT reduce Net Profit.
  *   Remaining Balance = Net Sales - Gross Profit - supplier payments
  *                       - COGS expenses + supplier refunds
- *                       + opening budget + monthly budget (+ adjustments)
+ *                       + opening budget only (+ adjustments); monthly
+ *                       expense budget removed 2026-12-19, ignored if passed
  *                       Operating expenses are cut from Gross Profit only
  *                       (user, 2026-12-15), never from Remaining Balance.
  *   Partner allocation cuts the profit it was taken from (user,
@@ -124,15 +125,20 @@ export function remainingBalanceFromReport(input: {
   monthlyBudget?: number;
   remainingBalanceAdjustment?: number;
 }): number {
+  // A corrupt non-numeric component must count as 0 (backend _amount),
+  // not poison the whole balance to NaN -> Rs0.
+  const n = (value: unknown) => {
+    const num = Number(value ?? 0);
+    return Number.isFinite(num) ? num : 0;
+  };
   return roundMoneyHalfUp(
-    Number(input.revenue ?? 0)
-    - Number(input.grossProfit ?? 0)
-    - Number(input.supplierPayments ?? 0)
-    - Number(input.cogsExpenses ?? 0)
-    + Number(input.supplierRefunds ?? 0)
-    + Number(input.openingBudget ?? 0)
-    + Number(input.monthlyBudget ?? 0)
-    + Number(input.remainingBalanceAdjustment ?? 0),
+    n(input.revenue)
+    - n(input.grossProfit)
+    - n(input.supplierPayments)
+    - n(input.cogsExpenses)
+    + n(input.supplierRefunds)
+    + n(input.openingBudget)
+    + n(input.remainingBalanceAdjustment),
   );
 }
 
