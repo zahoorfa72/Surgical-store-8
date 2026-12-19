@@ -14,6 +14,8 @@ from finance_math import (
     price_lot_segments,
     discounted_return_refund,
     allocate_net_refund,
+    partner_allocation_source,
+    partner_allocation_totals,
 )
 
 
@@ -169,6 +171,77 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["gross_profit"], 32.00)
         self.assertEqual(result["net_profit"], 27.00)
         self.assertEqual(result["remaining_balance"], 36.00)  # +Rs3 operating no longer cut here
+
+class PartnerAllocationProfitTests(unittest.TestCase):
+    # User example 2026-12-19: Gross Rs2,850, operating Rs400, personal
+    # Rs200 => Net Rs2,250. Allocate Rs500.
+    def totals(self, allocations):
+        return calculate_finance_totals(
+            [{"subtotal": 10000, "total": 10000, "cogs": 7150, "profit": 2850}],
+            [],
+            [{"bucket": "operating", "amount": 400},
+             {"bucket": "personal", "amount": 200}],
+            [], [],
+            partner_allocations=allocations,
+        )
+
+    def test_no_allocation_baseline(self):
+        result = self.totals([])
+        self.assertEqual(result["gross_profit"], 2850)
+        self.assertEqual(result["net_profit"], 2250)
+
+    def test_allocate_500_from_net_cuts_net_only(self):
+        result = self.totals([{"kind": "profit_allocation", "source": "net_profit", "amount": 500}])
+        self.assertEqual(result["gross_profit"], 2850)
+        self.assertEqual(result["net_profit"], 1750)
+        self.assertEqual(result["partner_allocation_net_profit"], 500)
+        # Available must not double-cut: before 2250 - allocated 500 = 1750,
+        # which is exactly the headline Net Profit after allocation.
+        self.assertEqual(
+            result["net_profit_before_partner_allocation"] - result["partner_allocation_total"],
+            result["net_profit"],
+        )
+
+    def test_allocate_500_from_gross_cuts_gross_and_net_once(self):
+        result = self.totals([{"kind": "profit_allocation", "source": "gross_profit_allocation", "amount": 500}])
+        self.assertEqual(result["gross_profit"], 2350)
+        self.assertEqual(result["net_profit"], 1750)  # not 1250: cut once
+        self.assertEqual(result["partner_allocation_gross_profit"], 500)
+
+    def test_legacy_gross_profit_source_allocation_means_net(self):
+        # Old client stored source="gross_profit" on every allocation while
+        # meaning Net; history must not suddenly cut Gross.
+        result = self.totals([{"kind": "profit_allocation", "source": "gross_profit", "amount": 500}])
+        self.assertEqual(result["gross_profit"], 2850)
+        self.assertEqual(result["net_profit"], 1750)
+        self.assertEqual(partner_allocation_source(
+            {"kind": "profit_allocation", "source": "gross_profit"}), "net")
+
+    def test_other_source_cuts_neither_and_remaining_balance_unchanged(self):
+        baseline = self.totals([])
+        for source in ("net_profit", "gross_profit_allocation", "other"):
+            result = self.totals([{"kind": "profit_allocation", "source": source, "amount": 500}])
+            # Allocation is a profit share, not cash in: Remaining Balance
+            # must not move (gross-source must not manufacture Rs500 cash).
+            self.assertEqual(result["remaining_balance"], baseline["remaining_balance"])
+        other = self.totals([{"kind": "profit_allocation", "source": "other", "amount": 500}])
+        self.assertEqual(other["gross_profit"], 2850)
+        self.assertEqual(other["net_profit"], 2250)
+        self.assertEqual(other["partner_allocation_other"], 500)
+        self.assertEqual(other["partner_allocation_total"], 0)
+
+    def test_delete_or_edit_allocation_restores_exactly(self):
+        active = self.totals([{"kind": "profit_allocation", "source": "gross_profit_allocation", "amount": 500}])
+        deleted = self.totals([{"kind": "profit_allocation", "source": "gross_profit_allocation", "amount": 500, "deleted": True}])
+        self.assertEqual((active["gross_profit"], active["net_profit"]), (2350, 1750))
+        self.assertEqual((deleted["gross_profit"], deleted["net_profit"]), (2850, 2250))
+        edited = self.totals([{"kind": "profit_allocation", "source": "net_profit", "amount": 300}])
+        self.assertEqual((edited["gross_profit"], edited["net_profit"]), (2850, 1950))
+        self.assertEqual(partner_allocation_totals([
+            {"kind": "profit_allocation", "source": "gross_profit_allocation", "amount": 500},
+            {"kind": "profit_allocation", "source": "net_profit", "amount": 300},
+            {"kind": "cash_out", "source": "gross_profit", "amount": 999},
+        ]), {"gross": 500, "net": 300, "other": 0})
 
 
 class MoneyRoundingTests(unittest.TestCase):

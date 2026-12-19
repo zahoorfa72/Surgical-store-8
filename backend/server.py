@@ -55,6 +55,8 @@ try:
         price_lot_segments,
         discounted_return_refund,
         allocate_net_refund,
+        partner_allocation_source,
+        partner_allocation_totals,
     )
 except ImportError:
     from finance_math import (
@@ -68,6 +70,8 @@ except ImportError:
         price_lot_segments,
         discounted_return_refund,
         allocate_net_refund,
+        partner_allocation_source,
+        partner_allocation_totals,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -4565,6 +4569,22 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
 
     adjustments_in_period = [row for row in all_adjustments if _adjustment_in_period(row)]
 
+    # Partner allocations dated in the selected period cut that period's
+    # Gross/Net Profit (user, 2026-12-19); all-time includes every active
+    # allocation. Dateless rows belong to all-time only, like adjustments.
+    all_partner_transactions = await db.partner_transactions.find(
+        {"kind": "profit_allocation", "deleted": {"$ne": True}}
+    ).to_list(None)
+    def _allocation_in_period(row: dict) -> bool:
+        entry = local_business_date(row.get("transaction_date"), row.get("created_at"), tz_offset_minutes)
+        if entry is None:
+            return opening_period_start is None and opening_period_end is None
+        return ((opening_period_start is None or entry >= opening_period_start)
+                and (opening_period_end is None or entry < opening_period_end))
+    partner_allocations_in_period = [
+        row for row in all_partner_transactions if _allocation_in_period(row)
+    ]
+
     # Stock-only adjustments (accounting_target="none" or "inventory_only")
     # change quantities and FIFO inventory valuation, but do not affect P&L
     # or Remaining Balance. Financial routing is applied only when explicitly selected.
@@ -4648,6 +4668,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         stock_adjustments=adjustments_in_period,
         opening_purchase_budget=opening_purchase_budget,
         monthly_expenses_budget=monthly_expenses_budget,
+        partner_allocations=partner_allocations_in_period,
     )
     gross_revenue = finance_totals["gross_revenue"]
     sales_revenue = finance_totals["sales_revenue"]
@@ -4656,7 +4677,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     returns_cogs = finance_totals["returns_cogs"]
     revenue = finance_totals["revenue"]
     gross_profit = finance_totals["gross_profit"]
-    gross_profit_before_lost_stock = gross_profit
+    gross_profit_before_lost_stock = finance_totals["gross_profit_before_partner_allocation"]
     cogs_goods = finance_totals["cogs_goods"]
     cogs_expenses = finance_totals["cogs_expenses"]
     operating_expenses = finance_totals["operating_expenses"]
@@ -4729,6 +4750,12 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "cogs_total": cogs_total,
         "personal_expenses": personal_expenses,
         "gross_profit": gross_profit,
+        "gross_profit_before_partner_allocation": finance_totals["gross_profit_before_partner_allocation"],
+        "net_profit_before_partner_allocation": finance_totals["net_profit_before_partner_allocation"],
+        "partner_allocation_gross_profit": finance_totals["partner_allocation_gross_profit"],
+        "partner_allocation_net_profit": finance_totals["partner_allocation_net_profit"],
+        "partner_allocation_other": finance_totals["partner_allocation_other"],
+        "partner_allocation_total": finance_totals["partner_allocation_total"],
         "gross_profit_before_lost_stock": gross_profit_before_lost_stock,
         "lost_stock_gross_profit_transfer": lost_stock_gross_profit_transfer,
         "lost_stock_remaining_balance_addition": lost_stock_gross_profit_transfer,
@@ -4961,7 +4988,7 @@ async def root():
 
 
 # ---------------------------------------------------------------------------
-# Partner accounts and gross-profit allocations
+# Partner accounts and profit allocations
 # ---------------------------------------------------------------------------
 class PartnerIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
@@ -4975,7 +5002,10 @@ class PartnerIn(BaseModel):
 class PartnerTransactionIn(BaseModel):
     partner_id: str
     kind: str = Field(pattern="^(cash_in|cash_out|profit_allocation|profit_payment)$")
-    source: str = Field(default="other", pattern="^(gross_profit|other)$")
+    # cash_in/cash_out: gross_profit|other. profit_allocation:
+    # net_profit|gross_profit_allocation|other (legacy clients sent
+    # gross_profit for allocations, meaning Net; normalized below).
+    source: str = Field(default="other", pattern="^(gross_profit|gross_profit_allocation|net_profit|other)$")
     amount: float = Field(gt=0, allow_inf_nan=False)
     transaction_date: Optional[str] = None
     note: str = Field(default="", max_length=500)
@@ -5088,35 +5118,106 @@ async def update_partner(partner_id: str, body: PartnerIn, _: AdminOnly):
     return _partner_public(updated, totals["balance"])
 
 
-async def _net_profit_lifetime() -> float:
-    # Use the same tested finance calculation as the Reports screen so the
-    # partner allocation pool matches the app's actual Net Profit figure.
+async def _profit_lifetime_before_partner_allocation() -> dict:
+    # Use the same tested finance calculation as the Reports screen, before
+    # partner allocation, so the allocation pool is never double-cut:
+    # available = profit before allocation - allocations already recorded.
     sales = await db.sales.find({"deleted": {"$ne": True}}).to_list(None)
     returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
     expenses = await db.expenses.find({"deleted": {"$ne": True}}).to_list(None)
     stock_adjustments = await db.inventory_adjustments.find({
         "deleted": {"$ne": True},
     }).to_list(None)
-    totals = calculate_finance_totals(
+    return calculate_finance_totals(
         sales=sales,
         returns=returns,
         expenses=expenses,
         payments=[],
         stock_adjustments=stock_adjustments,
     )
-    return money_round(float(totals["net_profit"]))
+
+
+async def _net_profit_lifetime() -> float:
+    """Net Profit before partner allocation (the allocation pool)."""
+    totals = await _profit_lifetime_before_partner_allocation()
+    return money_round(float(totals["net_profit_before_partner_allocation"]))
+
+
+def _normalize_partner_tx_source(kind: str, source: str) -> str:
+    if kind == "profit_allocation":
+        if source == "gross_profit_allocation":
+            return "gross_profit_allocation"
+        if source == "other":
+            return "other"
+        # net_profit, and legacy gross_profit from old clients, mean Net.
+        return "net_profit"
+    if kind in ("cash_in", "cash_out"):
+        return "gross_profit" if source == "gross_profit" else "other"
+    return "other"
+
+
+async def _check_partner_allocation_cap(body, exclude_transaction_id=None) -> None:
+    """Total profit-cutting allocations cannot exceed Net Profit before
+    allocation (existing cap, preserved). Gross-source allocations are also
+    capped by Gross Profit before allocation. Other-source cuts neither
+    profit and is not capped by the profit pool."""
+    source = partner_allocation_source(
+        {"kind": body.kind, "source": _normalize_partner_tx_source(body.kind, body.source)}
+    )
+    if source in (None, "other"):
+        return
+    totals = await _profit_lifetime_before_partner_allocation()
+    rows = await db["partner_transactions"].find(
+        {"kind": "profit_allocation", "deleted": {"$ne": True}}
+    ).to_list(None)
+    if exclude_transaction_id:
+        rows = [row for row in rows if oid(row["_id"]) != exclude_transaction_id]
+    allocated = partner_allocation_totals(rows)
+    available_net = money_round(
+        float(totals["net_profit_before_partner_allocation"])
+        - allocated["gross"] - allocated["net"]
+    )
+    if body.amount > available_net + 0.005:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Allocation exceeds available net profit ({available_net:.2f}).",
+        )
+    if source == "gross":
+        available_gross = money_round(
+            float(totals["gross_profit_before_partner_allocation"]) - allocated["gross"]
+        )
+        if body.amount > available_gross + 0.005:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Allocation exceeds available gross profit ({available_gross:.2f}).",
+            )
 
 
 @api.get("/partners/summary")
 async def partner_summary(_: AdminOnly):
-    net_profit = await _net_profit_lifetime()
+    # Headline Gross/Net are AFTER allocation (they move when an allocation
+    # is recorded); available is before-allocation profit minus allocations
+    # already recorded, so nothing is subtracted twice.
+    totals = await _profit_lifetime_before_partner_allocation()
     txs = await db["partner_transactions"].find({"deleted": {"$ne": True}}).to_list(None)
-    allocated = sum(float(row.get("amount", 0) or 0) for row in txs if row.get("kind") == "profit_allocation")
+    allocated = partner_allocation_totals(txs)
+    gross_before = float(totals["gross_profit_before_partner_allocation"])
+    net_before = float(totals["net_profit_before_partner_allocation"])
     partners = await list_partners(_)
     return {
-        "net_profit": net_profit,
-        "allocated_profit": money_round(allocated),
-        "available_net_profit": money_round(net_profit - allocated),
+        "gross_profit": money_round(gross_before - allocated["gross"]),
+        "gross_profit_before_partner_allocation": money_round(gross_before),
+        "net_profit": money_round(net_before - allocated["gross"] - allocated["net"]),
+        "net_profit_before_partner_allocation": money_round(net_before),
+        "allocated_profit": money_round(allocated["gross"] + allocated["net"] + allocated["other"]),
+        "allocated_gross_profit": allocated["gross"],
+        "allocated_net_profit": allocated["net"],
+        "allocated_other": allocated["other"],
+        "available_net_profit": money_round(net_before - allocated["gross"] - allocated["net"]),
+        "available_gross_profit": money_round(min(
+            gross_before - allocated["gross"],
+            net_before - allocated["gross"] - allocated["net"],
+        )),
         "partners": partners,
     }
 
@@ -5145,13 +5246,7 @@ async def create_partner_transaction(body: PartnerTransactionIn, user: AdminOnly
     partner = await db["partners"].find_one({"_id": ObjectId(body.partner_id), "deleted": {"$ne": True}})
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    if body.kind == "profit_allocation":
-        net_profit = await _net_profit_lifetime()
-        existing = await db["partner_transactions"].find({"kind": "profit_allocation", "deleted": {"$ne": True}}).to_list(None)
-        allocated = sum(float(row.get("amount", 0) or 0) for row in existing)
-        available = round(net_profit - allocated, 2)
-        if body.amount > available + 0.005:
-            raise HTTPException(status_code=400, detail=f"Allocation exceeds available net profit ({available:.2f}).")
+    await _check_partner_allocation_cap(body)
     if body.kind == "profit_payment":
         partner_query = {"$or": [{"partner_id": body.partner_id}, {"partner_id": ObjectId(body.partner_id)}], "deleted": {"$ne": True}}
         rows = await db["partner_transactions"].find(partner_query).to_list(None)
@@ -5161,6 +5256,7 @@ async def create_partner_transaction(body: PartnerTransactionIn, user: AdminOnly
             raise HTTPException(status_code=400, detail=f"Payment exceeds unpaid allocated profit ({max(0, allocated-paid):.2f}).")
     created_at = now_iso()
     doc = body.model_dump()
+    doc["source"] = _normalize_partner_tx_source(body.kind, body.source)
     doc["transaction_date"] = normalize_transaction_date(body.transaction_date, created_at)
     doc.update({
         "partner_name": partner.get("name", ""), "user_name": user.get("name", user.get("email", "")),
@@ -5185,13 +5281,7 @@ async def update_partner_transaction(transaction_id: str, body: PartnerTransacti
     partner = await db["partners"].find_one({"_id": ObjectId(body.partner_id), "deleted": {"$ne": True}})
     if not partner:
         raise HTTPException(status_code=404, detail="Partner not found")
-    if body.kind == "profit_allocation":
-        net_profit = await _net_profit_lifetime()
-        rows = await db["partner_transactions"].find({"kind": "profit_allocation", "deleted": {"$ne": True}}).to_list(None)
-        allocated_other = sum(float(row.get("amount", 0) or 0) for row in rows if oid(row["_id"]) != transaction_id)
-        available = round(net_profit - allocated_other, 2)
-        if body.amount > available + 0.005:
-            raise HTTPException(status_code=400, detail=f"Allocation exceeds available net profit ({available:.2f}).")
+    await _check_partner_allocation_cap(body, exclude_transaction_id=transaction_id)
     if body.kind == "profit_payment":
         partner_query = {"$or": [{"partner_id": body.partner_id}, {"partner_id": ObjectId(body.partner_id)}], "deleted": {"$ne": True}}
         rows = await db["partner_transactions"].find(partner_query).to_list(None)
@@ -5211,6 +5301,7 @@ async def update_partner_transaction(transaction_id: str, body: PartnerTransacti
         if allocated_after + 0.005 < paid_total:
             raise HTTPException(status_code=400, detail=f"Allocation cannot be reduced below the Rs {paid_total:.2f} already paid to this partner. Reverse the profit payment first.")
     update = body.model_dump()
+    update["source"] = _normalize_partner_tx_source(body.kind, body.source)
     if not update.get("client_id"):
         update.pop("client_id", None)
     update["partner_name"] = partner.get("name", "")

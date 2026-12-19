@@ -14,17 +14,23 @@ import { makeStyles, useTheme } from "@/src/theme";
 
 type Partner = { id: string; name: string; phone?: string; address?: string; note?: string; balance: number; pending?: boolean };
 type PartnerTx = { id: string; partner_id: string; partner_name: string; kind: string; source?: string; amount: number; transaction_date: string; note: string; created_at?: string; user_name?: string; pending?: boolean };
-type PartnerSummary = { net_profit: number; allocated_profit: number; available_net_profit: number; partners: Partner[] };
+type PartnerSummary = { gross_profit?: number; gross_profit_before_partner_allocation?: number; net_profit: number; net_profit_before_partner_allocation?: number; allocated_profit: number; allocated_gross_profit?: number; allocated_net_profit?: number; allocated_other?: number; available_net_profit: number; available_gross_profit?: number; partners: Partner[] };
 
 const TX_TYPES = [
   { key: "cash_in", label: "Cash In", detail: "Partner adds money to the business" },
   { key: "cash_out", label: "Cash Out", detail: "Business pays or withdraws partner funds" },
-  { key: "profit_allocation", label: "Profit Allocation", detail: "Allocate net profit; not a cash payment" },
+  { key: "profit_allocation", label: "Profit Allocation", detail: "Allocate profit to partner; cuts the selected Gross/Net Profit, not a cash payment" },
   { key: "profit_payment", label: "Pay Allocated Profit", detail: "Cash paid against already allocated profit" },
 ] as const;
 
 function txLabel(kind: string) {
   return TX_TYPES.find((item) => item.key === kind)?.label ?? kind;
+}
+function allocationSourceLabel(row: { kind: string; source?: string }) {
+  // Legacy allocations stored source="gross_profit" but always meant Net.
+  if (row.source === "gross_profit_allocation") return "Gross Profit";
+  if (row.source === "other") return "Other";
+  return "Net Profit";
 }
 function txEffect(kind: string, amount: number) {
   return kind === "cash_in" || kind === "profit_allocation" ? amount : -amount;
@@ -51,6 +57,7 @@ export default function Partners() {
   const [openingBalance, setOpeningBalance] = useState("0");
   const [kind, setKind] = useState<string>("cash_in");
   const [source, setSource] = useState<string>("other");
+  const [allocationSource, setAllocationSource] = useState<string>("net_profit");
   const [amount, setAmount] = useState("");
   const [date, setDate] = useState(todayIsoDate());
   const [note, setNote] = useState("");
@@ -147,7 +154,7 @@ export default function Partners() {
     if (!Number.isFinite(value) || value <= 0) return toast("Enter a valid amount", "error");
     setBusy(true);
     try {
-      await apiRequest(editingTx ? `/partner-transactions/${editingTx.id}` : "/partner-transactions", { method: editingTx ? "PUT" : "POST", body: { partner_id: selected.id, kind, source: (kind === "cash_in" || kind === "cash_out") ? source : "gross_profit", amount: value, transaction_date: date, note: note.trim() } });
+      await apiRequest(editingTx ? `/partner-transactions/${editingTx.id}` : "/partner-transactions", { method: editingTx ? "PUT" : "POST", body: { partner_id: selected.id, kind, source: (kind === "cash_in" || kind === "cash_out") ? source : kind === "profit_allocation" ? allocationSource : "other", amount: value, transaction_date: date, note: note.trim() } });
       setTxModal(false); setEditingTx(null); setAmount(""); setNote(""); setDate(todayIsoDate());
       await reload();
       toast("Partner transaction saved", "success");
@@ -158,8 +165,8 @@ export default function Partners() {
   const exportStatement = async () => {
     if (!selected) return;
     const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, (ch) => { const entities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }; return entities[ch]; });
-    const rows = [...statementWithBalance].reverse().map((row) => `<tr><td>${esc(row.transaction_date)}</td><td>${esc(txLabel(row.kind))}</td><td>${esc((row.kind === "cash_in" || row.kind === "cash_out") ? (row.source === "gross_profit" ? "Gross Profit" : "Other") : "Net Profit")}</td><td>${esc(row.note)}</td><td style="text-align:right">${Number(row.amount).toFixed(2)}</td><td style="text-align:right">${Number(row.running_balance).toFixed(2)}</td></tr>`).join("");
-    const html = `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font-family:Arial;padding:24px;color:#172033}h1{font-size:22px}p{color:#526078}table{width:100%;border-collapse:collapse;font-size:11px;margin-top:18px}th,td{border:1px solid #d8dee9;padding:8px;text-align:left}th{background:#eef2f7} .total{font-size:18px;font-weight:bold}</style></head><body><h1>Partner Account Statement</h1><p><b>Partner:</b> ${esc(selected.name)}<br><b>Generated:</b> ${esc(todayIsoDate())}</p><p class="total">Current account balance: ${Number(selected.balance ?? 0).toFixed(2)}</p><table><thead><tr><th>Date</th><th>Type</th><th>Source</th><th>Description</th><th>Amount</th><th>Running balance</th></tr></thead><tbody>${rows || "<tr><td colspan='6'>No transactions</td></tr>"}</tbody></table><p>Profit allocations are deducted from Net Profit and recorded separately from cash payments and operating expenses.</p></body></html>`;
+    const rows = [...statementWithBalance].reverse().map((row) => `<tr><td>${esc(row.transaction_date)}</td><td>${esc(txLabel(row.kind))}</td><td>${esc((row.kind === "cash_in" || row.kind === "cash_out") ? (row.source === "gross_profit" ? "Gross Profit" : "Other") : row.kind === "profit_allocation" ? allocationSourceLabel(row) : "Net Profit")}</td><td>${esc(row.note)}</td><td style="text-align:right">${Number(row.amount).toFixed(2)}</td><td style="text-align:right">${Number(row.running_balance).toFixed(2)}</td></tr>`).join("");
+    const html = `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font-family:Arial;padding:24px;color:#172033}h1{font-size:22px}p{color:#526078}table{width:100%;border-collapse:collapse;font-size:11px;margin-top:18px}th,td{border:1px solid #d8dee9;padding:8px;text-align:left}th{background:#eef2f7} .total{font-size:18px;font-weight:bold}</style></head><body><h1>Partner Account Statement</h1><p><b>Partner:</b> ${esc(selected.name)}<br><b>Generated:</b> ${esc(todayIsoDate())}</p><p class="total">Current account balance: ${Number(selected.balance ?? 0).toFixed(2)}</p><table><thead><tr><th>Date</th><th>Type</th><th>Source</th><th>Description</th><th>Amount</th><th>Running balance</th></tr></thead><tbody>${rows || "<tr><td colspan='6'>No transactions</td></tr>"}</tbody></table><p>Profit allocations are deducted from the selected Gross Profit or Net Profit (Other cuts neither) and recorded separately from cash payments and operating expenses.</p></body></html>`;
     try {
       const file = await Print.printToFileAsync({ html });
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file.uri, { mimeType: "application/pdf", dialogTitle: `${selected.name} statement` });
@@ -171,6 +178,7 @@ export default function Partners() {
     setEditingTx(row);
     setKind(row.kind);
     setSource(row.source ?? "other");
+    setAllocationSource(row.source === "gross_profit_allocation" ? "gross_profit_allocation" : row.source === "other" ? "other" : "net_profit");
     setAmount(String(row.amount));
     setDate(row.transaction_date);
     setNote(row.note ?? "");
@@ -222,7 +230,7 @@ export default function Partners() {
           <View style={styles.sectionHead}>
             <View><Text style={styles.sectionTitle}>{selected.name} statement</Text><Text style={styles.muted}>Date-wise account activity</Text></View>
             <View style={{ flexDirection: "row", gap: 7 }}><Pressable style={styles.exportSmall} onPress={exportStatement}><MaterialDesignIcons name="file-pdf-box" size={17} color={colors.brandPrimary} /><Text style={styles.exportText}>PDF</Text></Pressable>
-            <Pressable style={styles.primarySmall} onPress={() => { setEditingTx(null); setKind("cash_in"); setSource("other"); setAmount(""); setDate(todayIsoDate()); setNote(""); setTxModal(true); }}><MaterialDesignIcons name="plus" size={17} color="#FFFFFF" /><Text style={styles.primarySmallText}>Entry</Text></Pressable></View>
+            <Pressable style={styles.primarySmall} onPress={() => { setEditingTx(null); setKind("cash_in"); setSource("other"); setAllocationSource("net_profit"); setAmount(""); setDate(todayIsoDate()); setNote(""); setTxModal(true); }}><MaterialDesignIcons name="plus" size={17} color="#FFFFFF" /><Text style={styles.primarySmallText}>Entry</Text></Pressable></View>
           </View>
           <View style={styles.accountCard}>
             <Text style={styles.cardEyebrow}>CURRENT PARTNER ACCOUNT</Text>
@@ -236,7 +244,7 @@ export default function Partners() {
             return <View key={row.id} style={styles.txRow}>
               <View style={{ flex: 1, gap: 4 }}>
                 <Text style={styles.txTitle}>{txLabel(row.kind)}</Text>
-                <Text style={styles.muted}>{row.transaction_date} · {row.note || "No description"}</Text>{(row.kind === "cash_in" || row.kind === "cash_out") ? <Text style={styles.sourceText}>Source: {row.source === "gross_profit" ? "Gross Profit" : "Other"}</Text> : null}<Text style={styles.muted}>Running balance: {money(row.running_balance)}</Text>
+                <Text style={styles.muted}>{row.transaction_date} · {row.note || "No description"}</Text>{(row.kind === "cash_in" || row.kind === "cash_out") ? <Text style={styles.sourceText}>Source: {row.source === "gross_profit" ? "Gross Profit" : "Other"}</Text> : row.kind === "profit_allocation" ? <Text style={styles.sourceText}>Source: {allocationSourceLabel(row)}</Text> : null}<Text style={styles.muted}>Running balance: {money(row.running_balance)}</Text>
                 {row.pending ? <Text style={styles.pending}>Waiting to sync</Text> : null}
               </View>
               <View style={{ alignItems: "flex-end", gap: 5 }}>
@@ -267,6 +275,7 @@ export default function Partners() {
           <View style={styles.typeGrid}>{TX_TYPES.map((item) => <Pressable key={item.key} onPress={() => setKind(item.key)} style={[styles.typeOption, kind === item.key && styles.typeSelected]}><Text style={[styles.typeText, kind === item.key && styles.typeTextSelected]}>{item.label}</Text></Pressable>)}</View>
           <Text style={styles.helper}>{TX_TYPES.find((item) => item.key === kind)?.detail}</Text>
           {(kind === "cash_in" || kind === "cash_out") && <><Text style={styles.fieldLabel}>Cash source</Text><View style={styles.typeGrid}>{[{ key: "gross_profit", label: "Gross Profit" }, { key: "other", label: "Other" }].map((item) => <Pressable key={item.key} onPress={() => setSource(item.key)} style={[styles.typeOption, source === item.key && styles.typeSelected]}><Text style={[styles.typeText, source === item.key && styles.typeTextSelected]}>{item.label}</Text></Pressable>)}</View></>}
+          {kind === "profit_allocation" && <><Text style={styles.fieldLabel}>Allocate from</Text><View style={styles.typeGrid}>{[{ key: "net_profit", label: "Net Profit" }, { key: "gross_profit_allocation", label: "Gross Profit" }, { key: "other", label: "Other" }].map((item) => <Pressable key={item.key} onPress={() => setAllocationSource(item.key)} style={[styles.typeOption, allocationSource === item.key && styles.typeSelected]}><Text style={[styles.typeText, allocationSource === item.key && styles.typeTextSelected]}>{item.label}</Text></Pressable>)}</View><Text style={styles.helper}>{allocationSource === "gross_profit_allocation" ? "Gross Profit will reduce by this amount, and Net Profit will reduce by the same amount once." : allocationSource === "other" ? "Other money: Gross Profit and Net Profit will not reduce." : "Net Profit will reduce by this amount. Gross Profit will stay the same."}</Text></>}
           <TextInput style={styles.input} placeholder="Amount *" placeholderTextColor={colors.muted} value={amount} onChangeText={setAmount} keyboardType="decimal-pad" />
           <TextInput style={styles.input} placeholder="Date (YYYY-MM-DD)" placeholderTextColor={colors.muted} value={date} onChangeText={setDate} />
           <TextInput style={[styles.input, styles.noteInput]} placeholder="Description / reference" placeholderTextColor={colors.muted} value={note} onChangeText={setNote} multiline />

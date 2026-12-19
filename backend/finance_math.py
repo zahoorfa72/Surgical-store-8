@@ -37,6 +37,36 @@ def _amount(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
         return float(default)
 
 
+def partner_allocation_source(row: Mapping[str, Any]):
+    """Which profit a partner allocation cuts: "gross", "net" or "other".
+
+    Allocations were always taken from Net Profit, but the old client stored
+    source="gross_profit" on every allocation (that value only ever meant
+    Gross for cash in/out). Treating legacy "gross_profit" allocations as
+    Gross would suddenly cut Gross Profit for all historical allocations, so
+    only the explicit new source "gross_profit_allocation" cuts Gross.
+    Legacy/missing/"net_profit" allocations cut Net, as they always meant.
+    "other" is money from outside profit and cuts neither.
+    """
+    if row.get("kind") != "profit_allocation" or row.get("deleted") is True:
+        return None
+    source = str(row.get("source") or "")
+    if source == "gross_profit_allocation":
+        return "gross"
+    if source == "other":
+        return "other"
+    return "net"
+
+
+def partner_allocation_totals(rows: Iterable[Mapping[str, Any]]) -> dict[str, float]:
+    totals = {"gross": 0.0, "net": 0.0, "other": 0.0}
+    for row in rows:
+        source = partner_allocation_source(row)
+        if source:
+            totals[source] += _amount(row, "amount")
+    return {key: money_round(value) for key, value in totals.items()}
+
+
 def calculate_finance_totals(
     sales: Iterable[Mapping[str, Any]],
     returns: Iterable[Mapping[str, Any]],
@@ -45,6 +75,7 @@ def calculate_finance_totals(
     stock_adjustments: Iterable[Mapping[str, Any]],
     opening_purchase_budget: float = 0.0,
     monthly_expenses_budget: float = 0.0,
+    partner_allocations: Iterable[Mapping[str, Any]] = (),
 ) -> dict[str, float]:
     # Deleted rows are tombstones, not finance entries. Filter every
     # collection here defensively so a stale cache/caller cannot resurrect
@@ -65,9 +96,15 @@ def calculate_finance_totals(
     # at 0, so gross - billed is the discount actually given).
     discount_total = money_round(max(0.0, gross_revenue - sales_revenue))
 
-    gross_profit = money_round(
+    gross_profit_before_partner_allocation = money_round(
         sum(_amount(row, "profit") for row in sales)
         - sum(_amount(row, "refund_profit") for row in returns)
+    )
+    allocation = partner_allocation_totals(partner_allocations)
+    # A Gross-source allocation cuts Gross Profit (and therefore Net once,
+    # through the formula below). A Net-source allocation cuts Net only.
+    gross_profit = money_round(
+        gross_profit_before_partner_allocation - allocation["gross"]
     )
     cogs_goods = money_round(
         sum(_amount(row, "cogs") for row in sales) - returns_cogs
@@ -95,9 +132,18 @@ def calculate_finance_totals(
     ))
 
     # COGS expenses are routed to Remaining Balance, not Net Profit.
-    # Operating and personal expenses both reduce Net Profit.
+    # Operating and personal expenses both reduce Net Profit. Partner
+    # allocation then cuts the profit it was taken from: Gross-source is
+    # already inside gross_profit above (cut once, never twice); Net-source
+    # is deducted here. Headline Net/Gross therefore move when an allocation
+    # is recorded, edited or deleted (user, 2026-12-19).
+    net_profit_before_partner_allocation = money_round(
+        gross_profit_before_partner_allocation
+        - operating_expenses - personal_expenses + net_profit_adjustment
+    )
     net_profit = money_round(
-        gross_profit - operating_expenses - personal_expenses + net_profit_adjustment
+        gross_profit - operating_expenses - personal_expenses
+        + net_profit_adjustment - allocation["net"]
     )
 
     # Store formula (user, 2026-12-15: "Operating cut from only gross
@@ -105,8 +151,12 @@ def calculate_finance_totals(
     # above and are NOT deducted again here.
     # Net Sales - Gross Profit - Supplier Payments - COGS Expenses
     # + Supplier Refunds + both budget amounts.
+    # Remaining Balance keeps the pre-allocation Gross Profit: allocation is
+    # a profit share, not cash in, so cutting Gross there would manufacture
+    # cash and inflate Remaining Balance by the allocation amount.
     remaining_balance = money_round(
-        revenue - gross_profit - supplier_payments - cogs_expenses
+        revenue - gross_profit_before_partner_allocation
+        - supplier_payments - cogs_expenses
         + supplier_refunds
         + float(opening_purchase_budget or 0.0)
         + float(monthly_expenses_budget or 0.0)
@@ -121,6 +171,12 @@ def calculate_finance_totals(
         "returns_cogs": returns_cogs,
         "revenue": revenue,
         "gross_profit": gross_profit,
+        "gross_profit_before_partner_allocation": gross_profit_before_partner_allocation,
+        "net_profit_before_partner_allocation": net_profit_before_partner_allocation,
+        "partner_allocation_gross_profit": allocation["gross"],
+        "partner_allocation_net_profit": allocation["net"],
+        "partner_allocation_other": allocation["other"],
+        "partner_allocation_total": money_round(allocation["gross"] + allocation["net"]),
         "cogs_goods": cogs_goods,
         "cogs_expenses": cogs_expenses,
         "operating_expenses": operating_expenses,
