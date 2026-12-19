@@ -4720,7 +4720,9 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             continue
         opening_total += float(opening_row.get("amount", 0) or 0)
     opening_purchase_budget = money_round(opening_total)
-    monthly_expenses_budget = money_round(float((budget_doc or {}).get("monthly_amount", 0) or 0))
+    # Monthly expense budget removed from Remaining Balance (user,
+    # 2026-12-19); stored monthly_amount is ignored, not deleted.
+    monthly_expenses_budget = 0.0
 
     # Single tested calculation source for all server-side finance totals.
     finance_totals = calculate_finance_totals(

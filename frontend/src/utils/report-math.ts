@@ -7,7 +7,8 @@
  *                       COGS expenses do NOT reduce Net Profit.
  *   Remaining Balance = Net Sales - Gross Profit - supplier payments
  *                       - COGS expenses + supplier refunds
- *                       + opening budget + monthly budget (+ adjustments)
+ *                       + opening budget only (+ adjustments); monthly
+ *                       expense budget removed 2026-12-19, ignored if passed
  *                       Operating expenses are cut from Gross Profit only
  *                       (user, 2026-12-15), never from Remaining Balance.
  *   Partner allocation cuts the profit it was taken from (user,
@@ -137,7 +138,6 @@ export function remainingBalanceFromReport(input: {
     - n(input.cogsExpenses)
     + n(input.supplierRefunds)
     + n(input.openingBudget)
-    + n(input.monthlyBudget)
     + n(input.remainingBalanceAdjustment),
   );
 }

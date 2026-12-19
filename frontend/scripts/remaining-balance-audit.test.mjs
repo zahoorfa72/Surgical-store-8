@@ -6,13 +6,13 @@
 // NOT Remaining Balance):
 //   Remaining = Net sales - Gross profit - supplier payments
 //             - COGS expenses + supplier refunds
-//             + opening purchase budget (dated entries in period)
-//             + monthly expenses budget (in full, every period)
+//             + opening purchase budget only (Settings, dated in period;
+//               monthly expense budget removed 2026-12-19)
 //             + admin-selected remaining_balance_adjustment
 // Worked example used below: revenue 2000, gross profit 1000, supplier
 // payments 300, operating 100 (NOT deducted here), COGS 200, supplier
-// refunds 20, opening 30, monthly 10, adjustment -5  =>  Remaining Rs555
-// (was Rs455 when operating was also cut from Remaining Balance).
+// refunds 20, opening 30, monthly 10 IGNORED, adjustment -5 => Rs545
+// (was Rs555 with monthly, Rs455 when operating was also cut).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -29,8 +29,8 @@ const EXAMPLE = {
   openingBudget: 30, monthlyBudget: 10, remainingBalanceAdjustment: -5,
 };
 
-test("formula arithmetic: worked example is Rs555, operating not deducted", () => {
-  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 555);
+test("formula arithmetic: worked example is Rs545, operating/monthly not counted", () => {
+  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 545);
   // Net Profit still cuts operating from Gross Profit: 1000-100-50=850.
   assert.equal(rm.netProfitFromGross({
     grossProfit: 1000, operatingExpenses: 100, personalExpenses: 50,
@@ -53,7 +53,7 @@ test("Overview statement rows include every formula component", () => {
   assert.match(modal, /label="Supplier payments"/);
   assert.match(modal, /label="Supplier refunds"/);
   assert.match(modal, /label="Opening purchase budget"/);
-  assert.match(modal, /label="Monthly expenses budget"/);
+  assert.doesNotMatch(modal, /label="Monthly expenses budget"/, "monthly budget removed 2026-12-19");
   // Modal rows come from the same canonical report as the headline, not a
   // second local recomputation that can drift from it.
   assert.match(index, /balanceSelectedReport\?\.opening_purchase_budget/);
@@ -69,7 +69,7 @@ test("Overview statement rows include every formula component", () => {
     "period card must show pre-allocation gross profit (rows were Rs965 over headline)");
   assert.match(card, /grossProfitBeforeAllocation/);
   assert.match(card, /label="Opening purchase budget"/);
-  assert.match(card, /label="Monthly expenses budget"/);
+  assert.doesNotMatch(card, /label="Monthly expenses budget"/, "monthly budget removed 2026-12-19");
   assert.match(card, /remaining_balance_adjustment/);
   // The dead lost-stock transfer row would double-count if ever non-zero:
   // the formula has no such term (transfer is always 0 now).
@@ -109,7 +109,7 @@ test("offline local report matches backend row/date rules", () => {
   assert.doesNotMatch(data, /if \(!iso\) return true;/,
     "dateless rows belong to all-time only, not every period");
   assert.match(data, /opening_purchase_budget: roundMoneyHalfUp\(openingBudgetForRange\)/);
-  assert.match(data, /monthly_expenses_budget: roundMoneyHalfUp\(Number\(budget\.monthly_amount/);
+  assert.match(data, /monthly_expenses_budget: 0,/);
   assert.match(data, /T00:00:00/, "date-only values parse as local midnight");
 });
 
@@ -282,4 +282,33 @@ test("backend report range validation and Karachi fallback dates", () => {
   // Invalid business dates re-checked, string/None amounts cannot crash.
   assert.match(server, /_transaction_date_matches\(r, start, end, tz_offset_minutes\)/);
   assert.match(server, /def _num\(value\) -> float:/);
+});
+
+// 22. User 2026-12-19 20:36 PKT, Expenses Store budget screenshot
+// (Opening 178100, Monthly 0, Expenses Total Rs12,200, Operating
+// Rs4,700): "Remove this budget from expenses side and its calculations
+// remain only opening budget from setting". Monthly value present in
+// data must not move Remaining Balance; opening from Settings moves it
+// exactly; Expenses has no budget card/modal; rows add without monthly.
+test("monthly budget removed, opening budget Settings-only", () => {
+  const base = { revenue: 2000, grossProfit: 1000, supplierPayments: 300, cogsExpenses: 200, supplierRefunds: 20, remainingBalanceAdjustment: -5 };
+  assert.equal(rm.remainingBalanceFromReport({ ...base, openingBudget: 178100, monthlyBudget: 500 }),
+               rm.remainingBalanceFromReport({ ...base, openingBudget: 178100, monthlyBudget: 0 }));
+  assert.equal(rm.remainingBalanceFromReport({ ...base, openingBudget: 178100 })
+             - rm.remainingBalanceFromReport({ ...base, openingBudget: 0 }), 178100);
+  const expenses = read("frontend/app/expenses.tsx");
+  assert.doesNotMatch(expenses, /budget-card|Store budget|Monthly expense budget|opening-budget-input/);
+  const settings = read("frontend/app/settings.tsx");
+  assert.match(settings, /Manage opening budget/);
+  assert.match(settings, /\/opening-budget/);
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.doesNotMatch(index, /Monthly expenses budget/);
+  assert.match(index, /Opening purchase budget/);
+  const finance = read("backend/finance_math.py");
+  assert.doesNotMatch(finance, /\+ float\(monthly_expenses_budget/);
+  const server = read("backend/server.py");
+  assert.match(server, /monthly_expenses_budget = 0\.0/);
+  const data = read("frontend/src/data.ts");
+  assert.match(data, /monthly_expenses_budget: 0,/);
+  assert.doesNotMatch(data, /monthlyBudget: roundMoneyHalfUp/);
 });

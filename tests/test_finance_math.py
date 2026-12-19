@@ -55,9 +55,10 @@ class FinanceMathTests(unittest.TestCase):
         self.assertEqual(result["gross_profit"], 32.00)
         self.assertEqual(result["total_expenses"], 10.00)
         self.assertEqual(result["net_profit"], 27.00)
-        # Operating Rs3 cut from Gross Profit only, not Remaining Balance:
-        # 80 - 32 - 10 - 5 + 3 + 20 + 4 = 60 (was 57).
-        self.assertEqual(result["remaining_balance"], 60.00)
+        # Operating Rs3 cut from Gross Profit only, not Remaining Balance.
+        # Monthly budget Rs4 removed from calculations (user, 2026-12-19),
+        # opening Rs20 only: 80 - 32 - 10 - 5 + 3 + 20 = 56.
+        self.assertEqual(result["remaining_balance"], 56.00)
         self.assertEqual(result["customer_receipts"], 25.00)
         self.assertEqual(result["customer_refunds"], 4.00)
 
@@ -403,7 +404,8 @@ class MoneyAuditRound2Tests(unittest.TestCase):
             monthly_expenses_budget=10,
         )
         self.assertEqual(result["revenue"], 2000)
-        self.assertEqual(result["remaining_balance"], 555)
+        # Monthly Rs10 ignored (removed 2026-12-19): 555 - 10 = 545.
+        self.assertEqual(result["remaining_balance"], 545)
         # Net Profit still cuts operating: 1000 - 100 - 0 personal = 900.
         self.assertEqual(result["net_profit"], 900)
 

@@ -150,7 +150,12 @@ def calculate_finance_totals(
     # profit only"): operating expenses reduce Gross Profit to Net Profit
     # above and are NOT deducted again here.
     # Net Sales - Gross Profit - Supplier Payments - COGS Expenses
-    # + Supplier Refunds + both budget amounts.
+    # + Supplier Refunds + Opening Purchase Budget (Settings only).
+    # Monthly expense budget removed from calculations (user,
+    # 2026-12-19: "Remove this budget from expenses side and its
+    # calculations remain only opening budget from setting"); the
+    # monthly_expenses_budget parameter is kept for caller compatibility
+    # and deliberately ignored, stored value untouched.
     # Remaining Balance keeps the pre-allocation Gross Profit: allocation is
     # a profit share, not cash in, so cutting Gross there would manufacture
     # cash and inflate Remaining Balance by the allocation amount.
@@ -159,7 +164,6 @@ def calculate_finance_totals(
         - supplier_payments - cogs_expenses
         + supplier_refunds
         + float(opening_purchase_budget or 0.0)
-        + float(monthly_expenses_budget or 0.0)
         + remaining_balance_adjustment
     )
 

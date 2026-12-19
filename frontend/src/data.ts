@@ -333,7 +333,9 @@ function localReport(range: string): ReportSummary {
     // Budget components of Remaining Balance, returned like the backend so
     // the Overview statement rows add up to the headline offline too.
     opening_purchase_budget: roundMoneyHalfUp(openingBudgetForRange),
-    monthly_expenses_budget: roundMoneyHalfUp(Number(budget.monthly_amount ?? 0)),
+    // Monthly expense budget removed from calculations (user, 2026-12-19);
+    // stored monthly_amount ignored. Opening budget (Settings) only.
+    monthly_expenses_budget: 0,
     net_profit_adjustment: roundMoneyHalfUp(netProfitAdjustment),
     remaining_balance_adjustment: roundMoneyHalfUp(remainingBalanceAdjustment),
     // Expense buckets mirror backend/finance_math.py exactly (online =
@@ -352,7 +354,6 @@ function localReport(range: string): ReportSummary {
       cogsExpenses: roundMoneyHalfUp(cogsExpenses),
       supplierRefunds: roundMoneyHalfUp(supplierRefunds),
       openingBudget: roundMoneyHalfUp(openingBudgetForRange),
-      monthlyBudget: roundMoneyHalfUp(Number(budget.monthly_amount ?? 0)),
       remainingBalanceAdjustment: roundMoneyHalfUp(remainingBalanceAdjustment),
     }),
     units_sold: unitsSoldNet(sales, returns),
