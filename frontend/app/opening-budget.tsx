@@ -6,7 +6,7 @@ import { useRouter } from "expo-router";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { useAuth, isAdmin } from "@/src/auth";
-import { apiRequest } from "@/src/api";
+import { apiRequest, getConnectionMode, hasPendingWrites } from "@/src/api";
 import { storage } from "@/src/utils/storage";
 import { OpeningBudgetTransaction } from "@/src/models";
 import { money, ScreenHeader, useToast } from "@/src/ui";
@@ -58,22 +58,33 @@ export default function OpeningBudgetLedger() {
     let active = true;
     (async () => {
       const cached = await storage.getItem<OpeningBudgetTransaction[]>(STORAGE_KEY, []);
+      // Never wipe a budget cache that already holds ledger entries with
+      // an empty local storage copy (first open of this screen offline):
+      // that dropped the opening budget out of Remaining Balance until
+      // the next online fetch. Seed from whichever copy has entries.
+      const budgetCache = queryClient.getQueryData<any>(["budget"]);
+      const seed = (cached ?? []).length ? (cached ?? []) : (budgetCache?.opening_transactions ?? []);
       if (active) {
-        setItems(cached ?? []);
-        queryClient.setQueryData(["opening-budget-transactions"], cached ?? []);
-        const cachedTotal = (cached ?? []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
+        setItems(seed);
+        queryClient.setQueryData(["opening-budget-transactions"], seed);
+        const cachedTotal = seed.reduce((sum: number, item: any) => sum + Number(item.amount || 0), 0);
         queryClient.setQueryData<any>(["budget"], (old: any) => ({
           ...(old ?? { monthly_amount: 0, spent_this_month: 0 }),
           opening_amount: cachedTotal,
-          opening_transactions: cached ?? [],
+          opening_transactions: seed,
           purchase_remaining: Math.max(0, cachedTotal - Number(old?.purchase_spent ?? 0)),
         }));
       }
       try {
-        const latest = await apiRequest<OpeningBudgetTransaction[]>("/opening-budget-transactions");
-        if (active) {
-          await applyItems(latest ?? []);
-          queryClient.setQueryData(["opening-budget-transactions"], latest ?? []);
+        // Offline / pending writes: apiRequest would only echo the local
+        // cache back, and applying it as server truth could erase entries
+        // the cache copy does not have yet. Keep the seeded ledger.
+        if ((await getConnectionMode()) !== "offline" && !(await hasPendingWrites())) {
+          const latest = await apiRequest<OpeningBudgetTransaction[]>("/opening-budget-transactions");
+          if (active) {
+            await applyItems(latest ?? []);
+            queryClient.setQueryData(["opening-budget-transactions"], latest ?? []);
+          }
         }
       } catch {
         // Keep the saved local ledger available when the app is offline.

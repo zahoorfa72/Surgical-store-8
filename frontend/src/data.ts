@@ -92,7 +92,7 @@ function inRange(iso: string | undefined, range: string): boolean {
   // A dateless row belongs to all-time only. Counting it in every period
   // offline (old behaviour) disagreed with the backend, which excludes
   // rows with no date from day/week/month/year reports.
-  if (!iso) return range === "all";
+  if (!iso) return range === "all" || range === "custom";
   const start = startOfRange(range);
   if (!start) return true;
   const end = new Date(start);
@@ -216,8 +216,13 @@ function localReport(range: string): ReportSummary {
   const products = active(queryClient.getQueryData<Product[]>(qk.products) ?? []);
   const budget = queryClient.getQueryData<Budget>(qk.budget) ?? { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 };
   const openingBudgetForRange = (budget.opening_transactions ?? []).filter((row) => {
+    if ((row as any).deleted === true) return false;
+    // Backend skips opening entries with no/invalid date in every range,
+    // including all-time; counting them offline inflated Remaining
+    // Balance by the full entry amount vs online.
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(row.date ?? ""))) return false;
     if (customPeriod) return matchesDate(row.date);
-    if (range === "all") return true;
+    if (range === "all" || range === "custom") return true;
     const start = startOfRange(range);
     if (!start) return true;
     const end = new Date(start);
@@ -234,7 +239,9 @@ function localReport(range: string): ReportSummary {
   const returnsTotal = returns.reduce((n, r) => n + Number(r.refund_total ?? 0), 0);
   const periodAdjustments = uniqueStockAdjustmentRows(filterRows((queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? [])
     .filter((row) => row && row.deleted !== true)
-    .map((row) => ({ ...row, created_at: row.date ? String(row.date) + "T00:00:00" : row.created_at }))));
+    // Invalid adjustment date falls back to created_at, matching backend
+    // local_business_date (was excluded from every offline period).
+    .map((row) => ({ ...row, created_at: /^\d{4}-\d{2}-\d{2}$/.test(String(row.date ?? "")) ? String(row.date) + "T00:00:00" : row.created_at }))));
   // Match Sell exactly: use the stored profit on each sale and reverse
   // returned profit. This keeps offline Remaining Balance identical to Sell.
   // Partner allocations dated in the selected period cut that period's
@@ -327,8 +334,8 @@ function localReport(range: string): ReportSummary {
     // the Overview statement rows add up to the headline offline too.
     opening_purchase_budget: roundMoneyHalfUp(openingBudgetForRange),
     monthly_expenses_budget: roundMoneyHalfUp(Number(budget.monthly_amount ?? 0)),
-    net_profit_adjustment: netProfitAdjustment,
-    remaining_balance_adjustment: remainingBalanceAdjustment,
+    net_profit_adjustment: roundMoneyHalfUp(netProfitAdjustment),
+    remaining_balance_adjustment: roundMoneyHalfUp(remainingBalanceAdjustment),
     // Expense buckets mirror backend/finance_math.py exactly (online =
     // offline): COGS expenses route to Remaining Balance only; operating
     // and personal reduce Net Profit only. Operating is cut from Gross
@@ -336,10 +343,17 @@ function localReport(range: string): ReportSummary {
     remaining_balance: remainingBalanceFromReport({
       // Pre-allocation Gross: allocation is a profit share, not cash in,
       // so it must not inflate Remaining Balance.
-      revenue, grossProfit: grossProfitBeforeLostStock, supplierPayments,
-      cogsExpenses, supplierRefunds, openingBudget: openingBudgetForRange,
-      monthlyBudget: Number(budget.monthly_amount ?? 0),
-      remainingBalanceAdjustment,
+      // Backend rounds each component before the formula; passing
+      // unrounded sums made offline headline differ from its own
+      // displayed rows (and online) by a cent on sub-cent data.
+      revenue: roundMoneyHalfUp(revenue),
+      grossProfit: roundMoneyHalfUp(grossProfitBeforeLostStock),
+      supplierPayments: roundMoneyHalfUp(supplierPayments),
+      cogsExpenses: roundMoneyHalfUp(cogsExpenses),
+      supplierRefunds: roundMoneyHalfUp(supplierRefunds),
+      openingBudget: roundMoneyHalfUp(openingBudgetForRange),
+      monthlyBudget: roundMoneyHalfUp(Number(budget.monthly_amount ?? 0)),
+      remainingBalanceAdjustment: roundMoneyHalfUp(remainingBalanceAdjustment),
     }),
     units_sold: unitsSoldNet(sales, returns),
     net_profit: profitAfterPartnerAllocation({

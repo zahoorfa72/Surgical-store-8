@@ -142,3 +142,144 @@ test("backend date query falls back to created_at for empty business date", () =
   const server = read("backend/server.py");
   assert.match(server, /"transaction_date": \{"\$in": \[None, ""\]\}/);
 });
+
+// 8. Deep audit 2026-12-19 (user: "i think there is issue in remaining
+// balance system"): online writes did not invalidate the cached report.
+// Supplier payment Rs100 online -> Overview kept showing old Remaining
+// Balance (30s staleTime, no focus refetch; Payments screen only
+// invalidated parties/payments). Central invalidation on every online
+// write, like the offline queue path already did.
+test("every online write invalidates derived reports", () => {
+  const api = read("frontend/src/api.ts");
+  const inner = api.slice(api.indexOf("async function apiRequestInner"));
+  assert.match(inner, /if \(method !== "GET"\) \{\s*\/\/ Every online write can move Remaining Balance[\s\S]*?invalidateDerivedReports\(\);/);
+});
+
+// 9. Custom range with no dates fell through to range "custom": online
+// treated it as all-time, offline excluded dateless rows (dateless sale
+// Rs1,000/profit Rs400 + dateless supplier payment Rs100: online RB
+// Rs500, offline Rs0). No dates = all-time on both.
+test("custom range with no dates is all-time online and offline", () => {
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.match(index, /range === "custom" \? "all" :/);
+  const data = read("frontend/src/data.ts");
+  assert.match(data, /if \(!iso\) return range === "all" \|\| range === "custom";/);
+});
+
+// 10. Balance modal: picking From with To cleared forced To = From
+// ("2026-12-01" > ""), silently turning "From onward" into one day.
+test("balance modal From-only stays open-ended", () => {
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.match(index, /if \(selectedBalanceTo && iso > selectedBalanceTo\) setBalanceToDate\(iso\);/);
+});
+
+// 11. Balance modal loading fallback omitted the admin-selected
+// adjustment (revenue 1,000 - gross 400 - supplier pay 100 + adjustment
+// 700 = Rs1,200 canonical, fallback showed Rs500).
+test("balance modal fallback includes Remaining Balance adjustment", () => {
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.match(index, /const balanceDayAdjustment =/);
+  assert.match(index, /\+ balanceDayAdjustment;/);
+  assert.match(index, /balanceSelectedReport\?\.remaining_balance_adjustment \?\? balanceDayAdjustment/);
+});
+
+// 12. Modal drill-down signed in excluded items: operating/personal
+// expenses and customer receipts/refunds are not Remaining Balance
+// components and must not appear in its movements list.
+test("balance movements list only Remaining Balance movements", () => {
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.match(index, /balanceDayExpenses\.filter\(\(e: any\) => e\.bucket === "cogs"\)/);
+  assert.match(index, /balanceDayPayments\.filter\(\(p: any\) => p\.kind === "pay" \|\| p\.kind === "supplier_refund"\)/);
+});
+
+// 13. Dateless opening-budget entry Rs5,000 counted offline all-time,
+// never online. Valid date required both sides; deleted rows excluded.
+test("opening budget entries need a valid date and are not deleted", () => {
+  const data = read("frontend/src/data.ts");
+  assert.match(data, /opening_transactions \?\? \[\]\)\.filter\(\(row\) => \{\s*if \(\(row as any\)\.deleted === true\) return false;/);
+  assert.match(data, /if \(!\/\^\\d\{4\}-\\d\{2\}-\\d\{2\}\$\/\.test\(String\(row\.date \?\? ""\)\)\) return false;/);
+  const server = read("backend/server.py");
+  assert.match(server, /opening_rows = await db\.opening_budget_transactions\.find\(\{"deleted": \{"\$ne": True\}\}\)/);
+});
+
+// 14. Sub-cent components: backend rounds each component first; offline
+// passed unrounded sums (revenue 100.004, gross 0.005: offline headline
+// Rs100.00 vs rows/online Rs99.99). Corrupt amount must count 0, not
+// poison the balance to Rs0.
+test("offline Remaining Balance rounds components and survives corrupt amounts", () => {
+  const data = read("frontend/src/data.ts");
+  assert.match(data, /revenue: roundMoneyHalfUp\(revenue\),\s*grossProfit: roundMoneyHalfUp\(grossProfitBeforeLostStock\)/);
+  assert.equal(rm.remainingBalanceFromReport({
+    revenue: 1000, grossProfit: 400, supplierPayments: 100,
+    cogsExpenses: 0, supplierRefunds: 0, openingBudget: 0,
+    monthlyBudget: 0, remainingBalanceAdjustment: "abc",
+  }), 500);
+});
+
+// 15. Negative components rendered "- Rs -500" (loss period) /
+// "+ Rs -3,000" (opening reduction). Sign must flip.
+test("Remaining Balance rows flip sign for negative components", () => {
+  const index = read("frontend/app/(tabs)/index.tsx");
+  assert.match(index, /const minusRow = \(value: number\) => \(value >= 0 \? "- " : "\+ "\) \+ money\(Math\.abs\(value\)\);/);
+  assert.match(index, /const plusRow = \(value: number\) => \(value >= 0 \? "\+ " : "- "\) \+ money\(Math\.abs\(value\)\);/);
+});
+
+// 16. Opening-budget screen opened offline with empty local storage wiped
+// the budget cache ledger, dropping opening budget from Remaining
+// Balance until next online fetch.
+test("opening budget screen does not wipe cached ledger offline", () => {
+  const screen = read("frontend/app/opening-budget.tsx");
+  assert.match(screen, /const seed = \(cached \?\? \[\]\)\.length \? \(cached \?\? \[\]\) : \(budgetCache\?\.opening_transactions \?\? \[\]\);/);
+  assert.match(screen, /getConnectionMode\(\)\) !== "offline" && !\(await hasPendingWrites\(\)\)/);
+});
+
+// 17. Edit first of multiple returns re-priced from later lots: sale
+// 5@100 + 5@200, returns 3 (refund 300) + 3 (refund 400), RB Rs480.
+// No-op edit of first return changed refund to 400, RB Rs420 phantom.
+// Edited return keeps original position online and offline; cap counts all.
+test("return edit keeps original lot position", () => {
+  const server = read("backend/server.py");
+  assert.match(server, /only returns\s*\n?\s*# created BEFORE it consume earlier price lots|Only returns\s*\n?\s*# created BEFORE it/);
+  assert.match(server, /already_all\.get\(product_id, 0\.0\) \+ returned_in_this_edit/);
+  const api = read("frontend/src/api.ts");
+  assert.match(api, /Original-position pricing: only returns created BEFORE/);
+  assert.match(api, /Original-position lots, like returns/);
+});
+
+// 18. Online timeout-after-commit duplicated payment/expense/return/
+// opening-budget (no client_id on first attempt, replay invented one):
+// supplier payment Rs1,000 cut Remaining Balance twice.
+test("idempotent creates carry client_id on first attempt", () => {
+  const api = read("frontend/src/api.ts");
+  assert.match(api, /Idempotent creates must carry their client_id on the FIRST attempt/);
+  assert.match(api, /body: writeBody/);
+  assert.match(api, /queueWrite\(method, path, writeBody, expectedUpdatedAt\)/);
+});
+
+// 19. Queued DELETE replay after commit got 404 and blocked queue forever.
+test("delete replay 404 does not block offline queue", () => {
+  const api = read("frontend/src/api.ts");
+  assert.match(api, /op\.method === "DELETE" && e instanceof ApiError && e\.status === 404/);
+});
+
+// 20. Supabase sort([("date",-1),...]) crashed GET /budget once a row
+// existed; budget save applied but reported failure, phone kept stale
+// monthly/opening amounts in offline Remaining Balance.
+test("supabase store sort accepts mongo-style tuple list", () => {
+  const store = read("backend/supabase_store.py");
+  assert.match(store, /isinstance\(self\.sort_key, \(list, tuple\)\)/);
+});
+
+// 21. Backend range=day got lifetime opening budget, unknown/date: ranges
+// silently all-time, invalid month/year 500. Karachi fallback dates:
+// 2026-12-19T20:00Z is 2026-12-20 in Karachi, not 19th.
+test("backend report range validation and Karachi fallback dates", () => {
+  const server = read("backend/server.py");
+  assert.match(server, /range\.startswith\("date:"\) and not date/);
+  assert.match(server, /range not in \("today", "day", "week", "month", "year", "all"\)/);
+  assert.match(server, /astimezone\(STORE_TZ\)\.date\(\)\.isoformat\(\)/);
+  assert.doesNotMatch(server, /body\.date or now_iso\(\)\[:10\]/);
+  // Invalid business dates re-checked, string/None amounts cannot crash.
+  assert.match(server, /_transaction_date_matches\(r, start, end, tz_offset_minutes\)/);
+  assert.match(server, /def _num\(value\) -> float:/);
+});

@@ -601,12 +601,20 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       queryClient.setQueryData<any[]>(["sales"], (salesRows) => (salesRows ?? []).map((saleRow) => apply(saleRow)));
     };
 
+    // Original-position pricing: only returns created BEFORE the edited
+    // one consume earlier price lots (no-op edit of first return must not
+    // re-price it from later lots). Cap/completion count every return.
+    const returnOrder = (row: any) => `${String(row?.created_at ?? "")}|${String(row?.id ?? "")}`;
     const already: Record<string, number> = {};
+    const alreadyAll: Record<string, number> = {};
     for (const row of allReturns) {
       if (row.sale_id !== saleId || row.id === id || row.deleted) continue;
       for (const item of row.items ?? []) {
         const pid = String(item.product_id);
-        already[pid] = (already[pid] ?? 0) + Number(item.quantity ?? 0);
+        alreadyAll[pid] = (alreadyAll[pid] ?? 0) + Number(item.quantity ?? 0);
+        if (!old || returnOrder(row) < returnOrder(old)) {
+          already[pid] = (already[pid] ?? 0) + Number(item.quantity ?? 0);
+        }
       }
     }
 
@@ -622,7 +630,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       const pid = String(it.product_id);
       const soldQty = saleLines.reduce((sum: number, x: any) => sum + Number(x.quantity ?? 0), 0);
       const skip = (already[pid] ?? 0) + (usedInThisReturn[pid] ?? 0);
-      const returnable = Math.max(0, soldQty - skip);
+      const returnable = Math.max(0, soldQty - (alreadyAll[pid] ?? 0) - (usedInThisReturn[pid] ?? 0));
       if (qty > returnable + 1e-9) throw new Error(`Only ${returnable} unit(s) remain available to return.`);
       const originalLayers = saleLines.flatMap((x: any) => Array.isArray(x.cost_layers_used) && x.cost_layers_used.length
         ? x.cost_layers_used
@@ -675,7 +683,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       soldByProduct[pid] = (soldByProduct[pid] ?? 0) + Number(line.quantity ?? 0);
     }
     const completesBill = !!sale && Object.entries(soldByProduct).every(
-      ([pid, sold]) => Math.abs((already[pid] ?? 0) + (usedInThisReturn[pid] ?? 0) - sold) <= 1e-9);
+      ([pid, sold]) => Math.abs((alreadyAll[pid] ?? 0) + (usedInThisReturn[pid] ?? 0) - sold) <= 1e-9);
     const refund_total = completesBill
       ? Math.round(Math.max(0, billTotal - priorRefundTotal) * 100) / 100
       : Math.round(Math.min(Math.max(0, billTotal - priorRefundTotal), gross_total * netRefundRatio) * 100) / 100;
@@ -835,7 +843,19 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
     // order: 5 @ 80 + 5 @ 120, first lot already returned, returning 2
     // more credits 2x120 = 240 (last-line-only also broke partial lots).
     const makeItems = (input: any[]) => {
-      const running: Record<string, number> = { ...alreadyReturnedByProduct() };
+      // Original-position lots, like returns: later purchase returns must
+      // not re-price an edit of an earlier one. Validation still caps
+      // against every other return (alreadyReturnedByProduct).
+      const orderOf = (row: any) => `${String(row?.created_at ?? "")}|${String(row?.id ?? "")}`;
+      const running: Record<string, number> = {};
+      for (const row of existingRows) {
+        if (String(row.purchase_id) !== purchaseId || row.id === id || row.deleted) continue;
+        if (old && orderOf(row) >= orderOf(old)) continue;
+        for (const item of row.items ?? []) {
+          const pid = String(item.product_id);
+          running[pid] = (running[pid] ?? 0) + Number(item.quantity ?? 0);
+        }
+      }
       return (input ?? [])
         .filter((item: any) => Number(item.quantity ?? 0) > 0)
         .flatMap((inputItem: any) => {
@@ -2027,6 +2047,14 @@ async function flushWriteQueueLocked(idMap: Record<string, string>): Promise<{ s
       }
       synced++;
     } catch (e) {
+      // A queued DELETE replayed after its first attempt already committed
+      // (response lost) gets 404 from several endpoints. The record is
+      // gone, which is the delete's goal: count it synced instead of
+      // blocking every later queued write forever.
+      if (op.method === "DELETE" && e instanceof ApiError && e.status === 404) {
+        synced++;
+        continue;
+      }
       // Never silently delete a queued business transaction. Validation,
       // authorization, duplicate, and server errors remain queued so the user
       // can retry after the underlying problem is fixed.
@@ -2174,8 +2202,17 @@ async function apiRequestInner<T = any>(
     }
   }
 
+  // Idempotent creates must carry their client_id on the FIRST attempt:
+  // screens send none for payment/expense/return/opening-budget, so a
+  // timeout-after-commit queued a replay with a newly invented id and
+  // the server inserted a second row (supplier payment Rs1,000 cut
+  // Remaining Balance twice). Same body is reused for queue fallback.
+  const idempotentCreate = method === "POST" && ["customer-balance-transfers", "returns", "purchase-returns", "payments", "stock-transfers", "expenses", "partners", "partner-transactions", "opening-budget-transactions"].includes(entityOf(path) ?? "");
+  const writeBody = idempotentCreate && !options.body?.client_id
+    ? { ...(options.body ?? {}), client_id: `offline-${entityOf(path)}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` }
+    : options.body;
   try {
-    const result = await rawRequest<T>(path, { ...options, headers: expectedUpdatedAt ? { "x-expected-updated-at": expectedUpdatedAt } : undefined });
+    const result = await rawRequest<T>(path, { ...options, body: writeBody, headers: expectedUpdatedAt ? { "x-expected-updated-at": expectedUpdatedAt } : undefined });
     // Every successful online write must schedule a Drive backup.
     // Previously only inventory-adjustments and stock-transfers did:
     // a normal online sale, purchase, product, party, expense, payment
@@ -2191,7 +2228,7 @@ async function apiRequestInner<T = any>(
       (path === "/inventory-adjustments" || path.startsWith("/inventory-adjustments/")) &&
       ["POST", "PUT", "DELETE"].includes(method)
     ) {
-      applyOptimistic(method, path, options.body, method === "POST" ? "server" : "");
+      applyOptimistic(method, path, writeBody, method === "POST" ? "server" : "");
       await persistLiveCache();
       persistedAfterWrite = true;
       if (method === "POST" && path === "/inventory-adjustments") {
@@ -2213,15 +2250,24 @@ async function apiRequestInner<T = any>(
       invalidateDerivedReports();
     }
     if (method === "POST" && path === "/stock-transfers") {
-      applyOptimistic(method, path, options.body, "server");
+      applyOptimistic(method, path, writeBody, "server");
       await persistLiveCache();
       persistedAfterWrite = true;
       await queryClient.invalidateQueries({ queryKey: ["products"] });
     }
+    if (method !== "GET") {
+      // Every online write can move Remaining Balance / profit (supplier
+      // payment, COGS expense, budget, return, sale...). Screens only
+      // invalidated their own lists, so Overview kept showing the stale
+      // cached report (30s staleTime, no focus refetch) after e.g. a
+      // supplier payment. Invalidate derived reports centrally, exactly
+      // like the offline queue path does.
+      invalidateDerivedReports();
+    }
     if (method !== "GET" && !persistedAfterWrite) {
       await persistLiveCache();
     }
-    await recordLocalAudit(method, path, 200, options.body);
+    await recordLocalAudit(method, path, 200, writeBody);
     return result;
   } catch (e) {
     if (e instanceof ApiError) throw e;
@@ -2232,8 +2278,8 @@ async function apiRequestInner<T = any>(
       if (local !== undefined) return local as T;
     }
     if (method !== "GET" && isQueueable(path)) {
-      const queued = await queueWrite(method, path, options.body, expectedUpdatedAt);
-      await recordLocalAudit(method, path, undefined, options.body);
+      const queued = await queueWrite(method, path, writeBody, expectedUpdatedAt);
+      await recordLocalAudit(method, path, undefined, writeBody);
       return queued as T;
     }
     throw e;
