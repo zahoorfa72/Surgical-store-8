@@ -317,16 +317,17 @@ def calculate_finance_totals(
     # Remaining Balance keeps the pre-allocation Gross Profit: allocation is
     # a profit share, not cash in, so cutting Gross there would manufacture
     # cash and inflate Remaining Balance by the allocation amount.
-    # Income-balance model (user, 2026-12-20: "remaining balance must
-    # show income balance from sells ... how much income in and out"):
-    # sales income (net sales after discount/returns, full amount
-    # including profit) is IN; supplier payments + COGS expenses are
-    # OUT. Previously RB subtracted Gross Profit, so only COGS
-    # recovered showed and sales income/profit was invisible in RB.
-    # Customer receipts are cash collection of already-counted sales
-    # income, shown separately, never double-counted. Operating
-    # expenses still do not cut RB (user setting, PR #75).
-    income_in = money_round(revenue + supplier_refunds + float(opening_purchase_budget or 0.0) + max(0.0, remaining_balance_adjustment))
+    # User correction 2026-12-20: "remaining balance show direct
+    # revenue not show total sell- gross profit before partner profit
+    # allocation then other formula as use before". RB must NOT use
+    # direct revenue (full net sales) as Income In. Income In =
+    # (Total Sell - Gross Profit before partner allocation) + supplier
+    # refunds + opening entries + positive adjustment. Gross here is
+    # BEFORE partner allocation, so allocation never moves RB.
+    # Customer receipts are separate info, never double-counted.
+    # Operating expenses still do not cut RB (user setting, PR #75).
+    total_sell_minus_gross = money_round(revenue - gross_profit_before_partner_allocation)
+    income_in = money_round(total_sell_minus_gross + supplier_refunds + float(opening_purchase_budget or 0.0) + max(0.0, remaining_balance_adjustment))
     income_out = money_round(supplier_payments + cogs_expenses + max(0.0, -remaining_balance_adjustment))
     remaining_balance = money_round(income_in - income_out)
 
@@ -358,7 +359,9 @@ def calculate_finance_totals(
         "net_profit": net_profit,
         "income_in": income_in,
         "income_out": income_out,
-        "sales_income": revenue,
+        "sales_income": total_sell_minus_gross,
+        "total_sell": revenue,
+        "total_sell_minus_gross_profit_before_partner_allocation": total_sell_minus_gross,
         "remaining_balance": remaining_balance,
     }
 

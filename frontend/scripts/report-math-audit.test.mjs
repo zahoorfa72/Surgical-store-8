@@ -13,8 +13,8 @@ const rm = await import(pathToFileURL(join(root, "frontend/src/utils/report-math
 // 1. Expense buckets: finance_math.py is the definition. Gross Rs1,000,
 // COGS expense Rs200, operating Rs100, personal Rs50 => Net Profit Rs850
 // (COGS expense does NOT reduce Net Profit; old offline gave Rs650).
-// Remaining movement: sales income 2000 - supplier payments 300
-// - COGS 200 + supplier refunds 20 + opening budget 30 = Rs1550 (monthly
+// Remaining movement: Total Sell 2000 - Gross before allocation 1000
+// - supplier payments 300 - COGS 200 + refunds 20 + opening 30 = Rs550 (monthly
 // budget 10 removed from calculations, user 2026-12-19). Operating is
 // cut from Gross Profit only (user, 2026-12-15), not Remaining Balance.
 test("expense buckets align offline to finance_math definitions", () => {
@@ -25,7 +25,7 @@ test("expense buckets align offline to finance_math definitions", () => {
     revenue: 2000, grossProfit: 1000, supplierPayments: 300,
     cogsExpenses: 200, supplierRefunds: 20,
     openingBudget: 30, monthlyBudget: 10,
-  }), 1550);
+  }), 550);
   const data = read("frontend/src/data.ts");
   assert.doesNotMatch(data, /net_profit: grossProfit - cogsExpenses/);
   assert.match(data, /closingRemainingBalance/);

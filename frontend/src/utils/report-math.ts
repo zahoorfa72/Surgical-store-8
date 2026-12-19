@@ -253,11 +253,12 @@ export function remainingBalanceFromReport(input: {
     const num = Number(value ?? 0);
     return Number.isFinite(num) ? num : 0;
   };
-  // Income-balance model (user 2026-12-20): full sales income is IN,
-  // Gross Profit is no longer subtracted (grossProfit param kept for
-  // caller compatibility and deliberately ignored).
+  // User correction 2026-12-20: RB shows Total Sell - Gross Profit
+  // before partner allocation, NOT direct revenue. grossProfit input
+  // must be the BEFORE-allocation gross; allocation never moves RB.
   return roundMoneyHalfUp(
     n(input.revenue)
+    - n(input.grossProfit)
     - n(input.supplierPayments)
     - n(input.cogsExpenses)
     + n(input.supplierRefunds)

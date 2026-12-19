@@ -289,7 +289,7 @@ export default function Dashboard() {
   const balanceDayCogsGoods =
     balanceDaySales.reduce((n: number, s: any) => n + Number(s.cogs ?? 0), 0) -
     balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_cogs ?? 0), 0);
-  const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + Number(s.profit ?? 0), 0) - balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_profit ?? 0), 0);
+  const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + (s.profit == null ? Number(s.total ?? 0) - Number(s.cogs ?? 0) : Number(s.profit ?? 0)), 0) - balanceDayReturns.reduce((n: number, r: any) => n + (r.refund_profit == null ? Number(r.refund_total ?? 0) - Number(r.refund_cogs ?? 0) : Number(r.refund_profit ?? 0)), 0);
   const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
   const balanceSupplierPayments = supplierPaymentsTotal(balanceDayPayments);
   const balanceSupplierRefunds = supplierRefundsTotal(balanceDayPayments);
@@ -310,11 +310,12 @@ export default function Dashboard() {
       && ["remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))
       && inBalanceRange(row.date ? String(row.date) + "T00:00:00" : row.created_at))
     .reduce((sum: number, row: any) => sum + Number(row.remaining_balance_adjustment ?? 0), 0);
-  // Fallback only while canonical report loads: sales income in full
-  // (gross profit is no longer subtracted, user 2026-12-20).
+  // Fallback only while canonical report loads: Total Sell - Gross
+  // Profit before partner allocation (user correction 2026-12-20;
+  // NOT direct revenue).
   const balanceDayRemaining =
     openingMovementForBalance.carryBefore
-    + balanceDayRevenue - balanceDayCogsExpense
+    + balanceDayRevenue - balanceDayGrossProfit - balanceDayCogsExpense
     - balanceSupplierPayments + balanceSupplierRefunds
     + openingBudgetForBalanceRange
     + balanceDayAdjustment;
@@ -806,7 +807,9 @@ export default function Dashboard() {
                     <Card>
                       <Text style={styles.detailHeader}>Remaining balance — {selectedBalanceFrom ? isoToDisplay(selectedBalanceFrom) : "All dates"}{selectedBalanceTo ? " to " + isoToDisplay(selectedBalanceTo) : " onward"}</Text>
                       <PLRow label="Opening balance carried forward (includes opening budget once)" value={money(displayFinanceAmount(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore, fakeFinanceDisplay))} />
-                      <PLRow label="Income in — Sales income (net sales)" value={plusRow(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
+                      <PLRow label="Total Sell (net sales)" value={plusRow(displayFinanceAmount(balanceStatement.revenue, fakeFinanceDisplay))} />
+                      <PLRow label="Less: Gross Profit before partner allocation" value={minusRow(displayFinanceAmount(balanceStatement.grossProfit, fakeFinanceDisplay))} muted />
+                      <PLRow label="Total Sell − Gross Profit before partner allocation" value={plusRow(displayFinanceAmount(balanceStatement.revenue - balanceStatement.grossProfit, fakeFinanceDisplay))} muted />
                       <PLRow label="COGS expenses" value={minusRow(displayFinanceAmount(balanceStatement.cogsExpenses, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier payments" value={minusRow(displayFinanceAmount(balanceStatement.supplierPayments, fakeFinanceDisplay))} muted />
                       <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(balanceStatement.supplierRefunds, fakeFinanceDisplay))} muted />
@@ -817,7 +820,7 @@ export default function Dashboard() {
                         <Text style={styles.detailHeader}>All-time remaining balance</Text>
                         <Text style={styles.detailBig}>{money(displayFinanceAmount(balanceAllTime, fakeFinanceDisplay))}</Text>
                       </View>
-                      <Text style={styles.balanceHint}>{grossHidden ? "Remaining balance for the selected date." : "Opening balance carried from before the selected date + income in (sales income + supplier refunds + opening budget entries) − income out (supplier payments + COGS expenses) ± admin-selected adjustment = closing remaining balance. Customer receipts are cash collected from already-counted sales, shown separately, not counted twice."}</Text>
+                      <Text style={styles.balanceHint}>{grossHidden ? "Remaining balance for the selected date." : "Opening balance carried forward + Total Sell − Gross Profit before partner allocation − supplier payments − COGS expenses + supplier refunds + opening budget entries ± admin-selected adjustment = closing remaining balance. Partner allocation does not change Remaining Balance. Customer receipts are shown separately, not counted twice."}</Text>
                     </Card>
                     <Card>
                       <Text style={styles.detailHeader}>Sales and supplier cash movements</Text>
@@ -929,7 +932,9 @@ export default function Dashboard() {
           <Card>
             <Text style={styles.cardTitle}>Remaining balance</Text>
             <PLRow label="Opening balance (carried forward)" value={money(displayFinanceAmount(data.remaining_balance_opening_carry ?? 0, fakeFinanceDisplay))} />
-            <PLRow label="Income in — Sales income (net sales)" value={plusRow(displayFinanceAmount(data.sales_income ?? data.revenue, fakeFinanceDisplay))} />
+            <PLRow label="Total Sell (net sales)" value={plusRow(displayFinanceAmount(data.total_sell ?? data.revenue, fakeFinanceDisplay))} />
+            <PLRow label="Less: Gross Profit before partner allocation" value={minusRow(displayFinanceAmount(data.gross_profit_before_partner_allocation ?? 0, fakeFinanceDisplay))} muted />
+            <PLRow label="Total Sell − Gross Profit before partner allocation" value={plusRow(displayFinanceAmount(data.total_sell_minus_gross_profit_before_partner_allocation ?? data.sales_income ?? 0, fakeFinanceDisplay))} muted />
             <PLRow label="Supplier payments (paid out)" value={minusRow(displayFinanceAmount(data.supplier_payments, fakeFinanceDisplay))} muted />
             <PLRow label="Direct / purchase expenses" value={minusRow(displayFinanceAmount(data.cogs_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(data.supplier_refunds ?? 0, fakeFinanceDisplay))} muted />
@@ -955,7 +960,7 @@ export default function Dashboard() {
                 <PLRow key={"rb-month-"+row.month} label={`${row.month} · In ${money(displayFinanceAmount(row.income_in, fakeFinanceDisplay))} · Out ${money(displayFinanceAmount(row.income_out, fakeFinanceDisplay))} · Net ${row.net >= 0 ? "+" : "-"}${money(displayFinanceAmount(Math.abs(row.net), fakeFinanceDisplay))}`} value={money(displayFinanceAmount(row.closing_balance, fakeFinanceDisplay))} muted />
               ))}
             </>}
-            <Text style={styles.balanceHint}>Closing balance for the selected date: opening balance carried forward + income in − income out. Income in includes full sales income. Opening purchase budget is set in Settings only. Supplier payments reduce remaining balance; supplier refunds increase it. Operating expenses are cut from Gross Profit only, not deducted here; personal expenses are not deducted. Cash received from customers is collection of sales already counted, not counted twice.</Text>
+            <Text style={styles.balanceHint}>Closing balance for the selected date: opening balance carried forward + Total Sell − Gross Profit before partner allocation − supplier payments − COGS expenses + supplier refunds + opening entries ± adjustment. Partner allocation does not change Remaining Balance. Opening purchase budget is set in Settings only. Supplier payments reduce remaining balance; supplier refunds increase it. Operating expenses are cut from Gross Profit only, not deducted here; personal expenses are not deducted. Cash received from customers is collection of sales already counted, not counted twice.</Text>
           </Card>
 
           {/* Cash & payments */}

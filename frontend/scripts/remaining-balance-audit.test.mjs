@@ -5,14 +5,15 @@
 // balance from sells ... by selected date and how much income in and
 // out with date by date compression and monthly compression"):
 //   Closing Remaining = opening carry + income in - income out
-//   Income in = sales income (full net sales) + supplier refunds
+//   Income in = (Total Sell - Gross Profit before partner allocation)
+//             + supplier refunds
 //             + opening budget entries in period + positive adjustment
 //   Income out = supplier payments + COGS expenses + negative adjustment
-// Gross Profit is NOT subtracted (old formula hid profit portion).
+// Direct revenue is NOT Income In (user correction 2026-12-20 01:55).
 // Operating still NOT deducted (user 2026-12-15, cuts Gross only).
-// Worked example: revenue 2000, gross 1000 ignored, supplier payments
-// 300, COGS 200, refunds 20, opening 30, monthly 10 IGNORED,
-// adjustment -5 => in 2050, out 505, movement Rs1,545.
+// Worked example: Total Sell 2000 - Gross before allocation 1000
+// - supplier payments 300 - COGS 200 + refunds 20 + opening 30
+// monthly 10 IGNORED, adjustment -5 => movement Rs545.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -29,8 +30,8 @@ const EXAMPLE = {
   openingBudget: 30, monthlyBudget: 10, remainingBalanceAdjustment: -5,
 };
 
-test("formula arithmetic: sales income in full, worked example Rs1545, operating/monthly not counted", () => {
-  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 1545);
+test("formula arithmetic: Total Sell - Gross before allocation, worked example Rs545, operating/monthly not counted", () => {
+  assert.equal(rm.remainingBalanceFromReport(EXAMPLE), 545);
   // Net Profit still cuts operating from Gross Profit: 1000-100-50=850.
   assert.equal(rm.netProfitFromGross({
     grossProfit: 1000, operatingExpenses: 100, personalExpenses: 50,
@@ -48,7 +49,9 @@ test("Overview statement rows include every formula component", () => {
     index.indexOf("Sales and supplier cash movements", modalStart));
   assert.doesNotMatch(modal, /label="Operating expenses"/,
     "balance modal must not deduct operating expenses again");
-  assert.match(modal, /Income in — Sales income/);
+  assert.match(modal, /Total Sell \(net sales\)/);
+  assert.match(modal, /Less: Gross Profit before partner allocation/);
+  assert.doesNotMatch(modal, /Income in — Sales income/);
   assert.match(modal, /Opening balance carried forward \(includes opening budget once\)/);
   assert.doesNotMatch(modal, /label="Gross profit"/);
   assert.match(modal, /label="COGS expenses"/);
@@ -65,7 +68,9 @@ test("Overview statement rows include every formula component", () => {
   assert.doesNotMatch(card, /label="Operating expenses"/,
     "period card must not deduct operating expenses again");
   assert.match(card, /Opening balance \(carried forward\)|Opening balance carried forward/);
-  assert.match(card, /Income in — Sales income/);
+  assert.match(card, /Total Sell \(net sales\)/);
+  assert.match(card, /Less: Gross Profit before partner allocation/);
+  assert.doesNotMatch(card, /Income in — Sales income/);
   assert.match(card, /Total income in/);
   assert.match(card, /Total income out/);
   assert.match(card, /Date-by-date comparison/);
@@ -219,7 +224,7 @@ test("offline Remaining Balance rounds components and survives corrupt amounts",
     revenue: 1000, grossProfit: 400, supplierPayments: 100,
     cogsExpenses: 0, supplierRefunds: 0, openingBudget: 0,
     monthlyBudget: 0, remainingBalanceAdjustment: "abc",
-  }), 900);
+  }), 500);
 });
 
 // 15. Negative components rendered "- Rs -500" (loss period) /

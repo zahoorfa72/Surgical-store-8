@@ -331,14 +331,15 @@ function localReport(range: string): ReportSummary {
   const purchaseTotal = purchaseGross - purchaseReturnsTotal;
   const inventoryValue = inventoryValueOf(products as any);
 
-  // Selected-date closing Remaining Balance (user 2026-12-20):
-  // opening carry (all income in/out before selected period) +
-  // period income in - period income out. Sales income is full net
-  // sales; customer receipts are collection info, not double-counted.
+  // Selected-date closing Remaining Balance: opening carry + period
+  // In - period Out. In = Total Sell - Gross Profit before partner
+  // allocation (user correction 2026-12-20, NOT direct revenue) +
+  // refunds + opening + positive adjustment. Customer receipts are
+  // collection info, not double-counted.
   const allAdjustmentRows = uniqueStockAdjustmentRows(active(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []));
   const rbMovement = (rows: { sales: any[]; returns: any[]; expenses: any[]; payments: any[]; adjustments: any[]; opening: number }) => {
-    const inn = rows.sales.reduce((n, r) => n + num(r.total), 0)
-      - rows.returns.reduce((n, r) => n + num(r.refund_total), 0)
+    const inn = rows.sales.reduce((n, r) => n + num(r.total) - saleProfit(r), 0)
+      - rows.returns.reduce((n, r) => n + num(r.refund_total) - returnProfit(r), 0)
       + supplierRefundsTotal(rows.payments as any) + rows.opening
       + rows.adjustments.filter((r) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).reduce((n, r) => n + Math.max(0, num(r.remaining_balance_adjustment)), 0);
     const out = supplierPaymentsTotal(rows.payments as any)
@@ -367,8 +368,8 @@ function localReport(range: string): ReportSummary {
     const row = dailyMap.get(key) ?? { date: key, income_in: 0, income_out: 0 };
     row.income_in += inn; row.income_out += out; dailyMap.set(key, row);
   };
-  sales.forEach((r: any) => addDay(rowDay(r, "transaction_date"), num(r.total)));
-  returns.forEach((r: any) => addDay(rowDay(r, "created_at"), -num(r.refund_total)));
+  sales.forEach((r: any) => addDay(rowDay(r, "transaction_date"), num(r.total) - saleProfit(r)));
+  returns.forEach((r: any) => addDay(rowDay(r, "created_at"), -(num(r.refund_total) - returnProfit(r))));
   payments.forEach((r: any) => { if (isSupplierPayment(r)) addDay(rowDay(r, "transaction_date"), 0, num(r.amount)); else if (isSupplierRefund(r)) addDay(rowDay(r, "transaction_date"), num(r.amount)); });
   expenses.filter((e: any) => e.bucket === "cogs").forEach((r: any) => addDay(rowDay(r, "transaction_date"), 0, num(r.amount)));
   // Daily/monthly: opening is In only on its transaction date (later
@@ -427,7 +428,9 @@ function localReport(range: string): ReportSummary {
     remaining_balance_opening_carry: rbOpeningCarry,
     income_in: incomeIn,
     income_out: incomeOut,
-    sales_income: roundMoneyHalfUp(revenue),
+    sales_income: roundMoneyHalfUp(revenue - grossProfitBeforeLostStock),
+    total_sell: roundMoneyHalfUp(revenue),
+    total_sell_minus_gross_profit_before_partner_allocation: roundMoneyHalfUp(revenue - grossProfitBeforeLostStock),
     rb_daily: rbDaily,
     rb_monthly: rbMonthly,
     units_sold: unitsSoldNet(sales, returns),

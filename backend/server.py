@@ -4988,9 +4988,10 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     income_in = finance_totals["income_in"]
     income_out = finance_totals["income_out"]
 
-    # Date-by-date and monthly income in/out comparison for the
-    # selected period. In = sales income (net of returns) + supplier
-    # refunds + opening entries in period + positive RB adjustment.
+    # Date-by-date and monthly comparison for the selected period.
+    # In = (Total Sell - Gross Profit before partner allocation) +
+    # supplier refunds + opening entries + positive RB adjustment
+    # (user correction 2026-12-20; NOT direct revenue).
     # Out = supplier payments + COGS expenses + negative adjustment.
     _daily = {}
     def _add_day(d, inn=0.0, out=0.0):
@@ -4999,9 +5000,9 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         row["income_in"] += inn
         row["income_out"] += out
     for r in dedupe_rows(sales):
-        _add_day(_row_date(r, "transaction_date"), inn=_num(r.get("total", 0)))
+        _add_day(_row_date(r, "transaction_date"), inn=_num(r.get("total", 0)) - sale_profit(r))
     for r in dedupe_rows(returns):
-        _add_day(_row_date(r, "created_at"), inn=-_num(r.get("refund_total", 0)))
+        _add_day(_row_date(r, "created_at"), inn=-(_num(r.get("refund_total", 0)) - return_profit(r)))
     for r in payments:
         if is_supplier_payment(r):
             _add_day(_row_date(r, "transaction_date"), out=_num(r.get("amount", 0)))
@@ -5121,6 +5122,8 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "income_in": income_in,
         "income_out": income_out,
         "sales_income": finance_totals["sales_income"],
+        "total_sell": finance_totals["total_sell"],
+        "total_sell_minus_gross_profit_before_partner_allocation": finance_totals["total_sell_minus_gross_profit_before_partner_allocation"],
         "rb_daily": rb_daily,
         "rb_monthly": rb_monthly,
         "units_sold": units_sold,

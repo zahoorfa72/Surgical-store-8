@@ -21,8 +21,9 @@ test("all supplier payments cut RB once: canonical, legacy alias, dedupe", () =>
     { kind: "pay", party_type: "supplier", amount: 999, deleted: true },
   ];
   assert.equal(rm.supplierPaymentsTotal(rows), 175);
-  // RB movement: sales income 10000 - supplier payments 175 = 9825 (gross not subtracted, user 2026-12-20)
-  assert.equal(rm.remainingBalanceFromReport({ revenue: 10000, grossProfit: 2000, supplierPayments: 175, cogsExpenses: 0 }), 9825);
+  // RB movement: Total Sell 10000 - Gross before allocation 2000
+  // - supplier payments 175 = 7825 (user correction 2026-12-20)
+  assert.equal(rm.remainingBalanceFromReport({ revenue: 10000, grossProfit: 2000, supplierPayments: 175, cogsExpenses: 0 }), 7825);
   assert.equal(rm.supplierRefundsTotal([{ kind: "supplier_refund", party_type: "supplier", amount: 40 }]), 40);
 });
 
