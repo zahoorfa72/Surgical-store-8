@@ -426,3 +426,26 @@ class MoneyAuditRound2Tests(unittest.TestCase):
         self.assertEqual(allocate_net_refund([500, 500], 900), [450, 450])
         parts = allocate_net_refund([33.33, 33.33, 33.33], 90)
         self.assertEqual(round(sum(parts), 2), 90)
+
+
+class SupplierPaymentRemainingBalanceTests(unittest.TestCase):
+    def test_all_supplier_payments_cut_once(self):
+        # Net sales 10000, gross 2000 -> RB 8000 before payments.
+        result = calculate_finance_totals(
+            sales=[{"subtotal": 10000, "total": 10000, "cogs": 8000, "profit": 2000}],
+            returns=[], expenses=[],
+            payments=[
+                {"kind": "pay", "party_type": "supplier", "amount": 100, "client_id": "a"},
+                {"kind": "pay", "party_type": "supplier", "amount": 100, "client_id": "a"},
+                {"kind": "supplier_payment", "party_type": "supplier", "amount": 50},
+                {"kind": "pay", "amount": 25},
+                {"kind": "pay", "party_type": "customer", "amount": 999},
+                {"kind": "receive", "party_type": "customer", "amount": 999},
+                {"kind": "supplier_refund", "party_type": "supplier", "amount": 40},
+                {"kind": "pay", "party_type": "supplier", "amount": 999, "deleted": True},
+            ],
+            stock_adjustments=[],
+        )
+        self.assertEqual(result["supplier_payments"], 175)
+        self.assertEqual(result["supplier_refunds"], 40)
+        self.assertEqual(result["remaining_balance"], 8000 - 175 + 40)

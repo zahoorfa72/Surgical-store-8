@@ -47,11 +47,22 @@ export default function Purchase() {
     selectedProductIds: [] as string[],
     productSearch: "",
     supplierSearch: "",
+    paidNowText: "",
   }), []);
   const purchaseDraftKey = `ssm.form-draft.purchase.v1.${user?.id ?? "device"}.${editId ?? "new"}`;
   const [purchaseDraft, setPurchaseDraft, draftReady, draftRestored, clearPurchaseDraft] =
     usePersistentDraft(purchaseDraftKey, purchaseDraftInitial);
-  const { lines, costText, supplierId, transactionDate, productSearch, supplierSearch } = purchaseDraft;
+  const lines = (Array.isArray(purchaseDraft.lines) ? purchaseDraft.lines : []).filter(Boolean).map((l: any) => ({
+    id: String(l.id ?? ""), name: String(l.name ?? "Item"),
+    quantity: Number(l.quantity) || 0, unit_cost: Number(l.unit_cost) || 0,
+    batch_number: String(l.batch_number ?? ""), expiry_date: String(l.expiry_date ?? ""),
+    non_expiring: !!l.non_expiring,
+  }));
+  const costText = (purchaseDraft.costText && typeof purchaseDraft.costText === "object") ? purchaseDraft.costText : {};
+  const { supplierId, transactionDate } = purchaseDraft;
+  const productSearch = purchaseDraft.productSearch ?? "";
+  const supplierSearch = purchaseDraft.supplierSearch ?? "";
+  const paidNowText = purchaseDraft.paidNowText ?? "";
   const selectedProductIds = useMemo(() => new Set(purchaseDraft.selectedProductIds ?? []), [purchaseDraft.selectedProductIds]);
   const setLines = draftFieldSetter(setPurchaseDraft, "lines");
   const setCostText = draftFieldSetter(setPurchaseDraft, "costText");
@@ -64,6 +75,7 @@ export default function Purchase() {
     });
   const setProductSearch = draftFieldSetter(setPurchaseDraft, "productSearch");
   const setSupplierSearch = draftFieldSetter(setPurchaseDraft, "supplierSearch");
+  const setPaidNowText = draftFieldSetter(setPurchaseDraft, "paidNowText");
   const [productCreateOpen, setProductCreateOpen] = useState(false);
   const [newProductName, setNewProductName] = useState("");
   const [newProductBarcode, setNewProductBarcode] = useState("");
@@ -86,18 +98,19 @@ export default function Purchase() {
   // Prefill the form once when editing an existing purchase.
   useEffect(() => {
     if (isEdit && editing && draftReady && !draftRestored && !prefilled) {
+      const editItems = (Array.isArray(editing.items) ? editing.items : []).filter(Boolean);
       setLines(
-        editing.items.map((it) => ({
-          id: it.product_id,
-          name: it.name,
-          quantity: it.quantity,
-          unit_cost: it.unit_cost,
-          batch_number: it.batch_number ?? "",
-          expiry_date: it.expiry_date ?? "",
+        editItems.map((it: any) => ({
+          id: String(it.product_id ?? ""),
+          name: String(it.name ?? "Item"),
+          quantity: Number(it.quantity) || 0,
+          unit_cost: Number(it.unit_cost) || 0,
+          batch_number: String(it.batch_number ?? ""),
+          expiry_date: String(it.expiry_date ?? ""),
           non_expiring: !!it.non_expiring,
         })),
       );
-      setCostText(Object.fromEntries(editing.items.map((it) => [String(it.product_id), String(it.unit_cost ?? 0)])));
+      setCostText(Object.fromEntries(editItems.map((it: any) => [String(it.product_id ?? ""), String(Number(it.unit_cost) || 0)])));
       setSupplierId(editing.supplier_id ?? null);
       setTransactionDate(transactionDateIso(editing.transaction_date, editing.created_at));
       setPrefilled(true);
@@ -174,7 +187,7 @@ export default function Purchase() {
   };
   const filteredPickerProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
-    return (products ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || String((p as any).category ?? "").toLowerCase().includes(q) || String((p as any).barcode ?? (p as any).sku ?? "").toLowerCase().includes(q));
+    return (Array.isArray(products) ? products : []).filter((p) => !q || String(p.name ?? "").toLowerCase().includes(q) || String((p as any).category ?? "").toLowerCase().includes(q) || String((p as any).barcode ?? (p as any).sku ?? "").toLowerCase().includes(q));
   }, [products, productSearch]);
   const createProductForPurchase = async () => {
     const name = newProductName.trim();
@@ -272,9 +285,16 @@ export default function Purchase() {
       toast("Add at least one product", "error");
       return;
     }
+    const paidNow = isEdit ? 0 : Math.max(0, Number.parseFloat(paidNowText) || 0);
+    const purchaseTotal = valid.reduce((sum, l) => sum + l.quantity * Math.max(0, Number(l.unit_cost ?? 0)), 0);
+    if (paidNow > purchaseTotal + 0.004) {
+      toast(`Paid amount cannot exceed purchase total ${money(purchaseTotal)}`, "error");
+      return;
+    }
     setBusy(true);
     const body = {
       supplier_id: supplierId,
+      paid_amount: paidNow,
       transaction_date: transactionDate,
       expiry_required_categories: expiryRequiredCategories,
       items: valid.map((l) => ({
@@ -298,6 +318,9 @@ export default function Purchase() {
         const { queued } = await createPurchase(body, user?.name || user?.email || "Staff");
         await queryClient.invalidateQueries({ queryKey: qk.products });
         await queryClient.invalidateQueries({ queryKey: qk.purchases });
+        await queryClient.invalidateQueries({ queryKey: qk.payments() });
+        await queryClient.invalidateQueries({ queryKey: qk.parties("supplier") });
+        await queryClient.invalidateQueries({ queryKey: ["report"] });
         await clearPurchaseDraft();
         toast(queued ? "Saved offline — will sync when online" : "Stock purchased & updated", queued ? "info" : "success");
         router.back();
@@ -319,6 +342,13 @@ export default function Purchase() {
           <MaterialDesignIcons name="chevron-right" size={22} color={colors.muted} />
         </Pressable>
         <TransactionDateField label="Purchase date" value={transactionDate} onChange={setTransactionDate} testID="purchase-date-input" />
+        {!isEdit && (
+          <View style={{ gap: 4 }}>
+            <Text style={styles.miniLabel}>Paid to supplier now (cash) — optional</Text>
+            <TextInput testID="purchase-paid-now-input" style={styles.miniInput} keyboardType="numeric" value={paidNowText} onChangeText={(t) => setPaidNowText(t.replace(/[^0-9.]/g, ""))} placeholder="0" placeholderTextColor={colors.muted} />
+            <Text style={styles.miniLabel}>This amount cuts Remaining Balance once and reduces what you owe the supplier. Leave 0 if paying later from Payments.</Text>
+          </View>
+        )}
 
         {lines.length === 0 ? (
           <EmptyState icon="truck-plus" title="No products added" message="Tap the button below to add products to purchase." testID="purchase-empty" />

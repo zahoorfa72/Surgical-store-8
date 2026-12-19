@@ -13,7 +13,8 @@ import { apiRequest } from "@/src/api";
 import { useParties, usePayments, usePurchases, usePurchaseReturns, useCustomerBalanceTransfers, useSales, useReturns, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { CustomerBalanceTransfer, Party, Payment } from "@/src/models";
-import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, useToast } from "@/src/ui";
+import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, todayIsoDate, useToast } from "@/src/ui";
+import { TransactionDateField } from "@/src/components/date-calendar";
 import { localDateIso } from "@/src/format";
 import { allocateBillDues, paymentBalanceEffect } from "@/src/utils/report-math";
 import { makeStyles, useTheme } from "@/src/theme";
@@ -47,7 +48,7 @@ export default function Payments() {
   const { user } = useAuth();
   const paymentDraftInitial = useMemo(() => ({
     tab: "supplier" as string, active: null as Party | null, editingPayment: null as Payment | null,
-    amount: "", selectedBill: null as BillOption | null, adjustment: "", note: "",
+    amount: "", selectedBill: null as BillOption | null, adjustment: "", note: "", paymentDate: "",
     entryKind: "pay" as "pay" | "receive" | "supplier_refund" | "customer_refund",
     transferOpen: false, transferFromId: "", transferToId: "", transferAmount: "", transferNote: "",
     transferPicker: null as "from" | "to" | null, transferSearch: "",
@@ -55,7 +56,7 @@ export default function Payments() {
   const paymentDraftKey = `ssm.form-draft.payments.v1.${user?.id ?? "device"}`;
   const [paymentDraft, setPaymentDraft, , , clearPaymentDraft] =
     usePersistentDraft(paymentDraftKey, paymentDraftInitial);
-  const { tab, active, editingPayment, amount, selectedBill, adjustment, note, entryKind,
+  const { tab, active, editingPayment, amount, selectedBill, adjustment, note, entryKind, paymentDate,
     transferOpen, transferFromId, transferToId, transferAmount, transferNote, transferPicker, transferSearch } = paymentDraft;
   const setTab = draftFieldSetter(setPaymentDraft, "tab");
   const isSupplier = tab === "supplier";
@@ -98,6 +99,7 @@ export default function Payments() {
   const setAdjustment = draftFieldSetter(setPaymentDraft, "adjustment");
   const setNote = draftFieldSetter(setPaymentDraft, "note");
   const setEntryKind = draftFieldSetter(setPaymentDraft, "entryKind");
+  const setPaymentDate = draftFieldSetter(setPaymentDraft, "paymentDate");
   const [busy, setBusy] = useState(false);
   const [receiptPhoto, setReceiptPhoto] = useState<string | null>(null);
   const [receiptPhotos, setReceiptPhotos] = useState<Record<string, string>>({});
@@ -221,9 +223,11 @@ export default function Payments() {
     setNote("");
     setReceiptPhoto(receiptPhotos[p.id] ?? null);
     setEntryKind(isSupplier ? "pay" : "receive");
+    setPaymentDate(todayIsoDate());
   };
 
   const record = async () => {
+    if (busy) return;
     if (!active && !editingPayment) return;
     // Cash is always non-negative. Signed corrections belong only in the
     // separate admin-only bill-adjustment field.
@@ -254,11 +258,13 @@ export default function Payments() {
       if (editingPayment) {
         saved = await apiRequest<Payment>(`/payments/${editingPayment.id}`, { method: "PUT", body: {
           party_id: editingPayment.party_id, kind: editingPayment.kind, amount: amt, adjustment: adj, note: note.trim(),
+          transaction_date: paymentDate || editingPayment.transaction_date || undefined,
           sale_id: editingPayment.sale_id ?? null, purchase_id: editingPayment.purchase_id ?? null,
         }});
       } else {
         saved = await apiRequest<Payment>("/payments", { method: "POST", body: {
           party_id: active!.id, kind: entryKind, amount: amt, adjustment: adj, note: note.trim(),
+          transaction_date: paymentDate || todayIsoDate(),
           sale_id: selectedBill?.kind === "sale" ? selectedBill.id : null,
           purchase_id: selectedBill?.kind === "purchase" ? selectedBill.id : null,
           bill_ref: selectedBill?.ref ?? null,
@@ -721,7 +727,7 @@ export default function Payments() {
                             {refund ? "-" : ""}{money(fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : p.amount)}
                           </Text>
                           {admin && <Pressable testID={`edit-payment-${p.id}`} hitSlop={8} style={styles.deleteBtn} onPress={()=>{
-                            setEditingPayment(p); setActive(null); setSelectedBill(null); setEntryKind(p.kind); setAmount(String(Math.abs(p.amount))); setAdjustment(String(p.adjustment || "")); setNote(p.note||""); setReceiptPhoto(receiptPhotos[p.id] ?? null);
+                            setEditingPayment(p); setActive(null); setSelectedBill(null); setEntryKind(p.kind); setPaymentDate((p as any).transaction_date || localDateIso(p.created_at) || todayIsoDate()); setAmount(String(Math.abs(p.amount))); setAdjustment(String(p.adjustment || "")); setNote(p.note||""); setReceiptPhoto(receiptPhotos[p.id] ?? null);
                           }}>
                             <MaterialDesignIcons name="pencil" size={20} color={colors.brandPrimary}/>
                           </Pressable>}
@@ -888,7 +894,8 @@ export default function Payments() {
               placeholderTextColor={colors.muted}
             />
 
-            <Text style={styles.fieldLabel}>Bill adjustment (+ reduces balance; − increases balance) — optional</Text>
+            <TransactionDateField label="Payment date" value={paymentDate || todayIsoDate()} onChange={setPaymentDate} testID="payment-date-input" />
+            <Text style={styles.fieldLabel}>Bill adjustment (non-cash — does not cut Remaining Balance) — optional</Text>
             <TextInput
               testID="payment-adjustment-input"
               style={styles.modalInput}

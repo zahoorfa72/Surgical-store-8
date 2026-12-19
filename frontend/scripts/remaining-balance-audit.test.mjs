@@ -91,7 +91,7 @@ test("period Remaining tile uses the canonical period report", () => {
 // Rs100 customer refund (cash handed back) displayed as +Rs100.
 test("balance movements list signs cash by payment kind", () => {
   const index = read("frontend/app/(tabs)/index.tsx");
-  assert.match(index, /p\.kind === "pay" \|\| p\.kind === "customer_refund"/);
+  assert.match(index, /isSupplierPayment\(p\) \|\| p\.kind === "customer_refund"/);
   assert.doesNotMatch(index, /p\.kind === "pay" \? "-" : "\+"/);
 });
 
@@ -189,7 +189,7 @@ test("balance modal fallback includes Remaining Balance adjustment", () => {
 test("balance movements list only Remaining Balance movements", () => {
   const index = read("frontend/app/(tabs)/index.tsx");
   assert.match(index, /balanceDayExpenses\.filter\(\(e: any\) => e\.bucket === "cogs"\)/);
-  assert.match(index, /balanceDayPayments\.filter\(\(p: any\) => p\.kind === "pay" \|\| p\.kind === "supplier_refund"\)/);
+  assert.match(index, /balanceDayPayments\.filter\(\(p: any\) => isSupplierPayment\(p\) \|\| isSupplierRefund\(p\)\)/);
 });
 
 // 13. Dateless opening-budget entry Rs5,000 counted offline all-time,

@@ -37,6 +37,47 @@ def _amount(row: Mapping[str, Any], key: str, default: float = 0.0) -> float:
         return float(default)
 
 
+SUPPLIER_PAYMENT_KINDS = {"pay", "supplier_payment", "payment", "paid"}
+SUPPLIER_REFUND_KINDS = {"supplier_refund", "refund_from_supplier"}
+
+
+def _is_supplier_party(row):
+    party_type = str(row.get("party_type") or "").strip().lower()
+    return party_type in ("", "supplier")
+
+
+def is_supplier_payment(row) -> bool:
+    """All supplier cash payments cut Remaining Balance exactly once.
+
+    Canonical rows are kind="pay". Legacy/restored rows may carry an alias
+    kind; count those only for a supplier (or missing party_type, legacy).
+    A "pay" row belonging to a customer is not supplier cash and must not cut.
+    """
+    if row.get("deleted") is True:
+        return False
+    kind = str(row.get("kind") or "").strip().lower()
+    return kind in SUPPLIER_PAYMENT_KINDS and _is_supplier_party(row)
+
+
+def is_supplier_refund(row) -> bool:
+    if row.get("deleted") is True:
+        return False
+    kind = str(row.get("kind") or "").strip().lower()
+    return kind in SUPPLIER_REFUND_KINDS and _is_supplier_party(row)
+
+
+def dedupe_payments(rows):
+    """One active row per non-empty client_id (replay must not cut twice)."""
+    seen=set(); out=[]
+    for row in rows:
+        cid=str(row.get("client_id") or "").strip()
+        if cid:
+            if cid in seen: continue
+            seen.add(cid)
+        out.append(row)
+    return out
+
+
 def partner_allocation_source(row: Mapping[str, Any]):
     """Which profit a partner allocation cuts: "gross", "net" or "other".
 
@@ -84,7 +125,7 @@ def calculate_finance_totals(
     sales = [row for row in sales if row.get("deleted") is not True]
     returns = [row for row in returns if row.get("deleted") is not True]
     expenses = [row for row in expenses if row.get("deleted") is not True]
-    payments = [row for row in payments if row.get("deleted") is not True]
+    payments = dedupe_payments([row for row in payments if row.get("deleted") is not True])
     stock_adjustments = [row for row in stock_adjustments if row.get("deleted") is not True]
 
     gross_revenue = money_round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales))
@@ -114,9 +155,9 @@ def calculate_finance_totals(
     personal_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "personal"))
     total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
-    supplier_payments = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "pay"))
+    supplier_payments = money_round(sum(_amount(row, "amount") for row in payments if is_supplier_payment(row)))
     customer_receipts = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "receive"))
-    supplier_refunds = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "supplier_refund"))
+    supplier_refunds = money_round(sum(_amount(row, "amount") for row in payments if is_supplier_refund(row)))
     customer_refunds = money_round(sum(_amount(row, "amount") for row in payments if row.get("kind") == "customer_refund"))
 
     # Ignore legacy/corrupted values in the destination not selected by the row.

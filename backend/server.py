@@ -57,6 +57,8 @@ try:
         allocate_net_refund,
         partner_allocation_source,
         partner_allocation_totals,
+        is_supplier_payment,
+        is_supplier_refund,
     )
 except ImportError:
     from finance_math import (
@@ -72,6 +74,8 @@ except ImportError:
         allocate_net_refund,
         partner_allocation_source,
         partner_allocation_totals,
+        is_supplier_payment,
+        is_supplier_refund,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -449,6 +453,7 @@ class PaymentIn(BaseModel):
     note: str = ""
     sale_id: Optional[str] = None
     purchase_id: Optional[str] = None
+    transaction_date: Optional[str] = None  # business date; backdated/offline payments cut RB in this period
     client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: replay must not pay twice
 
 
@@ -510,6 +515,7 @@ class PurchaseIn(BaseModel):
     supplier_id: Optional[str] = None
     note: str = ""
     expiry_required_categories: List[str] = Field(default_factory=list)
+    paid_amount: float = Field(default=0.0, ge=0)  # cash paid to supplier now; creates one linked pay payment cutting RB
     client_id: Optional[str] = Field(default=None, max_length=160)  # idempotency: retry/replay must not add stock twice
 
 
@@ -2122,6 +2128,13 @@ async def create_party(body: PartyIn, _: Staff):
 async def update_party(party_id: str, body: PartyIn, _: AdminOnly):
     if not ObjectId.is_valid(party_id):
         raise HTTPException(status_code=404, detail="Party not found")
+    existing_party = await db.parties.find_one({"_id": ObjectId(party_id)})
+    if existing_party and existing_party.get("type") != body.type.value:
+        linked = await db.payments.find_one({"party_id": party_id, "deleted": {"$ne": True}})
+        linked_purchase = await db.purchases.find_one({"supplier_id": party_id, "deleted": {"$ne": True}})
+        linked_sale = await db.sales.find_one({"customer_id": party_id, "deleted": {"$ne": True}})
+        if linked or linked_purchase or linked_sale:
+            raise HTTPException(status_code=400, detail="Cannot change party type while payments or bills exist for this party")
     update = body.model_dump()
     update["type"] = body.type.value
     await db.parties.update_one({"_id": ObjectId(party_id)}, {"$set": update})
@@ -2153,6 +2166,7 @@ def payment_public(d: dict) -> dict:
         "sale_id": d.get("sale_id"),
         "purchase_id": d.get("purchase_id"),
         "bill_ref": d.get("bill_ref", ""),
+        "transaction_date": str(d.get("transaction_date") or d.get("created_at") or "")[:10],
         "client_id": d.get("client_id"),
     }
 
@@ -2275,6 +2289,7 @@ async def create_payment(body: PaymentIn, user: Staff):
         "client_id": body.client_id,
         "user_name": user.get("name", user["email"]),
         "deleted": False,
+        "transaction_date": normalize_transaction_date(body.transaction_date, now_iso()),
         "created_at": now_iso(),
     }
     res = await db.payments.insert_one(doc)
@@ -2301,7 +2316,7 @@ async def edit_payment(payment_id: str, body: PaymentIn, _: AdminOnly):
     allowed = ("pay", "supplier_refund") if party["type"] == "supplier" else ("receive", "customer_refund")
     if body.kind.value not in allowed: raise HTTPException(status_code=400, detail=f"Use one of {', '.join(allowed)} for this party")
     bill_ref = await _validate_bill_payment_link(body, party, exclude_payment_id=payment_id)
-    update={"party_id":body.party_id,"party_name":party["name"],"party_type":party["type"],"kind":body.kind.value,"amount":round(body.amount,2),"adjustment":round(body.adjustment,2),"note":body.note,"sale_id":body.sale_id,"purchase_id":body.purchase_id,"bill_ref":bill_ref,"edited_at":now_iso()}
+    update={"party_id":body.party_id,"party_name":party["name"],"party_type":party["type"],"kind":body.kind.value,"amount":round(body.amount,2),"adjustment":round(body.adjustment,2),"note":body.note,"sale_id":body.sale_id,"purchase_id":body.purchase_id,"bill_ref":bill_ref,"transaction_date":normalize_transaction_date(body.transaction_date or existing.get("transaction_date"), existing.get("created_at")),"edited_at":now_iso()}
     await db.payments.update_one({"_id": ObjectId(payment_id)}, {"$set": update})
     return payment_public(await db.payments.find_one({"_id": ObjectId(payment_id)}))
 
@@ -2560,7 +2575,7 @@ def sale_public(d: dict) -> dict:
         "id": oid(d["_id"]),
         "invoice_no": d.get("invoice_no"),
         "serial_no": d.get("serial_no"),
-        "items": d.get("items", []),
+        "items": d.get("items") or [],
         "customer_id": d.get("customer_id"),
         "customer_name": d.get("customer_name", "Walk-in"),
         "subtotal": d.get("subtotal", 0),
@@ -3129,6 +3144,7 @@ def purchase_public(d: dict) -> dict:
         "supplier_name": d.get("supplier_name", "—"),
         "client_id": d.get("client_id"),
         "total": d.get("total", 0),
+        "paid_amount": d.get("paid_amount", 0),
         "note": d.get("note", ""),
         "user_name": d.get("user_name", ""),
         "created_at": d.get("created_at"),
@@ -3160,11 +3176,52 @@ async def get_purchase(purchase_id: str, _: Staff):
     return result
 
 
+async def _ensure_purchase_paid_payment(purchase_doc: dict, body, user: dict) -> None:
+    """Cash paid at purchase creation must cut Remaining Balance once.
+
+    It becomes ONE linked kind="pay" payment (idempotent client_id), never
+    the purchase total itself: a credit purchase must not cut RB before
+    cash leaves, and a later Pay Supplier must not cut a second time for
+    money already paid now.
+    """
+    paid = round(float(getattr(body, "paid_amount", 0) or purchase_doc.get("paid_amount", 0) or 0), 2)
+    if paid <= 0:
+        return
+    total = round(float(purchase_doc.get("total", 0) or 0), 2)
+    if paid > total + 0.004:
+        raise HTTPException(status_code=400, detail=f"Paid amount cannot exceed purchase total Rs {total:.2f}")
+    purchase_id = oid(purchase_doc["_id"])
+    client_id = f"{body.client_id}:paid" if getattr(body, "client_id", None) else f"purchase:{purchase_id}:paid"
+    existing = await db.payments.find_one({"client_id": client_id, "deleted": {"$ne": True}})
+    if existing:
+        return
+    supplier_id = purchase_doc.get("supplier_id")
+    supplier = await db.parties.find_one({"_id": ObjectId(supplier_id)}) if supplier_id and ObjectId.is_valid(supplier_id) else None
+    await db.payments.insert_one({
+        "party_id": supplier_id,
+        "party_name": (supplier or {}).get("name", purchase_doc.get("supplier_name", "")),
+        "party_type": "supplier",
+        "kind": "pay",
+        "amount": paid,
+        "adjustment": 0,
+        "note": "Paid at purchase",
+        "sale_id": None,
+        "purchase_id": purchase_id,
+        "bill_ref": purchase_doc.get("ref_no", ""),
+        "client_id": client_id,
+        "user_name": user.get("name", user.get("email", "")),
+        "deleted": False,
+        "transaction_date": normalize_transaction_date(getattr(body, "transaction_date", None) or purchase_doc.get("transaction_date"), purchase_doc.get("created_at")),
+        "created_at": now_iso(),
+    })
+
+
 @api.post("/purchases", status_code=201)
 async def create_purchase(body: PurchaseIn, user: Staff):
     if body.client_id:
         existing_purchase = await db.purchases.find_one({"client_id": body.client_id, "deleted": {"$ne": True}})
         if existing_purchase:
+            await _ensure_purchase_paid_payment(existing_purchase, body, user)
             return purchase_public(existing_purchase)
     if not body.supplier_id or not ObjectId.is_valid(body.supplier_id):
         raise HTTPException(status_code=400, detail="Supplier is required for every purchase")
@@ -3208,6 +3265,8 @@ async def create_purchase(body: PurchaseIn, user: Staff):
             "non_expiring": bool(it.non_expiring),
         })
 
+    if round(float(body.paid_amount or 0), 2) > round(total, 2) + 0.004:
+        raise HTTPException(status_code=400, detail=f"Paid amount cannot exceed purchase total Rs {round(total, 2):.2f}")
     await _enforce_opening_budget_cap(total)
 
     supplier_name = "—"
@@ -3224,6 +3283,7 @@ async def create_purchase(body: PurchaseIn, user: Staff):
         "supplier_id": body.supplier_id,
         "supplier_name": supplier_name,
         "total": round(total, 2),
+        "paid_amount": round(float(body.paid_amount or 0), 2),
         "note": body.note,
         "user_name": user.get("name", user["email"]),
         "client_id": body.client_id,
@@ -3243,6 +3303,7 @@ async def create_purchase(body: PurchaseIn, user: Staff):
             {"$inc": {"quantity": it.quantity},
              "$set": {"purchase_price": it.unit_cost, "cost_layers": layers, "updated_at": now_iso()}},
         )
+    await _ensure_purchase_paid_payment(doc, body, user)
     return purchase_public(doc)
 
 
@@ -4556,10 +4617,25 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     cogs_total = money_round(cogs_goods + cogs_expenses)
     total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
-    payments = await db.payments.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    supplier_payments = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "pay"))
+    all_payments = await db.payments.find({"deleted": {"$ne": True}}).to_list(None)
+    # Payments cut Remaining Balance in their business-date period
+    # (transaction_date, legacy fallback created_at), so a backdated or
+    # offline-synced supplier payment does not move period on sync.
+    payments = []
+    for p in all_payments:
+        entry = local_business_date(p.get("transaction_date"), p.get("created_at"), tz_offset_minutes)
+        if start is None and end is None:
+            payments.append(p)
+        elif entry is not None:
+            # start/end are UTC instants; compare via local date bounds
+            from datetime import timedelta as _td
+            local_start = (start - _td(minutes=tz_offset_minutes)).date() if start else None
+            local_end = (end - _td(minutes=tz_offset_minutes)).date() if end else None
+            if (local_start is None or entry >= local_start) and (local_end is None or entry < local_end):
+                payments.append(p)
+    supplier_payments = money_round(sum(_num(p.get("amount", 0)) for p in payments if is_supplier_payment(p)))
     customer_receipts = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "receive"))
-    supplier_refunds = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "supplier_refund"))
+    supplier_refunds = money_round(sum(_num(p.get("amount", 0)) for p in payments if is_supplier_refund(p)))
     customer_refunds = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "customer_refund"))
 
     # Required store formula:
