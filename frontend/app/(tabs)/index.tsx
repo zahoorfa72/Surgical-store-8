@@ -216,7 +216,7 @@ export default function Dashboard() {
     range === "custom" ? "all" :
     range === "day" ? "today" : range;
   const { data, isLoading, refetch, isRefetching } = useReport(reportRange, !cashier);
-  const { data: allTimeReport } = useReport("all", !cashier);
+  const { data: allTimeReport, refetch: refetchAllTimeReport } = useReport("all", !cashier);
   // Loads partner allocations into cache so the offline report can cut
   // Gross/Net Profit exactly like the backend report.
   const { data: partnerLedger = [] } = useQuery({
@@ -259,6 +259,12 @@ export default function Dashboard() {
     return () => { active = false; };
   }, []));
   useEffect(() => { if (products.length) void notifyLowStock(products).catch(() => {}); }, [products]);
+  // Returning from Payments/Purchase must show the supplier payment cut
+  // immediately: tab screens stay mounted, staleTime is 30s and focus
+  // refetch is off, so a cached report could keep the old balance.
+  useFocusEffect(useCallback(() => {
+    if (!cashier) { void refetch(); void refetchAllTimeReport(); }
+  }, [cashier, refetch, refetchAllTimeReport]));
   useEffect(() => { void getFinanceDetailDrilldown().then(setFinanceDetailDrilldown); }, []);
 
   const selectedBalanceFrom = balanceFromDate || "";
@@ -431,7 +437,25 @@ export default function Dashboard() {
   ).activeRows
     .filter((entry: any) => inOverviewBalancePeriod(entry.date ?? undefined))
     .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
-  const periodBalanceLabel = range === "day" ? "Selected Day Remaining" : range === "week" ? "Selected Week Remaining" : range === "month" ? "Selected Month Remaining" : range === "year" ? "Selected Year Remaining" : range === "custom" ? "Selected Dates Remaining" : "Period Remaining";
+  const periodBalanceLabel = range === "day" ? "Selected Day Closing Balance" : range === "week" ? "Selected Week Closing Balance" : range === "month" ? "Selected Month Closing Balance" : range === "year" ? "Selected Year Closing Balance" : range === "custom" ? "Selected Dates Closing Balance" : "All-time Remaining Balance";
+  // Closing balance is cumulative (carry + period in - out), so the
+  // current day/month closing can equal all-time when nothing is dated
+  // later. Period net is the part that must change by selected period
+  // and must drop by a supplier payment made in that period.
+  const selectedPeriodNet = Number(data?.income_in ?? 0) - Number(data?.income_out ?? 0);
+  const openBalanceDetails = () => {
+    // Detail must open on the selected period, not always all-time
+    // (clearing From/To made every period show the all-time amount).
+    const iso = (d: Date) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+    if (range === "day" && exactDate) { setBalanceFromDate(exactDate); setBalanceToDate(exactDate); }
+    else if (range === "month" && validMonth) { const [y, m] = validMonth.split("-").map(Number); setBalanceFromDate(iso(new Date(y, m - 1, 1))); setBalanceToDate(iso(new Date(y, m, 0))); }
+    else if (range === "year" && validYear) { setBalanceFromDate(validYear + "-01-01"); setBalanceToDate(validYear + "-12-31"); }
+    else if (range === "week") { const start = new Date(localDay + "T00:00:00"); start.setDate(start.getDate() - ((start.getDay() + 6) % 7)); const end = new Date(start); end.setDate(end.getDate() + 6); setBalanceFromDate(iso(start)); setBalanceToDate(iso(end)); }
+    else if (range === "custom") { setBalanceFromDate(validFrom || ""); setBalanceToDate(validTo || ""); }
+    else { setBalanceFromDate(""); setBalanceToDate(""); }
+    setBalanceDetailDate(localDay);
+    setFinanceDetailsOpen("balance");
+  };
 
   const detailFromIso = displayToIso(detailFromDate);
   const detailToIso = displayToIso(detailToDate);
@@ -567,7 +591,7 @@ export default function Dashboard() {
               </Pressable>
               <View style={{ position: "absolute", top: 8, right: 8, zIndex: 2 }}><ProfitVisibilityToggle kind="gross" /></View>
             </View>
-            <Pressable disabled={!financeDetailDrilldown} onPress={() => { setBalanceDetailDate(localDay); setBalanceFromDate(""); setBalanceToDate(""); setFinanceDetailsOpen("balance"); }} style={styles.statPressable}><StatTile label="All-time Remaining Balance" value={money(displayFinanceAmount(allTimeReport?.remaining_balance ?? 0, fakeFinanceDisplay))} icon="wallet" tone={(allTimeReport?.remaining_balance ?? 0) >= 0 ? "success" : "error"} secondaryLabel={periodBalanceLabel} secondaryValue={money(displayFinanceAmount(selectedPeriodRemaining, fakeFinanceDisplay))} testID="stat-remaining-balance" /></Pressable>
+            <Pressable disabled={!financeDetailDrilldown} onPress={openBalanceDetails} style={styles.statPressable}><StatTile label={periodBalanceLabel} value={money(displayFinanceAmount(selectedPeriodRemaining, fakeFinanceDisplay))} icon="wallet" tone={selectedPeriodRemaining >= 0 ? "success" : "error"} secondaryLabel={"Period net (In \u2212 Out) \u00b7 All-time " + money(displayFinanceAmount(allTimeReport?.remaining_balance ?? 0, fakeFinanceDisplay))} secondaryValue={(selectedPeriodNet >= 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(selectedPeriodNet), fakeFinanceDisplay))} testID="stat-remaining-balance" /></Pressable>
             <StatTile label="Transactions" value={String(data.transactions)} icon="receipt" tone="muted" />
           </View>
 

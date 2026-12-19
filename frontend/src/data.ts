@@ -540,7 +540,10 @@ async function loadReportCaches(): Promise<void> {
 export function useReport(range: string, enabled = true) {
   const exactDate = range.startsWith("date:") ? range.slice(5) : null;
   const cacheRange = exactDate ? `date:${exactDate}` : range;
-  return useQuery({ enabled, queryKey: qk.report(cacheRange), queryFn: async () => {
+  // staleTime 0: a cached period report must never be shown after a
+  // supplier payment / period switch (30s default made Remaining
+  // Balance look unchanged in every period).
+  return useQuery({ enabled, staleTime: 0, queryKey: qk.report(cacheRange), queryFn: async () => {
     if ((await getConnectionMode()) === "offline") {
       await loadReportCaches();
       return localReport(range);

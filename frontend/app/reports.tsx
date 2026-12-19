@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { useReport } from "@/src/data";
@@ -58,6 +58,9 @@ export default function Reports() {
   const exactDate = /^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? date.trim() : "";
   const selectedRange = exactDate ? `date:${exactDate}` : range;
   const { data, isLoading, refetch, isRefetching } = useReport(selectedRange);
+  // Returning from Payments must show the supplier payment cut at once,
+  // not the 30s-stale cached report.
+  useFocusEffect(useCallback(() => { void refetch(); }, [refetch]));
 
   const label = useMemo(() => exactDate ? new Date(`${exactDate}T00:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "2-digit", month: "short", year: "numeric" }) : periodLabel(range), [range, exactDate]);
   const netPurchases = data ? (fakeFinanceDisplay ? fakeDisplayAmount(data.purchase_total) : Number(data.purchase_total ?? 0)) : 0;
@@ -120,7 +123,7 @@ export default function Reports() {
             testID="report-net-profit"
           />}
           <StatTile
-            label="Remaining Balance"
+            label="Closing Remaining Balance (selected period)"
             value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance) : data.remaining_balance)}
             icon="wallet"
             tone={Number(data.remaining_balance ?? 0) >= 0 ? "success" : "error"}

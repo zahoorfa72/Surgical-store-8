@@ -281,6 +281,7 @@ export default function Payments() {
       }
       await queryClient.invalidateQueries({ queryKey: qk.parties(isSupplier ? "supplier" : "customer") });
       await queryClient.invalidateQueries({ queryKey: qk.payments() });
+      await queryClient.invalidateQueries({ queryKey: ["report"] });
       if (!editingPayment) void addAppNotification(isSupplier ? "Supplier payment made" : "Customer payment received", `${active!.name}: ${money(fakeFinanceDisplay ? fakeDisplayAmount(amt) : amt)}${note.trim() ? " · " + note.trim() : ""}`, "payment");
       else void addAppNotification("Payment entry updated", `${active?.name ?? "Party"}: ${money(fakeFinanceDisplay ? fakeDisplayAmount(amt) : amt)}`, "payment-updated");
       toast(editingPayment ? "Entry updated" : (isSupplier ? "Payment recorded" : "Receipt recorded"), "success");
@@ -509,6 +510,7 @@ export default function Payments() {
       setReceiptPhotos((prev) => { const next = { ...prev }; delete next[id]; return next; });
       await queryClient.invalidateQueries({ queryKey: qk.parties(isSupplier ? "supplier" : "customer") });
       await queryClient.invalidateQueries({ queryKey: qk.payments() });
+      await queryClient.invalidateQueries({ queryKey: ["report"] });
       void addAppNotification("Payment entry deleted", "A payment or receipt entry was removed.", "payment-deleted");
       toast("Entry deleted", "success");
     } catch (e: any) {
