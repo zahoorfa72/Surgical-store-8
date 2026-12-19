@@ -62,8 +62,12 @@ test("Overview statement rows include every formula component", () => {
   const card = index.slice(cardStart, index.indexOf("Cash & payments", cardStart));
   assert.doesNotMatch(card, /label="Operating expenses"/,
     "period card must not deduct operating expenses again");
-  assert.match(card, /label="Gross profit"/,
-    "period card must show gross profit (rows were Rs965 over headline)");
+  // Pre-allocation Gross Profit: partner allocation cuts headline Gross
+  // but must not inflate Remaining Balance, so this row shows the
+  // before-allocation figure and rows still add to the headline.
+  assert.match(card, /Gross profit before partner allocation/,
+    "period card must show pre-allocation gross profit (rows were Rs965 over headline)");
+  assert.match(card, /grossProfitBeforeAllocation/);
   assert.match(card, /label="Opening purchase budget"/);
   assert.match(card, /label="Monthly expenses budget"/);
   assert.match(card, /remaining_balance_adjustment/);

@@ -145,10 +145,12 @@ test("report discount row, dashboard net profit and BI denominators wired", () =
   assert.match(read("backend/server.py"), /"discount_total":/);
   assert.match(read("frontend/src/data.ts"), /discount_total:/);
   const dash = read("frontend/app/(tabs)/index.tsx");
-  // Dashboard Net Profit must equal Reports Net Profit for same period:
-  // partner allocation is shown separately, not subtracted from the label.
-  assert.doesNotMatch(dash, /overviewNetProfit = Number\(data\?\.net_profit \?\? 0\) - allocatedProfitForPeriod/);
-  assert.match(dash, /partner profit allocated/i);
+  // Dashboard Net Profit must equal Reports Net Profit for same period.
+  // Partner allocation cuts headline Gross/Net in the report itself
+  // (user, 2026-12-19); the dashboard must not subtract it a second time.
+  assert.doesNotMatch(dash, /overviewNetProfit - allocated/);
+  assert.doesNotMatch(dash, /Net profit after partner allocation/);
+  assert.match(dash, /partner allocation from Net Profit/i);
   const bi = read("frontend/app/business-intelligence.tsx");
   assert.match(bi, /row\.revenue -= Number\(item\.line_total/);
   assert.doesNotMatch(bi, /const days = Math\.max\(1, new Date\(\)\.getDate\(\)\)/);

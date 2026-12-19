@@ -10,6 +10,7 @@ import NetInfo from "@react-native-community/netinfo";
 import { Platform } from "react-native";
 
 import { storage } from "@/src/utils/storage";
+import { partnerAllocationTotals } from "@/src/utils/report-math";
 import { queryClient } from "@/src/query-client";
 import { addToTrash, removeTrashEntry } from "@/src/trash";
 import { todayIsoDate } from "@/src/format";
@@ -2293,9 +2294,27 @@ function localCacheForPath(path: string): any {
     const net_profit_adjustment = adjustments.filter((row) => ["net_profit", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))).reduce((n, row) => n + Number(row.net_profit_adjustment ?? 0), 0);
     // finance_math.py: COGS expenses route to Remaining Balance only and do
     // not reduce Net Profit (offline partner pool must match online).
-    const net_profit = gross_profit - personal - operating + net_profit_adjustment;
-    const allocated_profit = transactions.filter((row) => row.kind === "profit_allocation").reduce((n, row) => n + Number(row.amount ?? 0), 0);
-    return { net_profit, allocated_profit, available_net_profit: net_profit - allocated_profit, partners };
+    // Headline Gross/Net are after allocation; available is profit before
+    // allocation minus allocations recorded, never double-cut. Mirrors
+    // backend /partners/summary.
+    const net_profit_before = gross_profit - personal - operating + net_profit_adjustment;
+    const allocated = partnerAllocationTotals(transactions);
+    return {
+      gross_profit: gross_profit - allocated.gross,
+      gross_profit_before_partner_allocation: gross_profit,
+      net_profit: net_profit_before - allocated.gross - allocated.net,
+      net_profit_before_partner_allocation: net_profit_before,
+      allocated_profit: allocated.gross + allocated.net + allocated.other,
+      allocated_gross_profit: allocated.gross,
+      allocated_net_profit: allocated.net,
+      allocated_other: allocated.other,
+      available_net_profit: net_profit_before - allocated.gross - allocated.net,
+      available_gross_profit: Math.min(
+        gross_profit - allocated.gross,
+        net_profit_before - allocated.gross - allocated.net,
+      ),
+      partners,
+    };
   }
   if (path === "/products") return queryClient.getQueryData(["products"]);
   if (path.startsWith("/parties")) {

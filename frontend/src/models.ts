@@ -182,6 +182,12 @@ export type ReportSummary = {
   cogs_total: number;
   personal_expenses: number;
   gross_profit: number;
+  gross_profit_before_partner_allocation?: number;
+  net_profit_before_partner_allocation?: number;
+  partner_allocation_gross_profit?: number;
+  partner_allocation_net_profit?: number;
+  partner_allocation_other?: number;
+  partner_allocation_total?: number;
   gross_profit_before_lost_stock?: number;
   lost_stock_gross_profit_transfer?: number;
   lost_stock_remaining_balance_addition?: number;

@@ -17,7 +17,8 @@ import { storage } from "@/src/utils/storage";
 import { getTrashEntries } from "@/src/trash";
 import {
   dayCloseNetCollected, effectiveDiscountTotal, inventoryValue as inventoryValueOf,
-  netProfitFromGross, remainingBalanceFromReport, roundMoneyHalfUp, unitsSoldNet,
+  netProfitFromGross, partnerAllocationTotals, profitAfterPartnerAllocation,
+  remainingBalanceFromReport, roundMoneyHalfUp, unitsSoldNet,
 } from "@/src/utils/report-math";
 
 export const qk = {
@@ -236,6 +237,16 @@ function localReport(range: string): ReportSummary {
     .map((row) => ({ ...row, created_at: row.date ? String(row.date) + "T00:00:00" : row.created_at }))));
   // Match Sell exactly: use the stored profit on each sale and reverse
   // returned profit. This keeps offline Remaining Balance identical to Sell.
+  // Partner allocations dated in the selected period cut that period's
+  // Gross/Net Profit, matching the backend report (user, 2026-12-19).
+  const partnerAllocations = active(queryClient.getQueryData<any[]>(["partner-transactions"]) ?? [])
+    .filter((row) => row.kind === "profit_allocation")
+    .filter((row) => {
+      const raw = String(row.transaction_date || row.created_at || "");
+      if (!raw) return range === "all" && !customPeriod;
+      const iso = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? raw + "T00:00:00" : raw;
+      return customPeriod ? matchesDate(iso) : inRange(iso, range);
+    });
   const storedSaleProfit = sales.reduce((n, s) => n + Number(s.profit ?? 0), 0);
   const storedReturnProfit = returns.reduce((n, r) => n + Number(r.refund_profit ?? 0), 0);
   const grossProfitBeforeLostStock = storedSaleProfit - storedReturnProfit;
@@ -244,7 +255,8 @@ function localReport(range: string): ReportSummary {
   // Remaining Balance adjustment fields below.
   const lostStockTransfers: any[] = [];
   const lostStockGrossProfitTransfer = 0;
-  const grossProfit = grossProfitBeforeLostStock;
+  const allocationTotals = partnerAllocationTotals(partnerAllocations);
+  const grossProfit = grossProfitBeforeLostStock - allocationTotals.gross;
   // None and Inventory only are strictly inventory quantity/value adjustments.
   // Do not add found-stock value to Net Profit or deduct lost-stock value from it.
   const automaticLostRows: any[] = [];
@@ -297,7 +309,17 @@ function localReport(range: string): ReportSummary {
     discount_total: effectiveDiscountTotal(sales),
     returns_total: roundMoneyHalfUp(returnsTotal), returns_count: returns.length,
     cogs_goods: roundMoneyHalfUp(cogsGoods), cogs_expenses: roundMoneyHalfUp(cogsExpenses), cogs_total: roundMoneyHalfUp(cogsGoods + cogsExpenses),
-    personal_expenses: roundMoneyHalfUp(personal), gross_profit: roundMoneyHalfUp(grossProfit), gross_profit_before_lost_stock: grossProfitBeforeLostStock, lost_stock_gross_profit_transfer: lostStockGrossProfitTransfer, lost_stock_remaining_balance_addition: lostStockGrossProfitTransfer, lost_stock_transfers: lostStockTransfers, operating_expenses: roundMoneyHalfUp(operating), lost_products_cost: lostProductsCost, profit_products_value: profitProductsValue, lost_products_net_profit_deduction: lostProductsNetProfitDeduction, profit_products_net_profit_addition: profitProductsNetProfitAddition, lost_products_net_profit_details: lostProductsNetProfitDetails, profit_products_net_profit_details: profitProductsNetProfitDetails,
+    personal_expenses: roundMoneyHalfUp(personal), gross_profit: roundMoneyHalfUp(grossProfit),
+    gross_profit_before_partner_allocation: roundMoneyHalfUp(grossProfitBeforeLostStock),
+    net_profit_before_partner_allocation: netProfitFromGross({
+      grossProfit: grossProfitBeforeLostStock, operatingExpenses: operating,
+      personalExpenses: personal, lostDeduction: lostProductsNetProfitDeduction,
+      profitAddition: profitProductsNetProfitAddition, netProfitAdjustment,
+    }),
+    partner_allocation_gross_profit: allocationTotals.gross,
+    partner_allocation_net_profit: allocationTotals.net,
+    partner_allocation_other: allocationTotals.other,
+    partner_allocation_total: allocationTotals.total, gross_profit_before_lost_stock: grossProfitBeforeLostStock, lost_stock_gross_profit_transfer: lostStockGrossProfitTransfer, lost_stock_remaining_balance_addition: lostStockGrossProfitTransfer, lost_stock_transfers: lostStockTransfers, operating_expenses: roundMoneyHalfUp(operating), lost_products_cost: lostProductsCost, profit_products_value: profitProductsValue, lost_products_net_profit_deduction: lostProductsNetProfitDeduction, profit_products_net_profit_addition: profitProductsNetProfitAddition, lost_products_net_profit_details: lostProductsNetProfitDetails, profit_products_net_profit_details: profitProductsNetProfitDetails,
     total_expenses: roundMoneyHalfUp(cogsExpenses + operating + personal + lostProductsNetProfitDeduction),
     supplier_payments: roundMoneyHalfUp(supplierPayments), customer_receipts: roundMoneyHalfUp(customerReceipts),
     supplier_refunds: roundMoneyHalfUp(supplierRefunds), customer_refunds: roundMoneyHalfUp(customerRefunds),
@@ -312,18 +334,21 @@ function localReport(range: string): ReportSummary {
     // and personal reduce Net Profit only. Operating is cut from Gross
     // Profit only (user, 2026-12-15), never from Remaining Balance.
     remaining_balance: remainingBalanceFromReport({
-      revenue, grossProfit, supplierPayments,
+      // Pre-allocation Gross: allocation is a profit share, not cash in,
+      // so it must not inflate Remaining Balance.
+      revenue, grossProfit: grossProfitBeforeLostStock, supplierPayments,
       cogsExpenses, supplierRefunds, openingBudget: openingBudgetForRange,
       monthlyBudget: Number(budget.monthly_amount ?? 0),
       remainingBalanceAdjustment,
     }),
     units_sold: unitsSoldNet(sales, returns),
-    net_profit: netProfitFromGross({
-      grossProfit, operatingExpenses: operating, personalExpenses: personal,
+    net_profit: profitAfterPartnerAllocation({
+      grossProfitBeforeAllocation: grossProfitBeforeLostStock,
+      operatingExpenses: operating, personalExpenses: personal,
       lostDeduction: lostProductsNetProfitDeduction,
       profitAddition: profitProductsNetProfitAddition,
-      netProfitAdjustment,
-    }),
+      netProfitAdjustment, allocations: partnerAllocations,
+    }).netProfit,
     transactions: sales.length, purchase_total: roundMoneyHalfUp(purchaseTotal), purchase_gross: roundMoneyHalfUp(purchaseGross), purchase_returns_total: roundMoneyHalfUp(purchaseReturnsTotal), inventory_value: inventoryValue,
     product_count: products.length,
     low_stock: products.filter(p => Number(p.quantity ?? 0) <= Number(p.low_stock_threshold ?? 0)),

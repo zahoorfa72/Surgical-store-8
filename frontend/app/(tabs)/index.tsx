@@ -211,12 +211,15 @@ export default function Dashboard() {
     range === "day" ? "today" : range;
   const { data, isLoading, refetch, isRefetching } = useReport(reportRange, !cashier);
   const { data: allTimeReport } = useReport("all", !cashier);
+  // Loads partner allocations into cache so the offline report can cut
+  // Gross/Net Profit exactly like the backend report.
   const { data: partnerLedger = [] } = useQuery({
     queryKey: ["partner-transactions"],
     queryFn: () => apiRequest<any[]>("/partner-transactions"),
     enabled: !cashier,
     staleTime: 0,
   });
+  void partnerLedger;
   const balanceDetailReportRange = balanceFromDate && balanceToDate
     ? `date-range:${balanceFromDate}:${balanceToDate}`
     : balanceFromDate ? `date-range:${balanceFromDate}:`
@@ -291,7 +294,9 @@ export default function Dashboard() {
   // showing it here would make rows sum under the headline.
   const balanceStatement = {
     revenue: Number(balanceSelectedReport?.revenue ?? balanceDayRevenue),
-    grossProfit: Number(balanceSelectedReport?.gross_profit ?? balanceDayGrossProfit),
+    // Pre-allocation Gross, matching Remaining Balance: allocation is a
+    // profit share, not cash in, and must not inflate the balance.
+    grossProfit: Number(balanceSelectedReport?.gross_profit_before_partner_allocation ?? balanceSelectedReport?.gross_profit ?? balanceDayGrossProfit),
     cogsExpenses: Number(balanceSelectedReport?.cogs_expenses ?? balanceDayCogsExpense),
     supplierPayments: Number(balanceSelectedReport?.supplier_payments ?? balanceSupplierPayments),
     supplierRefunds: Number(balanceSelectedReport?.supplier_refunds ?? balanceSupplierRefunds),
@@ -421,13 +426,13 @@ export default function Dashboard() {
   const chartGrossSales = Math.max(0, Number(data?.gross_revenue ?? 0));
   const chartRevenue = Math.max(0, Number(fakeFinanceDisplay ? fakeReportRevenue(data ?? ({} as any)) : data?.revenue ?? 0));
   const chartGrossProfit = grossHidden ? 0 : Number(fakeFinanceDisplay ? fakeReportProfit(data ?? ({} as any)) : data?.gross_profit ?? 0);
-  const allocatedProfitForPeriod = partnerLedger.filter((row: any) => row.kind === "profit_allocation" && !row.deleted && inSelectedReport(row.transaction_date)).reduce((sum: number, row: any) => sum + Number(row.amount ?? 0), 0);
-  // Dashboard Net Profit is the same figure as Reports Net Profit for the
-  // same period. Partner allocation is shown separately below it, not
-  // subtracted from the Net Profit label (that made dashboard, chart and
-  // detail disagree with Reports and with the profit breakdown card).
+  // Partner allocation cuts the headline Gross/Net Profit in the report
+  // itself (user, 2026-12-19): Gross-source cuts Gross (Net falls once),
+  // Net-source cuts Net only. Never subtract it again here.
+  const allocatedGrossForPeriod = Number(data?.partner_allocation_gross_profit ?? 0);
+  const allocatedNetForPeriod = Number(data?.partner_allocation_net_profit ?? 0);
+  const grossProfitBeforeAllocation = Number(data?.gross_profit_before_partner_allocation ?? (Number(data?.gross_profit ?? 0) + allocatedGrossForPeriod));
   const overviewNetProfit = Number(data?.net_profit ?? 0);
-  const netProfitAfterAllocation = overviewNetProfit - allocatedProfitForPeriod;
   const chartNetProfit = netHidden ? 0 : Number(fakeFinanceDisplay ? fakeReportNetProfit(data ?? ({} as any)) : overviewNetProfit);
   // Inventory is a current-stock valuation snapshot, not a historical value
   // that can be reconstructed for an earlier date from the available data.
@@ -563,6 +568,10 @@ export default function Dashboard() {
                       <PLRow label="Gross profit before stock transfer" value={money(displayFinanceAmount(data.gross_profit_before_lost_stock ?? (Number(data.gross_profit ?? 0) + Number(data.lost_stock_gross_profit_transfer ?? 0)), fakeFinanceDisplay))} />
                       <PLRow label="Less: lost stock moved to Remaining Balance" value={"- " + money(displayFinanceAmount(data.lost_stock_gross_profit_transfer ?? 0, fakeFinanceDisplay))} muted />
                     </>}
+                    {!grossHidden && allocatedGrossForPeriod !== 0 && <>
+                      <PLRow label="Gross profit before partner allocation" value={money(displayFinanceAmount(grossProfitBeforeAllocation, fakeFinanceDisplay))} />
+                      <PLRow label="Less: partner allocation from Gross Profit" value={"- " + money(displayFinanceAmount(allocatedGrossForPeriod, fakeFinanceDisplay))} muted />
+                    </>}
                     {!grossHidden && <PLRow label="Gross profit" value={money(displayFinanceAmount(data.gross_profit, fakeFinanceDisplay))} bold />}
                     <PLRow label="Personal expenses" value={"- " + money(displayFinanceAmount(data.personal_expenses, fakeFinanceDisplay))} muted />
                     <PLRow label="Operating expenses" value={"- " + money(displayFinanceAmount(data.operating_expenses, fakeFinanceDisplay))} muted />
@@ -570,11 +579,8 @@ export default function Dashboard() {
                     <PLRow label="Profit product addition" value={"+ " + money(displayFinanceAmount(data.profit_products_net_profit_addition ?? 0, fakeFinanceDisplay))} muted />
                     {Number(data.net_profit_adjustment ?? 0) !== 0 && <PLRow label="Other admin-selected stock adjustments" value={(Number(data.net_profit_adjustment) > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(Number(data.net_profit_adjustment)), fakeFinanceDisplay))} muted />}
                     <View style={styles.plDivider} />
+                    {!netHidden && allocatedNetForPeriod !== 0 && <PLRow label="Less: partner allocation from Net Profit" value={"- " + money(displayFinanceAmount(allocatedNetForPeriod, fakeFinanceDisplay))} muted />}
                     {!netHidden && <PLRow label="Net profit" value={money(displayFinanceAmount(overviewNetProfit, fakeFinanceDisplay))} bold tone={overviewNetProfit >= 0 ? "success" : "error"} />}
-                    {!netHidden && allocatedProfitForPeriod !== 0 && <>
-                      <PLRow label="Less: partner profit allocated" value={"- " + money(displayFinanceAmount(allocatedProfitForPeriod, fakeFinanceDisplay))} muted />
-                      <PLRow label="Net profit after partner allocation" value={money(displayFinanceAmount(netProfitAfterAllocation, fakeFinanceDisplay))} bold tone={netProfitAfterAllocation >= 0 ? "success" : "error"} />
-                    </>}
                     {!grossHidden && sales.filter((s:any) => inSelectedReport(s.transaction_date ? s.transaction_date + "T00:00:00" : s.created_at)).map((s:any) => (
                       <View key={s.id} style={styles.detailLine}>
                         <Text style={styles.detailLabel}>{s.invoice_no} · Gross profit</Text>
@@ -846,6 +852,10 @@ export default function Dashboard() {
             <PLRow label="Net sales" value={money(displayFinanceAmount(data.revenue, fakeFinanceDisplay))} />
             <PLRow label="Inventory purchase (goods sold)" value={"- " + money(displayFinanceAmount(data.cogs_goods, fakeFinanceDisplay))} muted />
             <View style={styles.plDivider} />
+            {!grossHidden && allocatedGrossForPeriod !== 0 && <>
+              <PLRow label="Gross profit before partner allocation" value={money(displayFinanceAmount(grossProfitBeforeAllocation, fakeFinanceDisplay))} />
+              <PLRow label="Less: partner allocation from Gross Profit" value={"- " + money(displayFinanceAmount(allocatedGrossForPeriod, fakeFinanceDisplay))} muted />
+            </>}
             <PLRow label={fakeFinanceDisplay ? "Gross profit" : "Gross profit"} value={grossHidden ? "Rs ****" : money(fakeFinanceDisplay ? fakeReportProfit(data) : data.gross_profit)} bold tone="info" />
             <PLRow label="Personal expenses" value={"- " + money(displayFinanceAmount(data.personal_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Operating expenses" value={"- " + money(displayFinanceAmount(data.operating_expenses, fakeFinanceDisplay))} muted />
@@ -855,18 +865,15 @@ export default function Dashboard() {
               {Number(data.net_profit_adjustment ?? 0) !== 0 && <PLRow label="Other admin-selected stock adjustments" value={(Number(data.net_profit_adjustment) > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(Number(data.net_profit_adjustment)), fakeFinanceDisplay))} muted />}
               <View style={styles.plDivider} />
             </>}
+            {!netHidden && allocatedNetForPeriod !== 0 && <PLRow label="Less: partner allocation from Net Profit" value={"- " + money(displayFinanceAmount(allocatedNetForPeriod, fakeFinanceDisplay))} muted />}
             <PLRow label={fakeFinanceDisplay ? "Net profit" : "Net profit"} value={netHidden ? "Rs ****" : money(fakeFinanceDisplay ? fakeReportNetProfit(data) : data.net_profit)} bold tone={(fakeFinanceDisplay ? fakeReportNetProfit(data) : data.net_profit) >= 0 ? "success" : "error"} />
-            {!netHidden && allocatedProfitForPeriod !== 0 && <>
-              <PLRow label="Less: partner profit allocated" value={"- " + money(displayFinanceAmount(allocatedProfitForPeriod, fakeFinanceDisplay))} muted />
-              <PLRow label="Net profit after partner allocation" value={money(displayFinanceAmount(netProfitAfterAllocation, fakeFinanceDisplay))} bold tone={netProfitAfterAllocation >= 0 ? "success" : "error"} />
-            </>}
           </Card>}
 
           {/* Remaining balance (cash) */}
           <Card>
             <Text style={styles.cardTitle}>Remaining balance</Text>
             <PLRow label="Net sales" value={money(displayFinanceAmount(data.revenue, fakeFinanceDisplay))} />
-            {!grossHidden && <PLRow label="Gross profit" value={"- " + money(displayFinanceAmount(data.gross_profit, fakeFinanceDisplay))} muted />}
+            {!grossHidden && <PLRow label={allocatedGrossForPeriod !== 0 ? "Gross profit before partner allocation" : "Gross profit"} value={"- " + money(displayFinanceAmount(grossProfitBeforeAllocation, fakeFinanceDisplay))} muted />}
             <PLRow label="Supplier payments (paid out)" value={"- " + money(displayFinanceAmount(data.supplier_payments, fakeFinanceDisplay))} muted />
             <PLRow label="Direct / purchase expenses" value={"- " + money(displayFinanceAmount(data.cogs_expenses, fakeFinanceDisplay))} muted />
             <PLRow label="Supplier refunds" value={"+ " + money(displayFinanceAmount(data.supplier_refunds ?? 0, fakeFinanceDisplay))} muted />

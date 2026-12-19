@@ -66,6 +66,11 @@ export default function Reports() {
   const lostStockTransfer = Number(data?.lost_stock_gross_profit_transfer ?? 0);
   const grossProfitBeforeLostStock = Number(data?.gross_profit_before_lost_stock ?? (Number(data?.gross_profit ?? 0) + lostStockTransfer));
   const lostStockRows = data?.lost_stock_transfers ?? [];
+  // Allocation already cuts headline Gross/Net in the report; rows below
+  // only explain the cut, never subtract it again.
+  const allocatedGross = Number(data?.partner_allocation_gross_profit ?? 0);
+  const allocatedNet = Number(data?.partner_allocation_net_profit ?? 0);
+  const grossBeforeAllocation = Number(data?.gross_profit_before_partner_allocation ?? (Number(data?.gross_profit ?? 0) + allocatedGross));
 
   return (
     <View style={styles.root}>
@@ -175,6 +180,10 @@ export default function Reports() {
               <Row label="Gross profit before stock transfer" value={money(fakeFinanceDisplay ? fakeDisplayAmount(grossProfitBeforeLostStock) : grossProfitBeforeLostStock)} />
               <Row label="Less: lost stock moved to Remaining Balance" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(lostStockTransfer) : lostStockTransfer)} muted />
             </>}
+            {!grossHidden && allocatedGross !== 0 && <>
+              <Row label="Gross profit before partner allocation" value={money(fakeFinanceDisplay ? fakeDisplayAmount(grossBeforeAllocation) : grossBeforeAllocation)} />
+              <Row label="Less: partner allocation from Gross Profit" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(allocatedGross) : allocatedGross)} muted />
+            </>}
             {!grossHidden && <Row label={fakeFinanceDisplay ? "Gross profit" : "Gross profit"} value={money(displayGrossProfit)} />}
             <Row label="Less: personal expenses" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.personal_expenses) : data.personal_expenses)} muted />
             <Row label="Less: operating expenses" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.operating_expenses) : data.operating_expenses)} muted />
@@ -182,6 +191,7 @@ export default function Reports() {
               <Row label="Less: lost product deduction" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.lost_products_net_profit_deduction ?? 0) : data.lost_products_net_profit_deduction ?? 0)} muted />
               <Row label="Add: profit product value" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.profit_products_net_profit_addition ?? 0) : data.profit_products_net_profit_addition ?? 0)} muted />
               {Number(data.net_profit_adjustment ?? 0) !== 0 && <Row label="Admin-selected stock adjustments" value={(Number(data.net_profit_adjustment) > 0 ? "+ " : "- ") + money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(Number(data.net_profit_adjustment))) : Math.abs(Number(data.net_profit_adjustment)))} muted />}
+              {allocatedNet !== 0 && <Row label="Less: partner allocation from Net Profit" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(allocatedNet) : allocatedNet)} muted />}
               <Divider />
               <Row label={fakeFinanceDisplay ? "Net profit" : "Net profit"} value={money(displayNetProfit)} bold tone={data.net_profit >= 0 ? "success" : "error"} />
             </>}

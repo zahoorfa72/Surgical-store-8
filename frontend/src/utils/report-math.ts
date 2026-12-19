@@ -10,6 +10,10 @@
  *                       + opening budget + monthly budget (+ adjustments)
  *                       Operating expenses are cut from Gross Profit only
  *                       (user, 2026-12-15), never from Remaining Balance.
+ *   Partner allocation cuts the profit it was taken from (user,
+ *   2026-12-19): Gross-source cuts Gross (Net falls once through the
+ *   formula), Net-source cuts Net only, Other cuts neither. Remaining
+ *   Balance always uses pre-allocation Gross Profit.
  * No imports: guard tests load this file directly in Node.
  */
 
@@ -38,6 +42,76 @@ export function netProfitFromGross(input: {
     + Number(input.profitAddition ?? 0)
     + Number(input.netProfitAdjustment ?? 0),
   );
+}
+
+export type PartnerAllocationRow = {
+  kind?: string;
+  source?: string;
+  amount?: number;
+  deleted?: boolean;
+};
+
+/**
+ * Which profit an allocation cuts. Legacy allocations stored
+ * source="gross_profit" but always meant Net Profit (that value only meant
+ * Gross for cash in/out), so only the explicit new
+ * "gross_profit_allocation" cuts Gross. Mirrors finance_math.py.
+ */
+export function partnerAllocationSource(row: PartnerAllocationRow): "gross" | "net" | "other" | null {
+  if (row.kind !== "profit_allocation" || row.deleted === true) return null;
+  if (row.source === "gross_profit_allocation") return "gross";
+  if (row.source === "other") return "other";
+  return "net";
+}
+
+export function partnerAllocationTotals(rows: PartnerAllocationRow[] = []) {
+  const totals = { gross: 0, net: 0, other: 0 };
+  for (const row of rows ?? []) {
+    const source = partnerAllocationSource(row);
+    if (source) totals[source] += Number(row.amount ?? 0) || 0;
+  }
+  return {
+    gross: roundMoneyHalfUp(totals.gross),
+    net: roundMoneyHalfUp(totals.net),
+    other: roundMoneyHalfUp(totals.other),
+    total: roundMoneyHalfUp(totals.gross + totals.net),
+  };
+}
+
+/**
+ * Headline Gross/Net after partner allocation. Example: Gross Rs2,850,
+ * operating Rs400, personal Rs200 => Net Rs2,250. Allocate Rs500 from Net
+ * => Gross 2,850, Net 1,750. Allocate Rs500 from Gross => Gross 2,350,
+ * Net 1,750 (cut once, not twice).
+ */
+export function profitAfterPartnerAllocation(input: {
+  grossProfitBeforeAllocation: number;
+  operatingExpenses: number;
+  personalExpenses: number;
+  netProfitAdjustment?: number;
+  lostDeduction?: number;
+  profitAddition?: number;
+  allocations?: PartnerAllocationRow[];
+}) {
+  const allocation = partnerAllocationTotals(input.allocations ?? []);
+  const grossBefore = roundMoneyHalfUp(Number(input.grossProfitBeforeAllocation ?? 0));
+  const grossProfit = roundMoneyHalfUp(grossBefore - allocation.gross);
+  const netBefore = netProfitFromGross({
+    grossProfit: grossBefore,
+    operatingExpenses: input.operatingExpenses,
+    personalExpenses: input.personalExpenses,
+    netProfitAdjustment: input.netProfitAdjustment,
+    lostDeduction: input.lostDeduction,
+    profitAddition: input.profitAddition,
+  });
+  const netProfit = roundMoneyHalfUp(netBefore - allocation.gross - allocation.net);
+  return {
+    grossProfitBeforeAllocation: grossBefore,
+    grossProfit,
+    netProfitBeforeAllocation: netBefore,
+    netProfit,
+    allocation,
+  };
 }
 
 export function remainingBalanceFromReport(input: {
