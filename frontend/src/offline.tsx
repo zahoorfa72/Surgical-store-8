@@ -237,6 +237,7 @@ async function buildLocalPurchase(body: any, userName: string): Promise<Purchase
     supplier_id: body.supplier_id ?? null,
     supplier_name: partyName(body.supplier_id, "supplier"),
     total: Math.round(total * 100) / 100,
+    paid_amount: Math.min(Math.round(total * 100) / 100, Math.max(0, Number(body.paid_amount ?? 0) || 0)),
     note: body.note ?? "",
     user_name: userName,
     transaction_date: body.transaction_date || todayIsoDate(),
@@ -589,6 +590,8 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
           });
           queryClient.setQueryData(qk.purchase(purchase.id), purchase);
         }
+        queryClient.invalidateQueries({ queryKey: qk.payments() });
+        queryClient.invalidateQueries({ queryKey: ["report"] });
         scheduleAutomaticGoogleDriveBackup(7000);
         return { purchase, queued: false };
       } catch (e) {
@@ -601,10 +604,16 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
       recordLocalStockMovements(local.items, "purchase", local.ref_no, userName);
       queryClient.setQueryData<Purchase[]>(qk.purchases, (old) => [local, ...(old ?? [])]);
       queryClient.setQueryData(qk.purchase(local.id), local);
+      const paidNow = Math.max(0, Number((local as any).paid_amount ?? 0) || 0);
+      if (paidNow > 0 && local.supplier_id) {
+        const payRec = { id: `${local.id}-paid`, party_id: local.supplier_id, party_name: local.supplier_name, party_type: "supplier", kind: "pay", amount: paidNow, adjustment: 0, note: "Paid at purchase", sale_id: null, purchase_id: local.id, bill_ref: local.ref_no, transaction_date: local.transaction_date || todayIsoDate(), client_id: body.client_id ? `${body.client_id}:paid` : null, user_name: userName, created_at: local.created_at, pending: true };
+        queryClient.setQueryData<any[]>(qk.payments(), (old) => [payRec, ...(old ?? []).filter((p: any) => p.id !== payRec.id)]);
+        queryClient.setQueryData<any[]>(qk.payments(local.supplier_id), (old) => [payRec, ...(old ?? []).filter((p: any) => p.id !== payRec.id)]);
+      }
       if (local.supplier_id) {
         for (const key of [qk.parties("supplier"), ["parties", "all"] as const] as const) {
           queryClient.setQueryData<any[]>(key, (old) => (old ?? []).map((p) =>
-            p.id === local.supplier_id ? { ...p, balance: Number(p.balance ?? 0) + Number(local.total ?? 0) } : p
+            p.id === local.supplier_id ? { ...p, balance: Number(p.balance ?? 0) + Number(local.total ?? 0) - paidNow } : p
           ));
         }
       }

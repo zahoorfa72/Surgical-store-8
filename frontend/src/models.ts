@@ -51,6 +51,8 @@ export type Payment = {
   sale_id?: string | null;
   purchase_id?: string | null;
   bill_ref?: string;
+  transaction_date?: string;
+  client_id?: string | null;
 };
 
 export type CustomerBalanceTransfer = {
@@ -150,6 +152,7 @@ export type Purchase = {
   supplier_id?: string | null;
   supplier_name: string;
   total: number;
+  paid_amount?: number;
   note: string;
   user_name: string;
   created_at: string;

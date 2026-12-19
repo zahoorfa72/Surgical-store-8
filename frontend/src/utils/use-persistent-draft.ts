@@ -66,8 +66,16 @@ export function usePersistentDraft<T>(
         Number.isFinite(stored.updatedAt) && stored.updatedAt <= now + 60_000 &&
         now - stored.updatedAt <= MAX_DRAFT_AGE_MS;
       if (valid && stored && !interactedRef.current) {
-        valueRef.current = stored.value;
-        setValue(stored.value);
+        // Merge defaults: a draft saved by an older build may lack fields
+        // added later (e.g. purchase productSearch added in PR #70).
+        // Restoring it as-is crashed Edit Purchase with
+        // "Cannot read property 'trim' of undefined" (Something went wrong).
+        const merged = stored.value && typeof stored.value === "object" && !Array.isArray(stored.value)
+          && initialValue && typeof initialValue === "object" && !Array.isArray(initialValue)
+          ? { ...(initialValue as object), ...(stored.value as object) } as T
+          : stored.value;
+        valueRef.current = merged;
+        setValue(merged);
         setRestored(true);
       } else if (stored) {
         await storage.removeItem(key);

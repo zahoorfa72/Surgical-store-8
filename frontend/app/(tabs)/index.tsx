@@ -16,6 +16,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportRevenue, fakeReportProfit, fakeReportNetProfit, getFinanceDetailDrilldown, setFakeFinanceDisplay, notifyFakeFinanceDisplay } from "@/src/utils/finance-display";
 import { useProfitVisibility, updateProfitVisibilityCache } from "@/src/security/finance-security";
 import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
+import { isSupplierPayment, isSupplierRefund, supplierPaymentsTotal, supplierRefundsTotal } from "@/src/utils/report-math";
 
 const displayFinanceAmount = (value: unknown, fake: boolean) => fake ? fakeDisplayAmount(value) : Number(value ?? 0) || 0;
 // Remaining Balance statement rows: a negative component flips the sign
@@ -273,7 +274,7 @@ export default function Dashboard() {
     return true;
   };
   const balanceDaySales = sales.filter((s: any) => !s.deleted && inBalanceRange(s.transaction_date ? s.transaction_date + "T00:00:00" : s.created_at));
-  const balanceDayPayments = payments.filter((p: any) => !p.deleted && inBalanceRange(p.created_at));
+  const balanceDayPayments = payments.filter((p: any) => !p.deleted && inBalanceRange(p.transaction_date ? p.transaction_date + "T00:00:00" : p.created_at));
   const balanceDayExpenses = expenses.filter((e: any) => !e.deleted && inBalanceRange(e.transaction_date ? e.transaction_date + "T00:00:00" : e.created_at));
   const balanceDayReturns = returns.filter((r: any) => !r.deleted && inBalanceRange(r.created_at));
   const balanceDayRevenue =
@@ -284,8 +285,8 @@ export default function Dashboard() {
     balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_cogs ?? 0), 0);
   const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + Number(s.profit ?? 0), 0) - balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_profit ?? 0), 0);
   const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
-  const balanceSupplierPayments = balanceDayPayments.filter((p: any) => p.kind === "pay").reduce((n: number, p: any) => n + Number(p.amount ?? 0), 0);
-  const balanceSupplierRefunds = balanceDayPayments.filter((p: any) => p.kind === "supplier_refund").reduce((n: number, p: any) => n + Number(p.amount ?? 0), 0);
+  const balanceSupplierPayments = supplierPaymentsTotal(balanceDayPayments);
+  const balanceSupplierRefunds = supplierRefundsTotal(balanceDayPayments);
   const openingBudgetForBalanceRange = (budget?.opening_transactions ?? [])
     .filter((entry: any) => inBalanceRange(entry.date))
     .reduce((sum: number, entry: any) => sum + Number(entry.amount ?? 0), 0);
@@ -807,10 +808,10 @@ export default function Dashboard() {
                           <Text style={styles.detailOut}>-{money(displayFinanceAmount(e.amount, fakeFinanceDisplay))}</Text>
                         </View>
                       ))}
-                      {balanceDayPayments.filter((p: any) => p.kind === "pay" || p.kind === "supplier_refund").map((p: any) => (
+                      {balanceDayPayments.filter((p: any) => isSupplierPayment(p) || isSupplierRefund(p)).map((p: any) => (
                         <View key={"pay-"+p.id} style={styles.detailLine}>
                           <Text style={styles.detailLabel}>{p.party_name || "Party"} · {p.kind}</Text>
-                          <Text style={p.kind === "pay" || p.kind === "customer_refund" ? styles.detailOut : styles.detailValue}>{p.kind === "pay" || p.kind === "customer_refund" ? "-" : "+"}{money(displayFinanceAmount(p.amount, fakeFinanceDisplay))}</Text>
+                          <Text style={isSupplierPayment(p) || p.kind === "customer_refund" ? styles.detailOut : styles.detailValue}>{isSupplierPayment(p) || p.kind === "customer_refund" ? "-" : "+"}{money(displayFinanceAmount(p.amount, fakeFinanceDisplay))}</Text>
                         </View>
                       ))}
                     </Card>

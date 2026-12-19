@@ -115,6 +115,36 @@ export function profitAfterPartnerAllocation(input: {
   };
 }
 
+export type PaymentRow = { kind?: string; party_type?: string; amount?: number; client_id?: string; deleted?: boolean };
+const SUPPLIER_PAYMENT_KINDS = new Set(["pay", "supplier_payment", "payment", "paid"]);
+const SUPPLIER_REFUND_KINDS = new Set(["supplier_refund", "refund_from_supplier"]);
+function isSupplierParty(row: PaymentRow): boolean {
+  const t = String(row.party_type ?? "").trim().toLowerCase();
+  return t === "" || t === "supplier";
+}
+/** All supplier cash payments cut Remaining Balance exactly once (mirrors finance_math.py). */
+export function isSupplierPayment(row: PaymentRow): boolean {
+  return row.deleted !== true && SUPPLIER_PAYMENT_KINDS.has(String(row.kind ?? "").trim().toLowerCase()) && isSupplierParty(row);
+}
+export function isSupplierRefund(row: PaymentRow): boolean {
+  return row.deleted !== true && SUPPLIER_REFUND_KINDS.has(String(row.kind ?? "").trim().toLowerCase()) && isSupplierParty(row);
+}
+export function dedupePayments<T extends PaymentRow>(rows: T[] = []): T[] {
+  const seen = new Set<string>(); const out: T[] = [];
+  for (const row of rows ?? []) {
+    const cid = String(row.client_id ?? "").trim();
+    if (cid) { if (seen.has(cid)) continue; seen.add(cid); }
+    out.push(row);
+  }
+  return out;
+}
+export function supplierPaymentsTotal(rows: PaymentRow[] = []): number {
+  return roundMoneyHalfUp(dedupePayments(rows).filter(isSupplierPayment).reduce((n, p) => n + (Number(p.amount ?? 0) || 0), 0));
+}
+export function supplierRefundsTotal(rows: PaymentRow[] = []): number {
+  return roundMoneyHalfUp(dedupePayments(rows).filter(isSupplierRefund).reduce((n, p) => n + (Number(p.amount ?? 0) || 0), 0));
+}
+
 export function remainingBalanceFromReport(input: {
   revenue: number;
   grossProfit: number;

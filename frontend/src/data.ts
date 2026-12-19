@@ -18,7 +18,7 @@ import { getTrashEntries } from "@/src/trash";
 import {
   dayCloseNetCollected, effectiveDiscountTotal, inventoryValue as inventoryValueOf,
   netProfitFromGross, partnerAllocationTotals, profitAfterPartnerAllocation,
-  remainingBalanceFromReport, roundMoneyHalfUp, unitsSoldNet,
+  remainingBalanceFromReport, roundMoneyHalfUp, supplierPaymentsTotal, supplierRefundsTotal, unitsSoldNet,
 } from "@/src/utils/report-math";
 
 export const qk = {
@@ -212,7 +212,8 @@ function localReport(range: string): ReportSummary {
   const expenses = customPeriod
     ? expenseRows.filter((expense) => matchesDate(expense.transaction_date || expense.created_at))
     : expenseRows.filter((expense) => inRange(expense.transaction_date || expense.created_at, range));
-  const payments = filterRows(queryClient.getQueryData<Payment[]>(qk.payments()) ?? []);
+  const paymentRows = active(queryClient.getQueryData<Payment[]>(qk.payments()) ?? []);
+  const payments = paymentRows.filter((p: any) => customPeriod ? matchesDate(p.transaction_date || p.created_at) : inRange(p.transaction_date || p.created_at, range));
   const products = active(queryClient.getQueryData<Product[]>(qk.products) ?? []);
   const budget = queryClient.getQueryData<Budget>(qk.budget) ?? { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 };
   const openingBudgetForRange = (budget.opening_transactions ?? []).filter((row) => {
@@ -302,9 +303,9 @@ function localReport(range: string): ReportSummary {
   const revenue = salesRevenue - returnsTotal;
   // Cash movement is the actual amount field only. Adjustment is a
   // non-cash settlement/discount and must not be counted as money in hand.
-  const supplierPayments = payments.filter(p => p.kind === "pay").reduce((n, p) => n + Number(p.amount ?? 0), 0);
+  const supplierPayments = supplierPaymentsTotal(payments as any);
   const customerReceipts = payments.filter(p => p.kind === "receive").reduce((n, p) => n + Number(p.amount ?? 0), 0);
-  const supplierRefunds = payments.filter(p => p.kind === "supplier_refund").reduce((n, p) => n + Number(p.amount ?? 0), 0);
+  const supplierRefunds = supplierRefundsTotal(payments as any);
   const customerRefunds = payments.filter(p => p.kind === "customer_refund").reduce((n, p) => n + Number(p.amount ?? 0), 0);
   const purchaseGross = purchases.reduce((n, p) => n + Number(p.total ?? 0), 0);
   const purchaseReturnsTotal = purchaseReturns.reduce((n, r) => n + Number(r.refund_total ?? 0), 0);

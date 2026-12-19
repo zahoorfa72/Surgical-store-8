@@ -1498,9 +1498,15 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           purchase_price: Number(matching[matching.length - 1].unit_cost ?? p.purchase_price ?? 0),
           cost_layers: layers, updated_at: now(), pending: true };
       }));
+      const paidNow = Math.min(total, Math.max(0, Number(body.paid_amount ?? 0) || 0));
+      if (paidNow > 0 && supplierId) {
+        const payRec = { id: `${tempId}-paid`, party_id: supplierId, party_name: supplier?.name ?? "", party_type: "supplier", kind: "pay", amount: paidNow, adjustment: 0, note: "Paid at purchase", sale_id: null, purchase_id: tempId, bill_ref: rec.ref_no, transaction_date: body.transaction_date || todayIsoDate(), client_id: body.client_id ? `${body.client_id}:paid` : null, user_name: "", created_at: now(), pending: true };
+        queryClient.setQueryData<any[]>(["payments", "all"], (old) => [payRec, ...(old ?? []).filter((p: any) => p.id !== payRec.id)]);
+        queryClient.setQueryData<any[]>(["payments", supplierId], (old) => [payRec, ...(old ?? []).filter((p: any) => p.id !== payRec.id)]);
+      }
       if (supplierId) {
         queryClient.setQueryData<any[]>(["parties", "supplier"], (old) => (old ?? []).map((p: any) =>
-          p.id === supplierId ? { ...p, balance: Number(p.balance ?? 0) + total } : p));
+          p.id === supplierId ? { ...p, balance: Number(p.balance ?? 0) + total - paidNow } : p));
       }
     } else if (method === "PUT" && id) {
       const oldPurchase = (queryClient.getQueryData<any[]>(["purchases"]) ?? []).find((x)=>x.id===id);
@@ -1678,7 +1684,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       const type = (body.kind === "pay" || body.kind === "supplier_refund") ? "supplier" : "customer";
       const list = (queryClient.getQueryData<any[]>(["parties", type]) ?? []) as any[];
       const party = list.find((p) => p.id === body.party_id);
-      const rec = { id: tempId, party_id: body.party_id, party_name: party?.name ?? "", party_type: type, kind: body.kind, amount: body.amount ?? 0, adjustment: body.adjustment ?? 0, note: body.note ?? "", sale_id: body.sale_id ?? null, purchase_id: body.purchase_id ?? null, bill_ref: body.bill_ref ?? null, user_name: "", created_at: now(), pending: true };
+      const rec = { id: tempId, party_id: body.party_id, party_name: party?.name ?? "", party_type: type, kind: body.kind, amount: body.amount ?? 0, adjustment: body.adjustment ?? 0, note: body.note ?? "", sale_id: body.sale_id ?? null, purchase_id: body.purchase_id ?? null, bill_ref: body.bill_ref ?? null, transaction_date: body.transaction_date || todayIsoDate(), client_id: body.client_id ?? null, user_name: "", created_at: now(), pending: true };
       queryClient.setQueryData<any[]>(["payments", "all"], (old) => [rec, ...(old ?? [])]);
       queryClient.setQueryData<any[]>(["payments", body.party_id], (old) => [rec, ...(old ?? [])]);
       applyBalance(type, body.party_id, balanceEffect(body.kind, body.amount, body.adjustment));
