@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { useReport } from "@/src/data";
@@ -58,6 +58,9 @@ export default function Reports() {
   const exactDate = /^\d{4}-\d{2}-\d{2}$/.test(date.trim()) ? date.trim() : "";
   const selectedRange = exactDate ? `date:${exactDate}` : range;
   const { data, isLoading, refetch, isRefetching } = useReport(selectedRange);
+  // Returning from Payments must show the supplier payment cut at once,
+  // not the 30s-stale cached report.
+  useFocusEffect(useCallback(() => { void refetch(); }, [refetch]));
 
   const label = useMemo(() => exactDate ? new Date(`${exactDate}T00:00:00`).toLocaleDateString(undefined, { weekday: "long", day: "2-digit", month: "short", year: "numeric" }) : periodLabel(range), [range, exactDate]);
   const netPurchases = data ? (fakeFinanceDisplay ? fakeDisplayAmount(data.purchase_total) : Number(data.purchase_total ?? 0)) : 0;
@@ -120,7 +123,7 @@ export default function Reports() {
             testID="report-net-profit"
           />}
           <StatTile
-            label="Remaining Balance"
+            label="Closing Remaining Balance (selected period)"
             value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance) : data.remaining_balance)}
             icon="wallet"
             tone={Number(data.remaining_balance ?? 0) >= 0 ? "success" : "error"}
@@ -130,10 +133,10 @@ export default function Reports() {
           {/* Remaining Balance income in/out + comparison */}
           <Card>
             <SectionHead icon="wallet" title="Remaining Balance — income in / out" tone={colors.success} />
-            <Row label="Opening balance (carried forward)" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance_opening_carry ?? 0) : data.remaining_balance_opening_carry ?? 0)} />
+            <Row label="Opening balance carried forward (includes opening budget once)" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance_opening_carry ?? 0) : data.remaining_balance_opening_carry ?? 0)} />
             <Row label="Income in — Sales income (net sales)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.sales_income ?? data.revenue) : data.sales_income ?? data.revenue)} />
             <Row label="Income in — Supplier refunds" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_refunds ?? 0) : data.supplier_refunds ?? 0)} muted />
-            <Row label="Income in — Opening budget entries" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.opening_purchase_budget ?? 0) : data.opening_purchase_budget ?? 0)} muted />
+            {Number(data.opening_purchase_budget ?? 0) !== 0 && <Row label="Income in — Opening budget (one time, this period only)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.opening_purchase_budget ?? 0) : data.opening_purchase_budget ?? 0)} muted />}
             <Row label="Income out — Supplier payments" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_payments) : data.supplier_payments)} muted />
             <Row label="Income out — Direct / purchase expenses" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.cogs_expenses) : data.cogs_expenses)} muted />
             {Number(data.remaining_balance_adjustment ?? 0) !== 0 && <Row label="Admin-selected adjustment" value={(Number(data.remaining_balance_adjustment) > 0 ? "+ " : "- ") + money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(Number(data.remaining_balance_adjustment))) : Math.abs(Number(data.remaining_balance_adjustment)))} muted />}

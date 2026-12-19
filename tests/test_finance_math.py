@@ -524,3 +524,32 @@ class OpeningBudgetPermanentTests(unittest.TestCase):
         self.assertEqual((m["carry_before"], m["in_period"]), (178100, 0))
         m = opening_budget_movement([], 178100)
         self.assertEqual((m["in_period"], m["total"]), (178100, 178100))
+
+
+class RemainingBalancePeriodPaymentTests(unittest.TestCase):
+    """User 2026-12-20: same amount every date/month/all-time and
+    supplier payment not cutting. Period closing = carry + In - Out."""
+
+    def test_dec_closing_and_supplier_payment_100_cut(self):
+        # Dec period flow: sales 10,000, supplier pay 4,000, COGS 300.
+        dec = calculate_finance_totals(
+            sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
+            returns=[], expenses=[{"bucket": "cogs", "amount": 300}],
+            payments=[{"kind": "pay", "party_type": "supplier", "amount": 4000}],
+            stock_adjustments=[],
+        )
+        self.assertEqual((dec["income_in"], dec["income_out"]), (10000, 4300))
+        self.assertEqual(178100 + dec["remaining_balance"], 183800)  # Dec/all-time closing
+        # Pay supplier Rs100 more today: Dec, month and all-time drop 100.
+        after = calculate_finance_totals(
+            sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
+            returns=[], expenses=[{"bucket": "cogs", "amount": 300}],
+            payments=[{"kind": "pay", "party_type": "supplier", "amount": 4100}],
+            stock_adjustments=[],
+        )
+        self.assertEqual(178100 + after["remaining_balance"], 183700)
+        # Jan no movement: period net 0, closing carried 183,800.
+        jan = calculate_finance_totals(sales=[], returns=[], expenses=[],
+                                       payments=[], stock_adjustments=[])
+        self.assertEqual((jan["income_in"], jan["income_out"], jan["remaining_balance"]), (0, 0, 0))
+        self.assertEqual(183800 + jan["remaining_balance"], 183800)

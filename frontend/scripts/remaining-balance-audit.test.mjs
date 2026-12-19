@@ -49,12 +49,12 @@ test("Overview statement rows include every formula component", () => {
   assert.doesNotMatch(modal, /label="Operating expenses"/,
     "balance modal must not deduct operating expenses again");
   assert.match(modal, /Income in — Sales income/);
-  assert.match(modal, /Opening balance \(carried/);
+  assert.match(modal, /Opening balance carried forward \(includes opening budget once\)/);
   assert.doesNotMatch(modal, /label="Gross profit"/);
   assert.match(modal, /label="COGS expenses"/);
   assert.match(modal, /label="Supplier payments"/);
   assert.match(modal, /label="Supplier refunds"/);
-  assert.match(modal, /label="Opening purchase budget"/);
+  assert.match(modal, /label="Opening purchase budget \(one time, this period only\)"/);
   assert.doesNotMatch(modal, /label="Monthly expenses budget"/, "monthly budget removed 2026-12-19");
   // Modal rows come from the same canonical report as the headline, not a
   // second local recomputation that can drift from it.
@@ -64,13 +64,13 @@ test("Overview statement rows include every formula component", () => {
   const card = index.slice(cardStart, index.indexOf("Cash & payments", cardStart));
   assert.doesNotMatch(card, /label="Operating expenses"/,
     "period card must not deduct operating expenses again");
-  assert.match(card, /Opening balance \(carried forward\)/);
+  assert.match(card, /Opening balance \(carried forward\)|Opening balance carried forward/);
   assert.match(card, /Income in — Sales income/);
   assert.match(card, /Total income in/);
   assert.match(card, /Total income out/);
   assert.match(card, /Date-by-date comparison/);
   assert.match(card, /Monthly comparison/);
-  assert.match(card, /label="Opening purchase budget"/);
+  assert.match(card, /label="Opening purchase budget \(one time, this period only\)"/);
   assert.doesNotMatch(card, /label="Monthly expenses budget"/, "monthly budget removed 2026-12-19");
   assert.match(card, /remaining_balance_adjustment/);
   // The dead lost-stock transfer row would double-count if ever non-zero:
