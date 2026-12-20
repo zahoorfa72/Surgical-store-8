@@ -20,6 +20,7 @@ import {
   netProfitFromGross, partnerAllocationTotals, profitAfterPartnerAllocation,
   remainingBalanceFromReport, roundMoneyHalfUp, supplierPaymentsTotal, supplierRefundsTotal, unitsSoldNet,
   dedupeRows, num, saleProfit, returnProfit, isSupplierPayment, isSupplierRefund, openingBudgetMovement,
+  activeUniqueRows, businessDay, uniqueAdjustmentRows, validIsoDay,
 } from "@/src/utils/report-math";
 
 export const qk = {
@@ -230,13 +231,14 @@ function localReport(range: string): ReportSummary {
   const purchases = purchaseRows.filter((purchase: any) => inPeriodDay(rowDay(purchase, "transaction_date")));
   const returnRowsAll = dedupeRows(active(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? []) as any[]);
   const returns = returnRowsAll.filter((r: any) => inPeriodDay(rowDay(r, "created_at")));
-  const purchaseReturns = filterRows(queryClient.getQueryData<any[]>(qk.purchaseReturns) ?? []);
+  const purchaseReturnRows = activeUniqueRows(queryClient.getQueryData<any[]>(qk.purchaseReturns) ?? []);
+  const purchaseReturns = purchaseReturnRows.filter((r: any) => inPeriodDay(rowDay(r, "created_at")));
   const expenseRows = dedupeRows(active(queryClient.getQueryData<Expense[]>(qk.expenses(undefined)) ?? []) as any[]);
   const expenses = expenseRows.filter((expense: any) => inPeriodDay(rowDay(expense, "transaction_date")));
   // Dedupe payments before period filtering (same as backend).
   const paymentRows = dedupeRows(active(queryClient.getQueryData<Payment[]>(qk.payments()) ?? []) as any[]);
   const payments = paymentRows.filter((p: any) => inPeriodDay(rowDay(p, "transaction_date")));
-  const products = active(queryClient.getQueryData<Product[]>(qk.products) ?? []);
+  const products = activeUniqueRows(queryClient.getQueryData<Product[]>(qk.products) ?? []);
   const budget = queryClient.getQueryData<Budget>(qk.budget) ?? { monthly_amount: 0, opening_amount: 0, opening_transactions: [], spent_this_month: 0 };
   // Opening budget counts only once and remains permanent (user,
   // 2026-12-20): In only in its transaction period, opening carry in
@@ -257,17 +259,14 @@ function localReport(range: string): ReportSummary {
   const grossRevenue = sales.reduce((n, s) => n + num(s.subtotal ?? s.total ?? 0), 0);
   const salesRevenue = sales.reduce((n, s) => n + num(s.total ?? 0), 0);
   const returnsTotal = returns.reduce((n, r) => n + num(r.refund_total ?? 0), 0);
-  const periodAdjustments = uniqueStockAdjustmentRows(filterRows((queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? [])
-    .filter((row) => row && row.deleted !== true)
-    // Invalid adjustment date falls back to created_at, matching backend
-    // local_business_date (was excluded from every offline period).
-    .map((row) => ({ ...row, created_at: /^\d{4}-\d{2}-\d{2}$/.test(String(row.date ?? "")) ? String(row.date) + "T00:00:00" : row.created_at }))));
+  const allAdjustmentRows = uniqueAdjustmentRows(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []);
+  const periodAdjustments = allAdjustmentRows.filter((row: any) => inPeriodDay(validDay(row.date) || rowDay(row, "created_at")));
   // Match Sell exactly: use the stored profit on each sale and reverse
   // returned profit. This keeps offline Remaining Balance identical to Sell.
   // Partner allocations dated in the selected period cut that period's
   // Gross/Net Profit, matching the backend report (user, 2026-12-19).
-  const partnerAllocations = active(queryClient.getQueryData<any[]>(["partner-transactions"]) ?? [])
-    .filter((row) => row.kind === "profit_allocation")
+  const partnerAllocations = activeUniqueRows(queryClient.getQueryData<any[]>(["partner-transactions"]) ?? [])
+    .filter((row: any) => row.kind === "profit_allocation")
     .filter((row) => {
       const raw = String(row.transaction_date || row.created_at || "");
       if (!raw) return range === "all" && !customPeriod;
@@ -291,7 +290,7 @@ function localReport(range: string): ReportSummary {
   const lostProductsNetProfitDeduction = automaticLostRows.reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? 0)), 0);
   const profitProductsNetProfitAddition = automaticProfitRows.reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)), 0);
   const stockAdjustmentDetail = (row: any, isLoss: boolean) => {
-    const amount = Math.round(Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)) * 100) / 100;
+    const amount = roundMoneyHalfUp(Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)));
     const product = products.find((item) => item.id === String(row.product_id || ""));
     return {
       product_id: String(row.product_id || ""),
@@ -336,7 +335,6 @@ function localReport(range: string): ReportSummary {
   // allocation (user correction 2026-12-20, NOT direct revenue) +
   // refunds + opening + positive adjustment. Customer receipts are
   // collection info, not double-counted.
-  const allAdjustmentRows = uniqueStockAdjustmentRows(active(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []));
   const rbMovement = (rows: { sales: any[]; returns: any[]; expenses: any[]; payments: any[]; adjustments: any[]; opening: number }) => {
     const inn = rows.sales.reduce((n, r) => n + num(r.total) - saleProfit(r), 0)
       - rows.returns.reduce((n, r) => n + num(r.refund_total) - returnProfit(r), 0)
@@ -569,16 +567,40 @@ export function useReport(range: string, enabled = true) {
     }
   }});
 }
+function localCustomers(range: string): CustomerRow[] {
+  const sales = activeUniqueRows(queryClient.getQueryData<Sale[]>(qk.sales) ?? [])
+    .filter((r: any) => { const d = businessDay(r, "transaction_date"); return d ? inRange(d + "T12:00:00", range) : range === "all"; });
+  const returns = activeUniqueRows(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? [])
+    .filter((r: any) => { const d = businessDay(r, "created_at"); return d ? inRange(d + "T12:00:00", range) : range === "all"; });
+  const agg = new Map<string, any>();
+  for (const sale of sales as any[]) {
+    const key = sale.customer_id || "walkin";
+    const row = agg.get(key) ?? { customer_id: sale.customer_id, name: sale.customer_name || "Walk-in", orders: 0, total: 0, units: 0 };
+    row.orders += 1; row.total += num(sale.total);
+    row.units += (sale.items ?? []).reduce((n: number, i: any) => n + num(i.quantity), 0);
+    agg.set(key, row);
+  }
+  for (const ret of returns as any[]) {
+    const key = ret.customer_id || "walkin";
+    const row = agg.get(key) ?? { customer_id: ret.customer_id, name: ret.customer_name || "Walk-in", orders: 0, total: 0, units: 0 };
+    row.total -= num(ret.refund_total);
+    row.units -= (ret.items ?? []).reduce((n: number, i: any) => n + num(i.quantity), 0);
+    agg.set(key, row);
+  }
+  return [...agg.values()].map((r) => ({ ...r, total: roundMoneyHalfUp(r.total), units: Math.round(r.units * 1e8) / 1e8 }))
+    .sort((a, b) => b.total - a.total);
+}
 export function useCustomers(range: string) {
   return useQuery({
-    queryKey: qk.customers(range),
-    queryFn: () => {
-      const tzOffsetMinutes = new Date().getTimezoneOffset();
-      return localOrFetch(
-        qk.customers(range),
-        () => apiRequest<CustomerRow[]>(`/reports/customers?range=${encodeURIComponent(range)}&tz_offset_minutes=${tzOffsetMinutes}`),
-        [],
-      );
+    queryKey: qk.customers(range), staleTime: 0,
+    queryFn: async () => {
+      if ((await getConnectionMode()) === "offline" || !(await online()) || await hasPendingWrites()) {
+        await loadReportCaches(); return localCustomers(range);
+      }
+      try {
+        const tzOffsetMinutes = new Date().getTimezoneOffset();
+        return await apiRequest<CustomerRow[]>(`/reports/customers?range=${encodeURIComponent(range)}&tz_offset_minutes=${tzOffsetMinutes}`);
+      } catch { await loadReportCaches(); return localCustomers(range); }
     },
   });
 }
@@ -589,12 +611,13 @@ export function usePurchaseReturns() {
   return useQuery({ queryKey: qk.purchaseReturns, queryFn: () => localOrFetch(qk.purchaseReturns, () => apiRequest<any[]>("/purchase-returns"), []) });
 }
 function localDayClose(range: string, user: { id?: string; name?: string; role?: string } | null): DayClose {
-  const sales = (queryClient.getQueryData<Sale[]>(qk.sales) ?? [])
-    .filter((s) => inRange(s.transaction_date ?? s.created_at, range));
-  const payments = (queryClient.getQueryData<Payment[]>(qk.payments()) ?? [])
-    .filter((p) => inRange(p.created_at, range));
-  const returns = (queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? [])
-    .filter((r) => inRange(r.created_at, range));
+  const inDayRange = (row: any, key: string) => { const d = businessDay(row, key); return d ? inRange(d + "T12:00:00", range) : range === "all"; };
+  const sales = activeUniqueRows(queryClient.getQueryData<Sale[]>(qk.sales) ?? [])
+    .filter((s: any) => inDayRange(s, "transaction_date")) as Sale[];
+  const payments = activeUniqueRows(queryClient.getQueryData<Payment[]>(qk.payments()) ?? [])
+    .filter((p: any) => inDayRange(p, "transaction_date")) as Payment[];
+  const returns = activeUniqueRows(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? [])
+    .filter((r: any) => inDayRange(r, "created_at")) as ReturnRecord[];
   // Offline rows carry no cashier/user name; on a single device they belong
   // to the signed-in user. Named rows match by cashier id or user name.
   const mine = (cashierId?: string, name?: string) =>
@@ -616,23 +639,24 @@ function localDayClose(range: string, user: { id?: string; name?: string; role?:
     user_name: user?.name ?? "", range,
     ...summarize(
       sales.filter((s) => mine((s as any).cashier_id, s.cashier_name)),
-      payments.filter((p) => mine(undefined, p.user_name)),
-      returns.filter((r) => mine(undefined, r.user_name)),
+      payments.filter((p: any) => mine(p.user_id, p.user_name)),
+      returns.filter((r: any) => mine(r.user_id, r.user_name)),
     ),
   };
   let byUser: DayClose["by_user"] = null;
   if (user?.role === "admin" || user?.role === "partner") {
-    const names = new Set<string>([
-      ...sales.map((s) => s.cashier_name || user?.name || "Unknown"),
-      ...payments.map((p) => p.user_name || user?.name || "Unknown"),
-    ]);
-    byUser = [...names].map((name) => ({
-      user_name: name,
-      ...summarize(
-        sales.filter((s) => (s.cashier_name || user?.name || "Unknown") === name),
-        payments.filter((p) => (p.user_name || user?.name || "Unknown") === name),
-        returns.filter((r) => (r.user_name || user?.name || "Unknown") === name),
-      ),
+    const groups = new Map<string, any>();
+    const group = (id: any, name: any) => {
+      const key = id ? `id:${id}` : `name:${name || user?.name || "Unknown"}`;
+      const g = groups.get(key) ?? { user_name: name || user?.name || "Unknown", sales: [], payments: [], returns: [] };
+      groups.set(key, g); return g;
+    };
+    sales.forEach((r: any) => group(r.cashier_id || r.user_id, r.cashier_name || r.user_name).sales.push(r));
+    payments.filter((p) => p.kind === "receive" || p.kind === "customer_refund")
+      .forEach((r: any) => group(r.user_id, r.user_name).payments.push(r));
+    returns.forEach((r: any) => group(r.user_id, r.user_name).returns.push(r));
+    byUser = [...groups.values()].map((g) => ({
+      user_name: g.user_name, ...summarize(g.sales, g.payments, g.returns),
     })).sort((a, b) => b.gross_sales - a.gross_sales);
   }
   return { me, by_user: byUser };
@@ -641,12 +665,14 @@ function localDayClose(range: string, user: { id?: string; name?: string; role?:
 export function useDayClose(range: string) {
   return useQuery({ queryKey: qk.dayClose(range), queryFn: async () => {
     const user = await storage.getItem<any>("ssm.user", null).catch(() => null);
-    if ((await getConnectionMode()) === "offline" || !(await online())) return localDayClose(range, user);
+    if ((await getConnectionMode()) === "offline" || !(await online()) || await hasPendingWrites()) {
+      await loadReportCaches(); return localDayClose(range, user);
+    }
     try {
       const tzOffsetMinutes = new Date().getTimezoneOffset();
       return await apiRequest<DayClose>(`/reports/day-close?range=${range}&tz_offset_minutes=${tzOffsetMinutes}`);
     } catch {
-      return localDayClose(range, user);
+      await loadReportCaches(); return localDayClose(range, user);
     }
   }});
 }
@@ -654,15 +680,16 @@ export function useInventoryUsage(range: "month" | "year" | "all") {
   return useQuery({
     queryKey: qk.inventoryUsage(range),
     queryFn: async () => {
-      const fallback = localInventoryUsage(range);
-      if ((await getConnectionMode()) === "offline" || !(await online())) return fallback;
+      if ((await getConnectionMode()) === "offline" || !(await online()) || await hasPendingWrites()) {
+        await loadReportCaches(); return localInventoryUsage(range);
+      }
       try {
         const tzOffsetMinutes = new Date().getTimezoneOffset();
         return await apiRequest<InventoryUsageRow[]>(
           `/reports/inventory-usage?range=${range}&tz_offset_minutes=${tzOffsetMinutes}`,
         );
       } catch {
-        return fallback;
+        await loadReportCaches(); return localInventoryUsage(range);
       }
     },
   });
@@ -675,27 +702,34 @@ function localInventoryUsage(range: "month" | "year" | "all"): InventoryUsageRow
     : range === "year"
       ? new Date(now.getFullYear(), 0, 1)
       : null;
-  const products = queryClient.getQueryData<Product[]>(qk.products) ?? [];
-  const sales = queryClient.getQueryData<Sale[]>(qk.sales) ?? [];
-  const returns = queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? [];
+  const end = range === "month" && start ? new Date(start.getFullYear(), start.getMonth() + 1, 1)
+    : range === "year" && start ? new Date(start.getFullYear() + 1, 0, 1) : null;
+  const products = activeUniqueRows(queryClient.getQueryData<Product[]>(qk.products) ?? []);
+  const sales = activeUniqueRows(queryClient.getQueryData<Sale[]>(qk.sales) ?? []);
+  const returns = activeUniqueRows(queryClient.getQueryData<ReturnRecord[]>(qk.returns) ?? []);
   const usage = new Map<string, { name: string; quantity: number }>();
 
   for (const product of products) {
     usage.set(product.id, { name: product.name, quantity: 0 });
   }
-  for (const sale of sales) {
-    const saleBusinessDate = sale.transaction_date
-      ? new Date(sale.transaction_date + "T00:00:00")
-      : new Date(sale.created_at);
-    if (start && saleBusinessDate < start) continue;
+  for (const sale of sales as any[]) {
+    const day = businessDay(sale, "transaction_date");
+    if ((start || end) && !day) continue;
+    const saleBusinessDate = day ? new Date(day + "T12:00:00") : null;
+    if (start && saleBusinessDate && saleBusinessDate < start) continue;
+    if (end && saleBusinessDate && saleBusinessDate >= end) continue;
     for (const item of sale.items ?? []) {
       const row = usage.get(item.product_id) ?? { name: item.name, quantity: 0 };
       row.quantity += Math.max(0, Number(item.quantity ?? 0));
       usage.set(item.product_id, row);
     }
   }
-  for (const ret of returns) {
-    if (start && new Date(ret.created_at) < start) continue;
+  for (const ret of returns as any[]) {
+    const day = businessDay(ret, "created_at");
+    if ((start || end) && !day) continue;
+    const d = day ? new Date(day + "T12:00:00") : null;
+    if (start && d && d < start) continue;
+    if (end && d && d >= end) continue;
     for (const item of ret.items ?? []) {
       const row = usage.get(item.product_id) ?? { name: item.name, quantity: 0 };
       row.quantity -= Math.max(0, Number(item.quantity ?? 0));
@@ -706,7 +740,7 @@ function localInventoryUsage(range: "month" | "year" | "all"): InventoryUsageRow
   const rows = Array.from(usage.entries()).map(([product_id, value]) => ({
     product_id,
     name: value.name,
-    quantity: Math.max(0, Math.floor(value.quantity)),
+    quantity: Math.max(0, Math.round(value.quantity * 1e8) / 1e8),
     rank: 0,
     level: "Low" as const,
   }));

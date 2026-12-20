@@ -16,7 +16,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportRevenue, fakeReportProfit, fakeReportNetProfit, getFinanceDetailDrilldown, setFakeFinanceDisplay, notifyFakeFinanceDisplay } from "@/src/utils/finance-display";
 import { useProfitVisibility, updateProfitVisibilityCache } from "@/src/security/finance-security";
 import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
-import { isSupplierPayment, isSupplierRefund, supplierPaymentsTotal, supplierRefundsTotal, openingBudgetMovement } from "@/src/utils/report-math";
+import { activeUniqueRows, businessDay, isSupplierPayment, isSupplierRefund, returnProfit, saleProfit, supplierPaymentsTotal, supplierRefundsTotal, openingBudgetMovement, uniqueAdjustmentRows } from "@/src/utils/report-math";
 
 const displayFinanceAmount = (value: unknown, fake: boolean) => fake ? fakeDisplayAmount(value) : Number(value ?? 0) || 0;
 // Remaining Balance statement rows: a negative component flips the sign
@@ -36,7 +36,7 @@ function isoToDisplay(iso: string): string {
 }
 
 function saleBusinessDateLabel(sale: any): string {
-  const day = String(sale?.transaction_date || sale?.created_at || "").slice(0, 10);
+  const day = businessDay(sale ?? {}, "transaction_date") || "";
   const date = day ? new Date(day + "T12:00:00") : new Date(sale?.created_at || Date.now());
   const dateLabel = Number.isNaN(date.getTime()) ? "" : date.toLocaleDateString();
   const created = sale?.created_at ? new Date(sale.created_at) : null;
@@ -245,12 +245,12 @@ export default function Dashboard() {
     financeDetailsOpen === "balance" && !cashier,
   );
   const { data: dayClose, isLoading: dayCloseLoading, refetch: refetchDayClose, isRefetching: dayCloseRefreshing } = useDayClose(range);
-  const { data: sales = [], refetch: refetchSales } = useSales();
-  const { data: purchases = [], refetch: refetchPurchases } = usePurchases();
-  const { data: payments = [], refetch: refetchPayments } = usePayments();
-  const { data: expenses = [], refetch: refetchExpenses } = useExpenses();
-  const { data: returns = [], refetch: refetchReturns } = useReturns();
-  const { data: products = [], refetch: refetchProducts } = useProducts();
+  const { data: rawSales = [], refetch: refetchSales } = useSales(); const sales = activeUniqueRows(rawSales);
+  const { data: rawPurchases = [], refetch: refetchPurchases } = usePurchases(); const purchases = activeUniqueRows(rawPurchases);
+  const { data: rawPayments = [], refetch: refetchPayments } = usePayments(); const payments = activeUniqueRows(rawPayments);
+  const { data: rawExpenses = [], refetch: refetchExpenses } = useExpenses(); const expenses = activeUniqueRows(rawExpenses);
+  const { data: rawReturns = [], refetch: refetchReturns } = useReturns(); const returns = activeUniqueRows(rawReturns);
+  const { data: rawProducts = [], refetch: refetchProducts } = useProducts(); const products = activeUniqueRows(rawProducts);
   const { data: budget } = useBudget();
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   useFocusEffect(useCallback(() => {
@@ -279,17 +279,17 @@ export default function Dashboard() {
     if (balanceEnd && d >= balanceEnd) return false;
     return true;
   };
-  const balanceDaySales = sales.filter((s: any) => !s.deleted && inBalanceRange(s.transaction_date ? s.transaction_date + "T00:00:00" : s.created_at));
-  const balanceDayPayments = payments.filter((p: any) => !p.deleted && inBalanceRange(p.transaction_date ? p.transaction_date + "T00:00:00" : p.created_at));
-  const balanceDayExpenses = expenses.filter((e: any) => !e.deleted && inBalanceRange(e.transaction_date ? e.transaction_date + "T00:00:00" : e.created_at));
-  const balanceDayReturns = returns.filter((r: any) => !r.deleted && inBalanceRange(r.created_at));
+  const balanceDaySales = sales.filter((s: any) => { const d = businessDay(s, "transaction_date"); return !!d && inBalanceRange(d + "T12:00:00"); });
+  const balanceDayPayments = payments.filter((p: any) => { const d = businessDay(p, "transaction_date"); return !!d && inBalanceRange(d + "T12:00:00"); });
+  const balanceDayExpenses = expenses.filter((e: any) => { const d = businessDay(e, "transaction_date"); return !!d && inBalanceRange(d + "T12:00:00"); });
+  const balanceDayReturns = returns.filter((r: any) => { const d = businessDay(r, "created_at"); return !!d && inBalanceRange(d + "T12:00:00"); });
   const balanceDayRevenue =
     balanceDaySales.reduce((n: number, s: any) => n + Number(s.total ?? 0), 0) -
     balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_total ?? 0), 0);
   const balanceDayCogsGoods =
     balanceDaySales.reduce((n: number, s: any) => n + Number(s.cogs ?? 0), 0) -
     balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_cogs ?? 0), 0);
-  const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + (s.profit == null ? Number(s.total ?? 0) - Number(s.cogs ?? 0) : Number(s.profit ?? 0)), 0) - balanceDayReturns.reduce((n: number, r: any) => n + (r.refund_profit == null ? Number(r.refund_total ?? 0) - Number(r.refund_cogs ?? 0) : Number(r.refund_profit ?? 0)), 0);
+  const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + saleProfit(s), 0) - balanceDayReturns.reduce((n: number, r: any) => n + returnProfit(r), 0);
   const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
   const balanceSupplierPayments = supplierPaymentsTotal(balanceDayPayments);
   const balanceSupplierRefunds = supplierRefundsTotal(balanceDayPayments);
@@ -305,10 +305,10 @@ export default function Dashboard() {
   const balanceAllTime = Number(allTimeReport?.remaining_balance ?? 0);
   // Operating expenses are cut from Gross Profit only (Net Profit), not
   // from Remaining Balance (user, 2026-12-15).
-  const balanceDayAdjustment = (adjustmentLedger ?? [])
-    .filter((row: any) => row && row.deleted !== true
+  const balanceDayAdjustment = uniqueAdjustmentRows(adjustmentLedger ?? [])
+    .filter((row: any) => row
       && ["remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))
-      && inBalanceRange(row.date ? String(row.date) + "T00:00:00" : row.created_at))
+      && (() => { const d = businessDay(row, "date"); return !!d && inBalanceRange(d + "T12:00:00"); })())
     .reduce((sum: number, row: any) => sum + Number(row.remaining_balance_adjustment ?? 0), 0);
   // Fallback only while canonical report loads: Total Sell - Gross
   // Profit before partner allocation (user correction 2026-12-20;

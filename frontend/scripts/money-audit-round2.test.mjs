@@ -17,7 +17,7 @@ const api = read("frontend/src/api.ts");
 // report_inventory_usage; summary used it -> 500 -> silent local fallback.
 test("report_summary loads all_adjustments itself", () => {
   const summary = server.slice(server.indexOf("async def report_summary"));
-  assert.match(summary, /all_adjustments = await db\.inventory_adjustments\.find/);
+  assert.match(summary, /all_adjustments = dedupe_adjustments\(await db\.inventory_adjustments\.find/);
   assert.ok(
     summary.indexOf("all_adjustments = await") <
       summary.indexOf("for loss_row in all_adjustments"),

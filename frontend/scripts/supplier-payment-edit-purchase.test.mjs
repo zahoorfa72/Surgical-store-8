@@ -53,7 +53,7 @@ test("payment date cuts RB in its period, adjustment labelled non-cash", () => {
   assert.match(data, /rowDay\(p, "transaction_date"\)/);
   assert.match(data, /supplierPaymentsTotal\(payments/);
   const server = read("backend/server.py");
-  assert.match(server, /local_business_date\(p\.get\("transaction_date"\)/);
+  assert.match(server, /payments = \[r for r in all_payments if _row_in_period\(r, start, end, tz_offset_minutes, "transaction_date"\)\]/);
 });
 
 test("edit purchase: old draft without productSearch cannot crash", () => {

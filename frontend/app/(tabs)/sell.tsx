@@ -98,6 +98,7 @@ export default function Sell() {
   const voiceNeedsConfirmationRef = useRef<string | null>(null);
   const handledSearchAddRef = useRef<string | null>(null);
   const [cart, setCart] = useState<CartLine[]>([]);
+  const [qtyTextById, setQtyTextById] = useState<Record<string, string>>({});
   const [transactionDate, setTransactionDate] = useState(todayIsoDate());
   const [productKits, setProductKits] = useState<ProductKit[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -938,6 +939,7 @@ export default function Sell() {
   };
 
   const setQty = (id: string, qty: number) => {
+    setQtyTextById((prev) => { const next = { ...prev }; delete next[id]; return next; });
     setCart((prev) =>
       prev
         .map((c) => (c.id === id ? { ...c, quantity: Math.max(0, qty) } : c))
@@ -949,7 +951,9 @@ export default function Sell() {
   // "vanish" while editing). The line stays; an empty field shows as 0 and is
   // simply ignored at checkout.
   const setQtyText = (id: string, text: string) => {
-    const n = parseInt(text || "0", 10);
+    const cleaned = text.replace(/[^0-9.]/g, "").replace(/(\..*)\./g, "$1");
+    setQtyTextById((prev) => ({ ...prev, [id]: cleaned }));
+    const n = parseFloat(cleaned || "0");
     const qty = isNaN(n) ? 0 : n;
     setCart((prev) =>
       prev.map((c) => (c.id === id ? { ...c, quantity: Math.max(0, qty) } : c))
@@ -961,7 +965,7 @@ export default function Sell() {
 
   const onOrderImageItems = (items: { product: Product; quantity: number }[]) => {
     const validItems = items.flatMap(({ product, quantity }) => {
-      const requestedQty = Math.floor(Number(quantity));
+      const requestedQty = Number(quantity);
       return Number.isFinite(requestedQty) && requestedQty > 0 ? [{ product, quantity: requestedQty }] : [];
     });
     const skipped = items.length - validItems.length;
@@ -1057,7 +1061,7 @@ export default function Sell() {
       const { sale, queued } = await createSale(
         {
           transaction_date: transactionDate,
-          items: lines.map((c) => ({ product_id: c.id, quantity: Math.floor(c.quantity), unit_price: Number(c.unit_price) })),
+          items: lines.map((c) => ({ product_id: c.id, quantity: c.quantity, unit_price: Number(c.unit_price) })),
           customer_id: customerId,
           discount: Number(discountNum),
           credit,
@@ -1303,7 +1307,7 @@ export default function Sell() {
                   >
                     <MaterialDesignIcons name="minus" size={18} color={colors.brandPrimary} />
                   </Pressable>
-                  <TextInput testID={`qty-step-input-${item.id}`} style={styles.stepQtyInput} keyboardType="number-pad" value={String(line.quantity)} onChangeText={(t) => setQtyText(item.id, t)} selectTextOnFocus />
+                  <TextInput testID={`qty-step-input-${item.id}`} style={styles.stepQtyInput} keyboardType="decimal-pad" value={qtyTextById[item.id] ?? String(line.quantity)} onChangeText={(t) => setQtyText(item.id, t)} selectTextOnFocus />
                   <Pressable
                     testID={`inc-${item.id}`}
                     style={styles.stepBtn}
@@ -1410,7 +1414,7 @@ export default function Sell() {
                       testID={`qty-input-${c.id}`}
                       style={styles.miniInput}
                       keyboardType="numeric"
-                      value={c.quantity === 0 ? "" : String(c.quantity)}
+                      value={qtyTextById[c.id] ?? (c.quantity === 0 ? "" : String(c.quantity))}
                       placeholder="0"
                       placeholderTextColor={colors.muted}
                       onChangeText={(t) => setQtyText(c.id, t)}

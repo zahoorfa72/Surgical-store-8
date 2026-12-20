@@ -11,6 +11,7 @@ import { storage } from "@/src/utils/storage";
 import { Card, ScreenHeader, useToast, money, formatDateTime } from "@/src/ui";
 import { useTheme } from "@/src/theme";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { roundMoneyHalfUp } from "@/src/utils/report-math";
 
 type LossRow = { id: string; client_id?: string; product_id: string; product_name: string; delta: number; reason: string; date: string; loss_cost: number; cost_layers_used?: { quantity: number; unit_cost: number; purchase_id?: string | null }[]; net_profit_adjustment?: number; remaining_balance_adjustment?: number; gross_profit_adjustment?: number; accounting_target?: string; created_at: string; edited_at?: string; adjustment_type?: string; user_name?: string };
 const HISTORY_KEY = "ssm.lost-products.v1";
@@ -94,7 +95,7 @@ export default function LostProductScreen() {
   }, [selected, editingRow]);
   const costPreview = useMemo(() => fifoLossCost(previewProduct, qty), [previewProduct, qty]);
   const accountingAmount = accountingTarget === "split_50_50" || accountingTarget === "net_profit_to_remaining_balance" ? costPreview : Number(accountingAmountText);
-  const selectedCents = Math.round(accountingAmount * 100);
+  const selectedCents = Math.round(roundMoneyHalfUp(accountingAmount) * 100);
   const halfCents = Math.round(selectedCents / 2);
   const filtered = products.filter((p) => (p.name+" "+(p.barcode || "")).toLowerCase().includes(search.trim().toLowerCase()));
   const totalLost = history.reduce((sum, row) => sum + Math.max(0, Number(row.loss_cost) || 0), 0);
@@ -121,11 +122,11 @@ export default function LostProductScreen() {
     if (qty > Number(selected.quantity || 0) + (oldEdit && oldEdit.product_id === selected.id ? Math.abs(Number(oldEdit.delta)) : 0)) { toast("Lost quantity cannot exceed available stock after edit"); return; }
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(new Date(date+"T00:00:00").getTime())) { toast("Enter date as YYYY-MM-DD"); return; }
     if (!reason.trim()) { toast("Enter the reason for loss"); return; }
-    const lossCost = Math.round(costPreview * 100) / 100;
+    const lossCost = roundMoneyHalfUp(costPreview);
     const accountingAmount = accountingTarget === "split_50_50" || accountingTarget === "net_profit_to_remaining_balance" ? lossCost : Number(accountingAmountText);
     if (!Number.isFinite(accountingAmount) || accountingAmount < 0) { toast("Enter a valid accounting amount"); return; }
     setSaving(true);
-    const selectedCents = Math.round(accountingAmount * 100);
+    const selectedCents = Math.round(roundMoneyHalfUp(accountingAmount) * 100);
     const halfCents = Math.round(selectedCents / 2);
     const netProfitAdjustment = accountingTarget === "split_50_50"
       ? -halfCents / 100

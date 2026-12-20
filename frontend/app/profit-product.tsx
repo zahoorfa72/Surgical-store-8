@@ -11,6 +11,7 @@ import { storage } from "@/src/utils/storage";
 import { Card, ScreenHeader, useToast, money, formatDateTime } from "@/src/ui";
 import { useTheme } from "@/src/theme";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { roundMoneyHalfUp } from "@/src/utils/report-math";
 
 type ProfitRow = { id: string; client_id?: string; product_id: string; product_name: string; delta: number; reason: string; date: string; profit_value: number; loss_cost?: number; edited_at?: string; net_profit_adjustment?: number; remaining_balance_adjustment?: number; accounting_target?: string; created_at: string; adjustment_type?: string; user_name?: string };
 const HISTORY_KEY = "ssm.profit-products.v1";
@@ -81,7 +82,7 @@ export default function ProfitProductScreen() {
     if (editingRow && editingRow.product_id === selected?.id && Number(editingRow.delta) > 0) {
       const oldQty = Math.abs(Number(editingRow.delta));
       const oldUnitCost = oldQty > 0 ? Number(editingRow.loss_cost ?? editingRow.profit_value ?? 0) / oldQty : 0;
-      return Math.round(qty * oldUnitCost * 100) / 100;
+      return roundMoneyHalfUp(qty * oldUnitCost);
     }
     return fifoProfitValue(selected, qty);
   }, [selected, qty, editingRow]);
@@ -112,8 +113,8 @@ export default function ProfitProductScreen() {
     const accountingAmount = accountingTarget === "net_profit_to_remaining_balance" ? costPreview : Number(accountingAmountText);
     if (!Number.isFinite(accountingAmount) || accountingAmount < 0) { toast("Enter a valid accounting amount"); return; }
     setSaving(true);
-    const profitValue = Math.round(costPreview * 100) / 100;
-    const amountCents = Math.round(accountingAmount * 100);
+    const profitValue = roundMoneyHalfUp(costPreview);
+    const amountCents = Math.round(roundMoneyHalfUp(accountingAmount) * 100);
     const halfCents = Math.round(amountCents / 2);
     const netProfitAdjustment = accountingTarget === "split_50_50"
       ? halfCents / 100

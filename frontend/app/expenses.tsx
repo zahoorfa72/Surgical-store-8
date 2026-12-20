@@ -12,6 +12,7 @@ import { Expense, ExpenseBucket } from "@/src/models";
 import { Badge, ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDate, money, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
+import { activeUniqueRows, businessDay } from "@/src/utils/report-math";
 
 const FILTERS = [
   { key: "all", label: "All" },
@@ -38,19 +39,22 @@ export default function Expenses() {
 
   const [filter, setFilter] = useState<string>("all");
   const bucket = filter === "all" ? undefined : (filter as ExpenseBucket);
-  const { data: expenses, isLoading } = useExpenses(bucket);
-  const { data: allExpenses } = useExpenses();
+  const { data: rawExpenses, isLoading } = useExpenses(bucket);
+  const { data: rawAllExpenses } = useExpenses();
+  const byBusinessDate = (a: any, b: any) => String(businessDay(b, "transaction_date") || "").localeCompare(String(businessDay(a, "transaction_date") || "")) || String(b.created_at || "").localeCompare(String(a.created_at || ""));
+  const expenses = activeUniqueRows(rawExpenses ?? []).sort(byBusinessDate);
+  const allExpenses = activeUniqueRows(rawAllExpenses ?? []);
   const [toDelete, setToDelete] = useState<Expense | null>(null);
 
-  const total = (expenses ?? []).reduce((s, e) => s + e.amount, 0);
+  const total = expenses.reduce((s, e) => s + e.amount, 0);
   const branchTotals = {
-    operating: (allExpenses ?? []).filter((e) => e.bucket === "operating").reduce((sum, e) => sum + e.amount, 0),
-    cogs: (allExpenses ?? []).filter((e) => e.bucket === "cogs").reduce((sum, e) => sum + e.amount, 0),
-    personal: (allExpenses ?? []).filter((e) => e.bucket === "personal").reduce((sum, e) => sum + e.amount, 0),
+    operating: allExpenses.filter((e) => e.bucket === "operating").reduce((sum, e) => sum + e.amount, 0),
+    cogs: allExpenses.filter((e) => e.bucket === "cogs").reduce((sum, e) => sum + e.amount, 0),
+    personal: allExpenses.filter((e) => e.bucket === "personal").reduce((sum, e) => sum + e.amount, 0),
   };
   const filterOptions = FILTERS.map((option) => ({
     ...option,
-    label: option.key === "all" ? `All · ${money(fakeFinanceDisplay ? fakeDisplayAmount((allExpenses ?? []).reduce((sum, e) => sum + e.amount, 0)) : (allExpenses ?? []).reduce((sum, e) => sum + e.amount, 0))}`
+    label: option.key === "all" ? `All · ${money(fakeFinanceDisplay ? fakeDisplayAmount(allExpenses.reduce((sum, e) => sum + e.amount, 0)) : allExpenses.reduce((sum, e) => sum + e.amount, 0))}`
       : option.key === "operating" ? `Operating · ${money(fakeFinanceDisplay ? fakeDisplayAmount(branchTotals.operating) : branchTotals.operating)}`
       : option.key === "cogs" ? `Direct · ${money(fakeFinanceDisplay ? fakeDisplayAmount(branchTotals.cogs) : branchTotals.cogs)}`
       : `Personal · ${money(fakeFinanceDisplay ? fakeDisplayAmount(branchTotals.personal) : branchTotals.personal)}`,
@@ -72,7 +76,7 @@ export default function Expenses() {
 
   return (
     <View style={styles.root}>
-      <ScreenHeader title="Expenses" subtitle={`Total ${money(fakeFinanceDisplay ? fakeDisplayAmount(total) : total)}`} topInset={insets.top} onBack={() => router.back()} />
+      <ScreenHeader title="Expenses" subtitle={`All-time total ${money(fakeFinanceDisplay ? fakeDisplayAmount(total) : total)}`} topInset={insets.top} onBack={() => router.back()} />
       <ChipRow options={filterOptions as any} value={filter} onChange={setFilter} testIDPrefix="expense-filter" />
 
       {isLoading ? (

@@ -13,7 +13,7 @@ def money_round(value: float) -> float:
     """Round money to 2dp half-up, matching the JS epsilon-safe half-up.
 
     Python round() is banker's rounding on the binary float, so
-    round(2.675, 2) == 2.67 while the app shows Rs2.68. Decimal(str(...))
+    money_round(2.675) == 2.67 while the app shows Rs2.68. Decimal(str(...))
     with ROUND_HALF_UP plus a 1e-9 epsilon (for computed sums a hair below
     a half-cent, e.g. 1.0049999999999999) aligns both sides:
     2.675 -> 2.68, 1.005 -> 1.01, -2.675 -> -2.68.
@@ -66,23 +66,69 @@ def is_supplier_refund(row) -> bool:
     return kind in SUPPLIER_REFUND_KINDS and _is_supplier_party(row)
 
 
+def _row_order_key(row):
+    return (
+        str(row.get("created_at") or ""),
+        str(row.get("_id") or row.get("id") or ""),
+        str(row.get("client_id") or ""),
+    )
+
+
 def dedupe_payments(rows):
-    """One active row per non-empty client_id (replay must not cut twice)."""
-    seen=set(); out=[]
-    for row in rows:
+    """One active row per replay identity, deterministic earliest copy wins.
+
+    Dedupe must happen before period/carry classification. Sorting by
+    created_at then id makes the online winner match the offline winner;
+    deduping inside each period let one duplicate count in carry and again
+    in the selected period.
+    """
+    seen_client_ids=set(); seen_ids=set(); out=[]
+    for row in sorted((r for r in rows if r.get("deleted") is not True), key=_row_order_key):
         cid=str(row.get("client_id") or "").strip()
-        if cid:
-            if cid in seen: continue
-            seen.add(cid)
+        rid=str(row.get("_id") or row.get("id") or "").strip()
+        if (cid and cid in seen_client_ids) or (rid and rid in seen_ids):
+            continue
+        if cid: seen_client_ids.add(cid)
+        if rid: seen_ids.add(rid)
         out.append(row)
     return out
 
 
 # Replay/restore duplicates must count once in every finance collection,
-# not only payments: a duplicated sale/return/expense/adjustment client_id
-# otherwise moves Remaining Balance twice online while the offline report
-# dedupes adjustments.
+# not only payments: a duplicated sale/return/expense client_id otherwise
+# moves Remaining Balance twice online while the offline report dedupes.
 dedupe_rows = dedupe_payments
+
+
+def dedupe_adjustments(rows):
+    """Newest edited adjustment copy wins, matching the offline cache.
+
+    Adjustments are edited in place; an old replayed copy must not shadow
+    the edited amount/date. Period and carry derive from this same list.
+    """
+    def _time(row):
+        return str(row.get("edited_at") or row.get("created_at") or row.get("date") or "")
+    ordered=sorted(
+        (r for r in rows if r.get("deleted") is not True),
+        key=lambda r: (_time(r), _row_order_key(r)),
+        reverse=True,
+    )
+    seen_client_ids=set(); seen_ids=set(); seen_fallback=set(); out=[]
+    for row in ordered:
+        cid=str(row.get("client_id") or "").strip()
+        rid=str(row.get("_id") or row.get("id") or "").strip()
+        fallback="" if cid or rid else "|".join(str(row.get(k) or "") for k in (
+            "product_id", "date", "delta", "reason", "adjustment_type",
+            "loss_cost", "profit_value", "accounting_target",
+            "net_profit_adjustment", "remaining_balance_adjustment"))
+        if ((cid and cid in seen_client_ids) or (rid and rid in seen_ids)
+                or (fallback and fallback in seen_fallback)):
+            continue
+        if cid: seen_client_ids.add(cid)
+        if rid: seen_ids.add(rid)
+        if fallback: seen_fallback.add(fallback)
+        out.append(row)
+    return sorted(out, key=_row_order_key)
 
 
 def opening_budget_movement(rows, legacy_amount=0.0, period_start=None, period_end=None):
@@ -244,7 +290,7 @@ def calculate_finance_totals(
     returns = dedupe_rows([row for row in returns if row.get("deleted") is not True])
     expenses = dedupe_rows([row for row in expenses if row.get("deleted") is not True])
     payments = dedupe_payments([row for row in payments if row.get("deleted") is not True])
-    stock_adjustments = dedupe_rows([row for row in stock_adjustments if row.get("deleted") is not True])
+    stock_adjustments = dedupe_adjustments([row for row in stock_adjustments if row.get("deleted") is not True])
 
     gross_revenue = money_round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales))
     sales_revenue = money_round(sum(_amount(row, "total") for row in sales))
@@ -504,7 +550,7 @@ def capped_discount(subtotal: float, discount: float) -> float:
     """Discount actually stored on a bill: never below 0, never above the
     subtotal. Typing Rs1,500 discount on a Rs1,000 bill already floored the
     total at 0, but storing 1,500 corrupted later refund/report math."""
-    return round(min(max(0.0, _finite(subtotal)), max(0.0, _finite(discount))), 2)
+    return money_round(min(max(0.0, _finite(subtotal)), max(0.0, _finite(discount))))
 
 
 def price_lot_segments(
@@ -538,7 +584,7 @@ def price_lot_segments(
                 **dict(line),
                 "quantity": take,
                 price_key: price,
-                "gross_line_total": round(take * price, 2),
+                "gross_line_total": money_round(take * price),
             })
             remaining -= take
     if remaining > 1e-6:
@@ -565,25 +611,25 @@ def discounted_return_refund(
     bill_subtotal = max(0.0, _finite(subtotal))
     bill_total = max(0.0, _finite(total))
     prior = max(0.0, _finite(prior_refund_total))
-    remaining_net = round(max(0.0, bill_total - prior), 2)
+    remaining_net = money_round(max(0.0, bill_total - prior))
     if completes_bill:
         return remaining_net
     if bill_subtotal <= 1e-9:
         return 0.0
     ratio = min(1.0, bill_total / bill_subtotal)
-    return round(min(remaining_net, max(0.0, _finite(gross_refund)) * ratio), 2)
+    return money_round(min(remaining_net, max(0.0, _finite(gross_refund)) * ratio))
 
 
 def allocate_net_refund(gross_amounts: Iterable[float], net_total: float) -> list[float]:
     """Split a net refund across return lines proportionally to their gross
     amounts, with the last line truing up rounding so parts sum exactly."""
     gross = [max(0.0, _finite(amount)) for amount in gross_amounts]
-    net = round(max(0.0, _finite(net_total)), 2)
+    net = money_round(max(0.0, _finite(net_total)))
     if not gross:
         return []
     gross_total = sum(gross)
     if gross_total <= 1e-9:
         return [0.0] * len(gross)
-    parts = [round(net * amount / gross_total, 2) for amount in gross[:-1]]
-    parts.append(round(net - sum(parts), 2))
+    parts = [money_round(net * amount / gross_total) for amount in gross[:-1]]
+    parts.append(money_round(net - sum(parts)))
     return parts

@@ -11,6 +11,7 @@ import { apiRequest } from "@/src/api";
 import { isAdmin, useAuth } from "@/src/auth";
 import { todayIsoDate, money, ScreenHeader, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
+import { activeUniqueRows, roundMoneyHalfUp } from "@/src/utils/report-math";
 
 type Partner = { id: string; name: string; phone?: string; address?: string; note?: string; balance: number; pending?: boolean };
 type PartnerTx = { id: string; partner_id: string; partner_name: string; kind: string; source?: string; amount: number; transaction_date: string; note: string; created_at?: string; user_name?: string; pending?: boolean };
@@ -65,7 +66,7 @@ export default function Partners() {
 
   const summaryQuery = useQuery({ queryKey: ["partners/summary"], queryFn: () => apiRequest<PartnerSummary>("/partners/summary"), enabled: admin });
   const partnersQuery = useQuery({ queryKey: ["partners"], queryFn: () => apiRequest<Partner[]>("/partners"), enabled: admin });
-  const partners = partnersQuery.data ?? summaryQuery.data?.partners ?? [];
+  const partners = activeUniqueRows(partnersQuery.data ?? summaryQuery.data?.partners ?? []);
   const selected = partners.find((p) => p.id === selectedId) ?? null;
   const txQuery = useQuery({
     // Keep one complete local ledger cache. Filtering only in the view means
@@ -74,13 +75,13 @@ export default function Partners() {
     queryFn: () => apiRequest<PartnerTx[]>("/partner-transactions"),
     enabled: admin && !!selectedId && !!selected,
   });
-  const transactions = txQuery.data ?? [];
+  const transactions = activeUniqueRows(txQuery.data ?? []);
   const statement = useMemo(() => selected ? transactions.filter((row) => row.partner_id === selected.id) : [], [transactions, selected?.id]);
   const statementWithBalance = useMemo(() => {
     let running = 0;
     return [...statement].sort((a, b) => String(a.transaction_date).localeCompare(String(b.transaction_date)) || String(a.created_at ?? "").localeCompare(String(b.created_at ?? ""))).map((row) => {
       running += txEffect(row.kind, Number(row.amount));
-      return { ...row, running_balance: Math.round(running * 100) / 100 };
+      return { ...row, running_balance: roundMoneyHalfUp(running) };
     }).reverse();
   }, [statement]);
   const totals = summaryQuery.data;
@@ -121,7 +122,7 @@ export default function Partners() {
       const editing = !!editingPartner;
       const result = await apiRequest<Partner>(editing ? `/partners/${editingPartner!.id}` : "/partners", {
         method: editing ? "PUT" : "POST",
-        body: { name: name.trim(), phone: phone.trim(), address: address.trim(), note: partnerNote.trim(), opening_balance: editing ? 0 : (Number(openingBalance) || 0) },
+        body: { name: name.trim(), phone: phone.trim(), address: address.trim(), note: partnerNote.trim(), opening_balance: editing ? 0 : roundMoneyHalfUp(Number(openingBalance) || 0) },
       });
       setSelectedId(result.id);
       setPartnerModal(false);
@@ -154,7 +155,7 @@ export default function Partners() {
     if (!Number.isFinite(value) || value <= 0) return toast("Enter a valid amount", "error");
     setBusy(true);
     try {
-      await apiRequest(editingTx ? `/partner-transactions/${editingTx.id}` : "/partner-transactions", { method: editingTx ? "PUT" : "POST", body: { partner_id: selected.id, kind, source: (kind === "cash_in" || kind === "cash_out") ? source : kind === "profit_allocation" ? allocationSource : "other", amount: value, transaction_date: date, note: note.trim() } });
+      await apiRequest(editingTx ? `/partner-transactions/${editingTx.id}` : "/partner-transactions", { method: editingTx ? "PUT" : "POST", body: { partner_id: selected.id, kind, source: (kind === "cash_in" || kind === "cash_out") ? source : kind === "profit_allocation" ? allocationSource : "other", amount: roundMoneyHalfUp(value), transaction_date: date, note: note.trim() } });
       setTxModal(false); setEditingTx(null); setAmount(""); setNote(""); setDate(todayIsoDate());
       await reload();
       toast("Partner transaction saved", "success");
@@ -165,8 +166,8 @@ export default function Partners() {
   const exportStatement = async () => {
     if (!selected) return;
     const esc = (value: unknown) => String(value ?? "").replace(/[&<>"']/g, (ch) => { const entities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }; return entities[ch]; });
-    const rows = [...statementWithBalance].reverse().map((row) => `<tr><td>${esc(row.transaction_date)}</td><td>${esc(txLabel(row.kind))}</td><td>${esc((row.kind === "cash_in" || row.kind === "cash_out") ? (row.source === "gross_profit" ? "Gross Profit" : "Other") : row.kind === "profit_allocation" ? allocationSourceLabel(row) : "Net Profit")}</td><td>${esc(row.note)}</td><td style="text-align:right">${Number(row.amount).toFixed(2)}</td><td style="text-align:right">${Number(row.running_balance).toFixed(2)}</td></tr>`).join("");
-    const html = `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font-family:Arial;padding:24px;color:#172033}h1{font-size:22px}p{color:#526078}table{width:100%;border-collapse:collapse;font-size:11px;margin-top:18px}th,td{border:1px solid #d8dee9;padding:8px;text-align:left}th{background:#eef2f7} .total{font-size:18px;font-weight:bold}</style></head><body><h1>Partner Account Statement</h1><p><b>Partner:</b> ${esc(selected.name)}<br><b>Generated:</b> ${esc(todayIsoDate())}</p><p class="total">Current account balance: ${Number(selected.balance ?? 0).toFixed(2)}</p><table><thead><tr><th>Date</th><th>Type</th><th>Source</th><th>Description</th><th>Amount</th><th>Running balance</th></tr></thead><tbody>${rows || "<tr><td colspan='6'>No transactions</td></tr>"}</tbody></table><p>Profit allocations are deducted from the selected Gross Profit or Net Profit (Other cuts neither) and recorded separately from cash payments and operating expenses.</p></body></html>`;
+    const rows = [...statementWithBalance].reverse().map((row) => `<tr><td>${esc(row.transaction_date)}</td><td>${esc(txLabel(row.kind))}</td><td>${esc((row.kind === "cash_in" || row.kind === "cash_out") ? (row.source === "gross_profit" ? "Gross Profit" : "Other") : row.kind === "profit_allocation" ? allocationSourceLabel(row) : "Net Profit")}</td><td>${esc(row.note)}</td><td style="text-align:right">${roundMoneyHalfUp(Number(row.amount)).toFixed(2)}</td><td style="text-align:right">${roundMoneyHalfUp(Number(row.running_balance)).toFixed(2)}</td></tr>`).join("");
+    const html = `<html><head><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font-family:Arial;padding:24px;color:#172033}h1{font-size:22px}p{color:#526078}table{width:100%;border-collapse:collapse;font-size:11px;margin-top:18px}th,td{border:1px solid #d8dee9;padding:8px;text-align:left}th{background:#eef2f7} .total{font-size:18px;font-weight:bold}</style></head><body><h1>Partner Account Statement</h1><p><b>Partner:</b> ${esc(selected.name)}<br><b>Generated:</b> ${esc(todayIsoDate())}</p><p class="total">Current account balance: ${roundMoneyHalfUp(Number(selected.balance ?? 0)).toFixed(2)}</p><table><thead><tr><th>Date</th><th>Type</th><th>Source</th><th>Description</th><th>Amount</th><th>Running balance</th></tr></thead><tbody>${rows || "<tr><td colspan='6'>No transactions</td></tr>"}</tbody></table><p>Profit allocations are deducted from the selected Gross Profit or Net Profit (Other cuts neither) and recorded separately from cash payments and operating expenses.</p></body></html>`;
     try {
       const file = await Print.printToFileAsync({ html });
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file.uri, { mimeType: "application/pdf", dialogTitle: `${selected.name} statement` });

@@ -24,7 +24,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeReportProfit, fakeDisplayAmount, fakeReportRevenue } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { storage } from "@/src/utils/storage";
-import { paymentBalanceEffect } from "@/src/utils/report-math";
+import { activeUniqueRows, businessDay, isSupplierRefund, paymentBalanceEffect, saleLineNetRevenue, validIsoDay } from "@/src/utils/report-math";
 
 type Tab = "overview" | "stock" | "statements" | "audit";
 type AuditRow = {
@@ -38,8 +38,9 @@ type AuditRow = {
 
 const fmtDate = (value?: string) => {
   if (!value) return "—";
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString();
+  const day = validIsoDay(String(value).slice(0, 10));
+  const d = day ? new Date(day + "T12:00:00") : new Date(value);
+  return Number.isNaN(d.getTime()) ? "—" : d.toLocaleDateString();
 };
 
 export default function BusinessIntelligence() {
@@ -63,8 +64,8 @@ export default function BusinessIntelligence() {
   const [period, setPeriod] = useState<"week" | "month" | "year" | "custom">("month");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
-  const validFrom = /^\d{4}-\d{2}-\d{2}$/.test(fromDate.trim()) ? fromDate.trim() : "";
-  const validTo = /^\d{4}-\d{2}-\d{2}$/.test(toDate.trim()) ? toDate.trim() : "";
+  const validFrom = validIsoDay(fromDate.trim()) ?? "";
+  const validTo = validIsoDay(toDate.trim()) ?? "";
   const customDatesValid = !!validFrom && !!validTo && validFrom <= validTo;
   const reportRange = period === "custom" ? (customDatesValid ? `date-range:${validFrom}:${validTo}` : "date-range:9999-12-31:9999-12-31") : period;
   const periodStart = useMemo(() => {
@@ -74,18 +75,29 @@ export default function BusinessIntelligence() {
     if (period === "year") return new Date(now.getFullYear(), 0, 1);
     return new Date(now.getFullYear(), now.getMonth(), 1);
   }, [period, validFrom, customDatesValid]);
-  const periodEnd = useMemo(() => period === "custom" ? (customDatesValid ? new Date(new Date(validTo + "T00:00:00").getTime() + 86400000) : new Date("9999-12-31T00:00:00")) : new Date(), [period, validTo, customDatesValid]);
-  const inPeriod = (iso?: string) => { if (!iso || (period === "custom" && !customDatesValid)) return false; const d = new Date(iso); return d >= periodStart && d < periodEnd; };
+  const periodEnd = useMemo(() => {
+    if (period === "custom") return customDatesValid ? new Date(new Date(validTo + "T00:00:00").getTime() + 86400000) : new Date("9999-12-31T00:00:00");
+    const end = new Date(periodStart);
+    if (period === "week") end.setDate(end.getDate() + 7);
+    else if (period === "year") end.setFullYear(end.getFullYear() + 1);
+    else end.setMonth(end.getMonth() + 1);
+    return end;
+  }, [period, validTo, customDatesValid, periodStart]);
+  const inPeriodDay = (day: string | null) => {
+    if (!day || (period === "custom" && !customDatesValid)) return false;
+    const d = new Date(day + "T12:00:00");
+    return d >= periodStart && d < periodEnd;
+  };
 
   const { data: report } = useReport(reportRange);
-  const { data: products = [] } = useProducts();
-  const { data: sales = [] } = useSales();
-  const { data: purchases = [] } = usePurchases();
-  const { data: returns = [] } = useReturns();
-  const { data: purchaseReturns = [] } = usePurchaseReturns();
-  const { data: payments = [] } = usePayments();
-  const { data: parties = [] } = useParties(partyType);
-  const { data: balanceTransfers = [] } = useCustomerBalanceTransfers();
+  const { data: rawProducts = [] } = useProducts(); const products = activeUniqueRows(rawProducts);
+  const { data: rawSales = [] } = useSales(); const sales = activeUniqueRows(rawSales);
+  const { data: rawPurchases = [] } = usePurchases(); const purchases = activeUniqueRows(rawPurchases);
+  const { data: rawReturns = [] } = useReturns(); const returns = activeUniqueRows(rawReturns);
+  const { data: rawPurchaseReturns = [] } = usePurchaseReturns(); const purchaseReturns = activeUniqueRows(rawPurchaseReturns);
+  const { data: rawPayments = [] } = usePayments(); const payments = activeUniqueRows(rawPayments);
+  const { data: rawParties = [] } = useParties(partyType); const parties = activeUniqueRows(rawParties);
+  const { data: rawBalanceTransfers = [] } = useCustomerBalanceTransfers(); const balanceTransfers = activeUniqueRows(rawBalanceTransfers);
 
   const selectedProduct = products.find((p) => p.id === selectedProductId) ?? null;
   const selectedParty = parties.find((p) => p.id === selectedPartyId) ?? null;
@@ -111,11 +123,11 @@ export default function BusinessIntelligence() {
   const reorderRows = useMemo(() => {
     const usage = new Map<string, number>();
     for (const sale of sales) {
-      if (!inPeriod(sale.created_at)) continue;
+      if (!inPeriodDay(businessDay(sale as any, "transaction_date"))) continue;
       for (const item of sale.items ?? []) usage.set(item.product_id, (usage.get(item.product_id) ?? 0) + Number(item.quantity ?? 0));
     }
     for (const ret of returns) {
-      if (!inPeriod(ret.created_at)) continue;
+      if (!inPeriodDay(businessDay(ret as any, "created_at"))) continue;
       for (const item of ret.items ?? []) usage.set(item.product_id, Math.max(0, (usage.get(item.product_id) ?? 0) - Number(item.quantity ?? 0)));
     }
     // Daily rate over the days actually in the selected period (old code
@@ -139,15 +151,15 @@ export default function BusinessIntelligence() {
 
   const topSellers = useMemo(() => {
     const map = new Map<string, { name: string; qty: number; revenue: number }>();
-    for (const sale of sales.filter((s) => inPeriod(s.created_at))) {
+    for (const sale of sales.filter((s: any) => inPeriodDay(businessDay(s, "transaction_date")))) {
       for (const item of sale.items ?? []) {
         const row = map.get(item.product_id) ?? { name: item.name, qty: 0, revenue: 0 };
         row.qty += Number(item.quantity ?? 0);
-        row.revenue += Number(item.line_total ?? (Number(item.quantity ?? 0) * Number(item.unit_price ?? 0)));
+        row.revenue += saleLineNetRevenue(sale as any, item as any);
         map.set(item.product_id, row);
       }
     }
-    for (const ret of returns.filter((r) => inPeriod(r.created_at))) {
+    for (const ret of returns.filter((r: any) => inPeriodDay(businessDay(r, "created_at")))) {
       for (const item of ret.items ?? []) {
         const row = map.get(item.product_id) ?? { name: item.name, qty: 0, revenue: 0 };
         row.qty -= Number(item.quantity ?? 0);
@@ -162,27 +174,27 @@ export default function BusinessIntelligence() {
     if (!selectedProduct) return [];
     const rows: { date: string; type: string; quantity: number; detail: string }[] = [];
     for (const p of purchases) for (const it of p.items ?? []) if (it.product_id === selectedProduct.id)
-      rows.push({ date: p.created_at, type: "Purchase", quantity: Number(it.quantity ?? 0), detail: `${p.ref_no} · ${money(fakeFinanceDisplay ? fakeDisplayAmount(Math.max(0, Number(it.unit_cost ?? 0))) : Number(it.unit_cost ?? 0))}/unit · ${p.supplier_name}` });
+      rows.push({ date: businessDay(p as any, "transaction_date") || "", type: "Purchase", quantity: Number(it.quantity ?? 0), detail: `${p.ref_no} · ${money(fakeFinanceDisplay ? fakeDisplayAmount(Math.max(0, Number(it.unit_cost ?? 0))) : Number(it.unit_cost ?? 0))}/unit · ${p.supplier_name}` });
     for (const s of sales) for (const it of s.items ?? []) if (it.product_id === selectedProduct.id)
-      rows.push({ date: s.created_at, type: "Sale", quantity: -Number(it.quantity ?? 0), detail: `${s.invoice_no} · ${money(Number(it.unit_price ?? 0))}/unit · ${s.customer_name}` });
+      rows.push({ date: businessDay(s as any, "transaction_date") || "", type: "Sale", quantity: -Number(it.quantity ?? 0), detail: `${s.invoice_no} · ${money(Number(it.unit_price ?? 0))}/unit · ${s.customer_name}` });
     for (const r of returns) for (const it of r.items ?? []) if (it.product_id === selectedProduct.id)
       rows.push({ date: r.created_at, type: "Sale return", quantity: Number(it.quantity ?? 0), detail: `${r.ref_no} · ${r.reason || "Customer return"}` });
     for (const r of purchaseReturns as any[]) for (const it of r.items ?? []) if (it.product_id === selectedProduct.id)
       rows.push({ date: r.created_at, type: "Purchase return", quantity: -Number(it.quantity ?? 0), detail: `${r.ref_no} · ${r.reason || "Supplier return"}` });
-    return rows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
   }, [purchases, sales, returns, purchaseReturns, selectedProduct]);
 
   const costHistory = useMemo(() => {
     if (!selectedProduct) return [];
     return purchases
       .flatMap((p) => (p.items ?? []).filter((it) => it.product_id === selectedProduct.id).map((it) => ({
-        date: p.created_at,
+        date: businessDay(p as any, "transaction_date") || "",
         ref: p.ref_no,
         supplier: p.supplier_name,
         qty: Number(it.quantity ?? 0),
         cost: fakeFinanceDisplay ? fakeDisplayAmount(Math.max(0, Number(it.unit_cost ?? 0))) : Number(it.unit_cost ?? 0),
       })))
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+      .sort((a, b) => String(b.date).localeCompare(String(a.date)));
   }, [purchases, selectedProduct]);
 
   const exportStatementPdf = async () => {
@@ -214,21 +226,21 @@ export default function BusinessIntelligence() {
     const rows: { date: string; type: string; amount: number; detail: string }[] = [];
     if (partyType === "supplier") {
       for (const p of purchases) if (p.supplier_id === selectedParty.id)
-        rows.push({ date: p.created_at, type: "Purchase", amount: Number(p.total ?? 0), detail: p.ref_no });
+        rows.push({ date: businessDay(p as any, "transaction_date") || "", type: "Purchase", amount: Number(p.total ?? 0), detail: p.ref_no });
       for (const r of purchaseReturns as any[]) if (r.supplier_id === selectedParty.id)
         rows.push({ date: r.created_at, type: "Purchase return", amount: -Number(r.refund_total ?? 0), detail: r.ref_no });
       for (const p of payments) if (p.party_id === selectedParty.id)
-        rows.push({ date: p.created_at, type: p.kind === "supplier_refund" ? "Supplier refund" : "Payment", amount: paymentBalanceEffect(p.kind, Number(p.amount ?? 0), Number(p.adjustment ?? 0)), detail: p.note || p.kind });
+        rows.push({ date: businessDay(p as any, "transaction_date") || "", type: p.kind === "supplier_refund" ? "Supplier refund" : "Payment", amount: paymentBalanceEffect(p.kind, Number(p.amount ?? 0), Number(p.adjustment ?? 0)), detail: p.note || p.kind });
     } else {
       // Balance effect per sale: a credit sale adds its total; a cash sale
       // only consumes stored customer credit. Listing every sale at full
       // total made the statement total disagree with the balance.
       for (const s of sales) if (s.customer_id === selectedParty.id)
-        rows.push({ date: s.created_at, type: s.credit ? "Credit sale" : "Cash sale", amount: s.credit ? Number(s.total ?? 0) : Number(s.credit_applied ?? 0), detail: s.invoice_no });
+        rows.push({ date: businessDay(s as any, "transaction_date") || "", type: s.credit ? "Credit sale" : "Cash sale", amount: s.credit ? Number(s.total ?? 0) : Number(s.credit_applied ?? 0), detail: s.invoice_no });
       for (const r of returns as any[]) if (r.customer_id === selectedParty.id)
         rows.push({ date: r.created_at, type: "Sale return", amount: -Number(r.refund_total ?? 0), detail: r.ref_no });
       for (const p of payments) if (p.party_id === selectedParty.id)
-        rows.push({ date: p.created_at, type: p.kind === "customer_refund" ? "Customer refund" : "Receipt", amount: paymentBalanceEffect(p.kind, Number(p.amount ?? 0), Number(p.adjustment ?? 0)), detail: p.note || p.kind });
+        rows.push({ date: businessDay(p as any, "transaction_date") || "", type: p.kind === "customer_refund" ? "Customer refund" : "Receipt", amount: paymentBalanceEffect(p.kind, Number(p.amount ?? 0), Number(p.adjustment ?? 0)), detail: p.note || p.kind });
       for (const t of balanceTransfers as any[]) {
         if (t.from_party_id === selectedParty.id)
           rows.push({ date: t.created_at, type: "Balance transferred out", amount: -Number(t.balance_amount ?? 0), detail: t.to_party_name || "" });
@@ -236,7 +248,7 @@ export default function BusinessIntelligence() {
           rows.push({ date: t.created_at, type: "Balance transferred in", amount: Number(t.balance_amount ?? 0), detail: t.from_party_name || "" });
       }
     }
-    return rows.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return rows.sort((a, b) => String(b.date).localeCompare(String(a.date)));
   }, [selectedParty, partyType, purchases, purchaseReturns, payments, sales, returns, balanceTransfers]);
   const statementTotal = statementRows.reduce((sum, r) => sum + r.amount, 0);
 

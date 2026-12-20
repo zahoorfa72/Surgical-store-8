@@ -88,6 +88,7 @@ export default function Purchase() {
   const setSupplierId = draftFieldSetter(setPurchaseDraft, "supplierId");
   const setTransactionDate = draftFieldSetter(setPurchaseDraft, "transactionDate");
   const [busy, setBusy] = useState(false);
+  const [qtyTextById, setQtyTextById] = useState<Record<string, string>>({});
   const [prefilled, setPrefilled] = useState(false);
   const [suggestionsLoaded, setSuggestionsLoaded] = useState(false);
   const [expiryRequiredCategories, setExpiryRequiredCategories] = useState<string[]>([]);
@@ -368,8 +369,8 @@ export default function Purchase() {
                     testID={`purchase-qty-${l.id}`}
                     style={styles.miniInput}
                     keyboardType="numeric"
-                    value={String(l.quantity)}
-                    onChangeText={(t) => setQty(l.id, parseInt(t || "0", 10))}
+                    value={qtyTextById[l.id] ?? String(l.quantity)}
+                    onChangeText={(t) => { const cleaned = t.replace(/[^0-9.]/g, "").replace(/(\..*)\./g, "$1"); setQtyTextById((prev) => ({ ...prev, [l.id]: cleaned })); setQty(l.id, parseFloat(cleaned || "0") || 0); }}
                   />
                 </View>
                 <View style={styles.miniField}>
