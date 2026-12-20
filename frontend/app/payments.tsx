@@ -13,10 +13,11 @@ import { apiRequest } from "@/src/api";
 import { useParties, usePayments, usePurchases, usePurchaseReturns, useCustomerBalanceTransfers, useSales, useReturns, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { CustomerBalanceTransfer, Party, Payment } from "@/src/models";
-import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, todayIsoDate, useToast } from "@/src/ui";
-import { TransactionDateField } from "@/src/components/date-calendar";
+import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, todayIsoDate, transactionDateIso, useToast } from "@/src/ui";
+import { DateRangeFilter, TransactionDateField } from "@/src/components/date-calendar";
+import { dateRangeActive, inDateRange } from "@/src/utils/date-range";
 import { localDateIso } from "@/src/format";
-import { allocateBillDues, paymentBalanceEffect } from "@/src/utils/report-math";
+import { allocateBillDues, dedupePayments, isSupplierPayment, isSupplierRefund, paymentBalanceEffect } from "@/src/utils/report-math";
 import { makeStyles, useTheme } from "@/src/theme";
 import { getHiddenSupplierIds, useFakeFinanceDisplay, fakePurchaseNetTotal, fakePaymentAmount, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { addAppNotification } from "@/src/notification-center";
@@ -82,6 +83,23 @@ export default function Payments() {
     ? customerBalanceTransfers.filter(Boolean)
     : [];
 
+  const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  // From-To date selection like Remaining Balance: transactions/data in
+  // the selected range only (business date, created_at fallback, both
+  // dates inclusive). Party balances/payable stay all-time and labelled.
+  const rangeActive = dateRangeActive(fromDate, toDate);
+  const inRange = (row: any) => inDateRange(transactionDateIso(row?.transaction_date, row?.created_at), fromDate, toDate);
+  const rangePayments = safePayments.filter(inRange);
+  const rangePurchases = safePurchases.filter(inRange);
+  const rangeTransfers = safeBalanceTransfers.filter(inRange);
+  const periodPaymentsTotal = dedupePayments(rangePayments.filter((pay: any) => pay.deleted !== true))
+    .filter((pay: any) => (!selectedPartyId || pay.party_id === selectedPartyId) && (isSupplier
+      ? isSupplierPayment(pay) || isSupplierRefund(pay)
+      : pay.kind === "receive" || pay.kind === "customer_refund"))
+    .reduce((sum: number, pay: any) => sum - paymentBalanceEffect(pay.kind, Number(pay.amount ?? 0), Number(pay.adjustment ?? 0)), 0);
+
   const refundByPurchase = useMemo(() => {
     const m: Record<string, number> = {};
     for (const r of safePurchaseReturns as any[]) {
@@ -107,7 +125,6 @@ export default function Payments() {
   const [historyParty, setHistoryParty] = useState<Party | null>(null);
   // Customer / supplier dropdown: selecting one party shows only that
   // party's payments (and, for suppliers, only their purchases).
-  const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
   const [partyDropdownOpen, setPartyDropdownOpen] = useState(false);
   const [partyDropdownSearch, setPartyDropdownSearch] = useState("");
   // Ledger dropdown sections start COLLAPSED (one card per supplier /
@@ -198,20 +215,20 @@ export default function Payments() {
   };
 
   const totalOutstanding = useMemo(
-    () => allVisibleParties.reduce((s, p) => s + Math.max(0, balanceForParty(p)), 0),
-    [allVisibleParties, fakeFinanceDisplay, isSupplier, fakeSupplierBalanceById],
+    () => visibleParties.reduce((s, p) => s + Math.max(0, balanceForParty(p)), 0),
+    [visibleParties, fakeFinanceDisplay, isSupplier, fakeSupplierBalanceById],
   );
   const totalCustomerCredit = useMemo(
     () => !isSupplier
-      ? allVisibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
+      ? visibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
       : 0,
-    [allVisibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
+    [visibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
   );
   const totalSupplierCredit = useMemo(
     () => isSupplier
-      ? allVisibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
+      ? visibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
       : 0,
-    [allVisibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
+    [visibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
   );
 
   const openFor = (p: Party) => {
@@ -378,7 +395,7 @@ export default function Payments() {
     }
   };
 
-  const recentPayments = safePayments.filter((p) => visiblePartyIds.has(p.party_id) && (
+  const recentPayments = rangePayments.filter((p) => visiblePartyIds.has(p.party_id) && (
     isSupplier
       ? p.kind === "pay" || p.kind === "supplier_refund"
       : p.kind === "receive" || p.kind === "customer_refund"
@@ -400,7 +417,7 @@ export default function Payments() {
   );
   // Supplier purchases are payable ledger entries. They create the supplier
   // balance when purchased; only a recorded Pay entry settles/cuts cash.
-  const supplierPurchases = safePurchases
+  const supplierPurchases = rangePurchases
     .filter((p) => isSupplier && p.supplier_id && visiblePartyIds.has(p.supplier_id));
   // Purchase payable ledger grouped by supplier for dropdown sections.
   // Amount per row is the same net (after returns) the flat list showed,
@@ -421,7 +438,7 @@ export default function Payments() {
     // Header total is the net amount still owed: purchases net of returns
     // plus every payment/refund/adjustment effect (old total was purchases
     // alone, so a fully paid supplier still showed the full purchase sum).
-    total: group.total + safePayments
+    total: group.total + rangePayments
       .filter((pay) => pay.party_id === group.id && (pay.kind === "pay" || pay.kind === "supplier_refund"))
       .reduce((sum, pay) => sum + paymentBalanceEffect(
         pay.kind,
@@ -433,7 +450,7 @@ export default function Payments() {
   // ledger totals (advance paid = supplier credit), with no purchase rows.
   for (const party of visibleParties) {
     if (!isSupplier || payableBySupplier.some((g) => g.id === party.id)) continue;
-    const partyPayments = safePayments.filter(
+    const partyPayments = rangePayments.filter(
       (pay) => pay.party_id === party.id && (pay.kind === "pay" || pay.kind === "supplier_refund"));
     if (!partyPayments.length) continue;
     payableBySupplier.push({
@@ -534,6 +551,10 @@ export default function Payments() {
         </Text>
         <MaterialDesignIcons name="chevron-down" size={22} color={colors.muted} />
       </Pressable>
+      <View style={{ marginHorizontal: 16, marginTop: 8 }}>
+        <DateRangeFilter testIDPrefix="payments-date" fromDate={fromDate} toDate={toDate}
+          onChange={(f, t) => { setFromDate(f); setToDate(t); }} />
+      </View>
       <Modal visible={partyDropdownOpen} animationType="slide" onRequestClose={() => setPartyDropdownOpen(false)}>
         <View style={styles.root}>
           <ScreenHeader title={isSupplier ? "Select supplier" : "Select customer"} subtitle={isSupplier ? "Show payments of one supplier" : "Show payments of one customer"} topInset={insets.top} onBack={() => setPartyDropdownOpen(false)} />
@@ -564,25 +585,30 @@ export default function Payments() {
         <Loader />
       ) : (
         <FlatList
-          data={visibleParties}
+          data={[...visibleParties].sort((a, b) => Math.abs(balanceForParty(b)) - Math.abs(balanceForParty(a)))}
           keyExtractor={(p) => p.id}
           contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 10 }}
           ListHeaderComponent={
             <View style={styles.summaryCard}>
               <Text style={styles.summaryLabel}>
-                {isSupplier ? "Total payable (you owe)" : "Total receivable (owed to you)"}
+                {selectedParty ? `${selectedParty.name} balance — all time` : isSupplier ? "Total payable (you owe) — all suppliers, all time" : "Total receivable (owed to you) — all customers, all time"}
               </Text>
               <Text style={[styles.summaryValue, { color: isSupplier ? colors.error : colors.success }]}>
-                {money(fakeFinanceDisplay ? fakeDisplayAmount(totalOutstanding) : totalOutstanding)}
+                {money(totalOutstanding)}
               </Text>
+              {rangeActive && (
+                <Text style={{ color: colors.onSurfaceSecondary, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
+                  Selected dates {isSupplier ? "supplier payments" : "customer receipts"} total: {money(fakeFinanceDisplay ? fakeDisplayAmount(periodPaymentsTotal) : periodPaymentsTotal)}
+                </Text>
+              )}
               {isSupplier && totalSupplierCredit > 0 && (
                 <Text style={{ color: colors.success, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
-                  Supplier credit (advance paid): {money(fakeFinanceDisplay ? fakeDisplayAmount(totalSupplierCredit) : totalSupplierCredit)}
+                  Supplier credit (advance paid): {money(totalSupplierCredit)}
                 </Text>
               )}
               {!isSupplier && totalCustomerCredit > 0 && (
                 <Text style={{ color: colors.error, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
-                  Customer credit (store owes): {money(fakeFinanceDisplay ? fakeDisplayAmount(totalCustomerCredit) : totalCustomerCredit)}
+                  Customer credit (store owes): {money(totalCustomerCredit)}
                 </Text>
               )}
               {!isSupplier && admin && (
@@ -622,7 +648,7 @@ export default function Payments() {
                       : displayBalance < 0 ? (isSupplier ? "Supplier credit" : "You owe customer") : "Settled"}
                   </Text>
                   <Text style={[styles.balance, { color: owes ? (isSupplier ? colors.error : colors.success) : colors.muted }]}>
-                    {money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(displayBalance)) : Math.abs(displayBalance))}
+                    {money(Math.abs(displayBalance))}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -640,7 +666,7 @@ export default function Payments() {
             <View style={{ marginTop: 20, gap: 8 }}>
               {isSupplier && payableBySupplier.length > 0 && (
                 <>
-                  <Text style={styles.sectionTitle}>Purchase payable ledger</Text>
+                  <Text style={styles.sectionTitle}>Purchase payable ledger{rangeActive ? " — selected dates" : ""}</Text>
                   {payableBySupplier.map((group) => {
                     const groupKey = `payable-${group.id}`;
                     const expanded = expandedLedgerGroups.has(groupKey) || selectedPartyId === group.id;
@@ -668,7 +694,7 @@ export default function Payments() {
                               <View style={{ flex: 1 }}>
                                 <Text style={styles.ledgerName}>{p.supplier_name}</Text>
                                 <Text style={styles.ledgerMeta}>
-                                  {p.ref_no} · {formatDate(p.created_at)}
+                                  {p.ref_no} · {formatDate(transactionDateIso(p.transaction_date, p.created_at) + "T12:00:00")}
                                   {refunded > 0 ? ` · returned ${money(fakeFinanceDisplay ? fakeDisplayAmount(refunded) : refunded)}` : " · Purchase added to supplier balance"}
                                 </Text>
                               </View>
@@ -688,7 +714,7 @@ export default function Payments() {
               )}
               {paymentsByParty.length > 0 && (
               <>
-                <Text style={styles.sectionTitle}>Recent {isSupplier ? "payments" : "receipts"} by {isSupplier ? "supplier" : "customer"}</Text>
+                <Text style={styles.sectionTitle}>{rangeActive ? "Selected dates" : "Recent"} {isSupplier ? "payments" : "receipts"} by {isSupplier ? "supplier" : "customer"}</Text>
                 {paymentsByParty.map((group) => {
                   const groupKey = `payments-${group.id}`;
                   const expanded = expandedLedgerGroups.has(groupKey) || selectedPartyId === group.id;
@@ -718,7 +744,7 @@ export default function Payments() {
                                 </Text>
                               </View>
                               <Text style={styles.ledgerMeta}>
-                                {formatDate(p.created_at)}
+                                {formatDate(transactionDateIso((p as any).transaction_date, p.created_at) + "T12:00:00")}
                                 {p.bill_ref ? " · Bill " + p.bill_ref : ""}
                                 {p.adjustment ? ` · adj ${money(fakeFinanceDisplay ? fakePaymentAmount(p.adjustment, String(p.id) + ":adjustment") : p.adjustment)}` : ""}
                                 {p.note ? ` · ${p.note}` : ""}
@@ -749,10 +775,10 @@ export default function Payments() {
                 })}
               </>
               )}
-              {!isSupplier && safeBalanceTransfers.length > 0 && (
+              {!isSupplier && rangeTransfers.length > 0 && (
                 <>
                   <Text style={styles.sectionTitle}>Customer balance transfer history</Text>
-                  {safeBalanceTransfers.map((transfer) => (
+                  {rangeTransfers.map((transfer) => (
                     <View key={transfer.id} style={styles.ledgerRow} testID={`customer-transfer-${transfer.id}`}>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.ledgerName}>
@@ -801,7 +827,7 @@ export default function Payments() {
             <ScrollView style={{ maxHeight: 430 }} contentContainerStyle={{ gap: 8 }}>
               {safePayments.filter((p) => {
                 if (!historyParty || p.party_id !== historyParty.id) return false;
-                const date = localDateIso(p.created_at);
+                const date = transactionDateIso((p as any).transaction_date, p.created_at);
                 if (historyFromDate && date < historyFromDate) return false;
                 if (historyToDate && date > historyToDate) return false;
                 return isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund";
@@ -817,7 +843,7 @@ export default function Payments() {
                   <Text style={[styles.ledgerAmt, refund && { color: colors.error }]}>{refund ? "−" : ""}{money(fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : p.amount)}</Text>
                 </View>;
               })}
-              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || localDateIso(p.created_at) >= historyFromDate) && (!historyToDate || localDateIso(p.created_at) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
+              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || transactionDateIso((p as any).transaction_date, p.created_at) >= historyFromDate) && (!historyToDate || transactionDateIso((p as any).transaction_date, p.created_at) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
             </ScrollView>
             <Pressable style={styles.modalBtn} onPress={() => setHistoryParty(null)}><Text style={styles.modalBtnText}>Close history</Text></Pressable>
           </View>

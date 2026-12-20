@@ -218,7 +218,8 @@ def partner_allocation_source(row: Mapping[str, Any]):
 
 def partner_allocation_totals(rows: Iterable[Mapping[str, Any]]) -> dict[str, float]:
     totals = {"gross": 0.0, "net": 0.0, "other": 0.0}
-    for row in rows:
+    # Replay duplicate allocation (same client_id) must cut profit once.
+    for row in dedupe_rows(list(rows or [])):
         source = partner_allocation_source(row)
         if source:
             totals[source] += _amount(row, "amount")
@@ -327,8 +328,15 @@ def calculate_finance_totals(
     # Customer receipts are separate info, never double-counted.
     # Operating expenses still do not cut RB (user setting, PR #75).
     total_sell_minus_gross = money_round(revenue - gross_profit_before_partner_allocation)
-    income_in = money_round(total_sell_minus_gross + supplier_refunds + float(opening_purchase_budget or 0.0) + max(0.0, remaining_balance_adjustment))
-    income_out = money_round(supplier_payments + cogs_expenses + max(0.0, -remaining_balance_adjustment))
+    # Gross In/Out per adjustment row, matching daily/monthly and offline:
+    # +100 and -30 adjustments show In 100 / Out 30, not netted In 70.
+    _rb_adj_rows = [
+        _amount(row, "remaining_balance_adjustment")
+        for row in stock_adjustments
+        if row.get("accounting_target", "none") in ("remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance")
+    ]
+    income_in = money_round(total_sell_minus_gross + supplier_refunds + float(opening_purchase_budget or 0.0) + sum(max(0.0, a) for a in _rb_adj_rows))
+    income_out = money_round(supplier_payments + cogs_expenses + sum(max(0.0, -a) for a in _rb_adj_rows))
     remaining_balance = money_round(income_in - income_out)
 
     return {

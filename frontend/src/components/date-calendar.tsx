@@ -56,3 +56,47 @@ export function DateCalendar({ visible, initialIso, onSelect, onClose }: {
     </Pressable>
   </Modal>;
 }
+// From-To date selection like Remaining Balance / Reports: two calendar
+// boxes, each clearable; both dates inclusive; clear both = all dates.
+export function DateRangeFilter({ fromDate, toDate, onChange, testIDPrefix }: {
+  fromDate: string; toDate: string;
+  onChange: (fromDate: string, toDate: string) => void;
+  testIDPrefix: string;
+}) {
+  const { colors } = useTheme();
+  const [target, setTarget] = useState<"from" | "to" | null>(null);
+  const box = (which: "from" | "to", label: string, value: string, clear: () => void) => (
+    <View style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48, borderRadius: 12, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surfaceTertiary, paddingHorizontal: 10 }}>
+      <Pressable testID={`${testIDPrefix}-${which}-picker`} style={{ flex: 1, flexDirection: "row", alignItems: "center", gap: 6, minHeight: 48 }} onPress={() => setTarget(which)}>
+        <MaterialDesignIcons name="calendar" size={18} color={colors.brandPrimary} />
+        <View style={{ flex: 1 }}>
+          <Text style={{ color: colors.muted, fontSize: 11, fontWeight: "700" }}>{label}</Text>
+          <Text style={{ color: colors.onSurface, fontSize: 13, fontWeight: "800" }} numberOfLines={1}>
+            {value ? formatDate(value + "T12:00:00") : "All dates"}
+          </Text>
+        </View>
+      </Pressable>
+      {!!value && (
+        <Pressable testID={`${testIDPrefix}-${which}-clear`} hitSlop={8} onPress={clear}>
+          <MaterialDesignIcons name="close-circle" size={17} color={colors.muted} />
+        </Pressable>
+      )}
+    </View>
+  );
+  return (
+    <View style={{ flexDirection: "row", gap: 8 }}>
+      {box("from", "From", fromDate, () => onChange("", toDate))}
+      {box("to", "To", toDate, () => onChange(fromDate, ""))}
+      <DateCalendar
+        visible={target !== null}
+        initialIso={target === "to" ? toDate : fromDate}
+        onClose={() => setTarget(null)}
+        onSelect={(iso) => {
+          if (target === "from") onChange(iso, toDate && iso > toDate ? iso : toDate);
+          else onChange(fromDate && iso < fromDate ? iso : fromDate, iso);
+          setTarget(null);
+        }}
+      />
+    </View>
+  );
+}

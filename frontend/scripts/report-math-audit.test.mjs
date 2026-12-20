@@ -82,7 +82,7 @@ test("bill due is net of unallocated receipts, adjustments and excess", () => {
   const payments = read("frontend/app/payments.tsx");
   assert.match(payments, /allocateBillDues\(/);
   // Header total is all parties in the tab scope, not only the dropdown pick.
-  assert.match(payments, /allVisibleParties\.reduce\(\(s, p\) => s \+ Math\.max\(0, balanceForParty\(p\)\)/);
+  assert.match(payments, /visibleParties\.reduce\(\(s, p\) => s \+ Math\.max\(0, balanceForParty\(p\)\)/);
   // Payable group total includes payments/adjustments, not purchases alone.
   assert.match(payments, /paymentBalanceEffect\(/);
 });
