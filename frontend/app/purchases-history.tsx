@@ -16,6 +16,7 @@ import { dateRangeActive, inDateRange } from "@/src/utils/date-range";
 import { getHiddenSupplierIds } from "@/src/utils/finance-display";
 import { useFakeFinanceDisplay, fakePurchaseTotal, fakePurchaseNetTotal } from "@/src/utils/finance-display";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
+import { activeUniqueRows } from "@/src/utils/report-math";
 
 export default function PurchasesHistory() {
   const styles = useStyles();
@@ -28,10 +29,10 @@ export default function PurchasesHistory() {
   const { user } = useAuth();
   const admin = isAdmin(user?.role);
 
-  const { data: purchases, isLoading } = usePurchases();
-  const { data: products = [] } = useProducts();
+  const { data: rawPurchases, isLoading } = usePurchases(); const purchases = activeUniqueRows(rawPurchases ?? []);
+  const { data: rawProducts = [] } = useProducts(); const products = activeUniqueRows(rawProducts);
   const productsById = new Map(products.map((p: any) => [String(p.id), p]));
-  const { data: purchaseReturns } = usePurchaseReturns();
+  const { data: rawPurchaseReturns } = usePurchaseReturns(); const purchaseReturns = activeUniqueRows(rawPurchaseReturns ?? []);
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -106,7 +107,7 @@ export default function PurchasesHistory() {
   const sections = useMemo(() => {
     const bySupplier: Record<string, Purchase[]> = {};
     for (const p of filtered) {
-      const key = p.supplier_name || "—";
+      const key = p.supplier_id || p.supplier_name || "—";
       (bySupplier[key] ||= []).push(p);
     }
     return Object.entries(bySupplier)

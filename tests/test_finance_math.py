@@ -16,6 +16,10 @@ from finance_math import (
     allocate_net_refund,
     partner_allocation_source,
     partner_allocation_totals,
+    sale_profit,
+    return_profit,
+    expense_bucket,
+    zero_cost_audit,
 )
 
 
@@ -264,7 +268,7 @@ class MoneyRoundingTests(unittest.TestCase):
         # Gross profit 1000, COGS expense 200, operating 100, personal 50:
         # Net Profit 850 (COGS expense routes to Remaining Balance only).
         result = calculate_finance_totals(
-            [{"subtotal": 120, "total": 100, "cogs": 0, "profit": 1000},
+            [{"subtotal": 1120, "total": 1100, "cogs": 100, "profit": 1000},
              {"subtotal": 50, "total": 0, "cogs": 0, "profit": 0}],
             [],
             [{"bucket": "cogs", "amount": 200},
@@ -275,6 +279,54 @@ class MoneyRoundingTests(unittest.TestCase):
         self.assertEqual(result["net_profit"], 850)
         # Effective discount 20 + 50 (Rs80 stored on Rs50 bill floors at 0).
         self.assertEqual(result["discount_total"], 70)
+
+    def test_profit_overstatement_stale_profit_bucket_zero_cost(self):
+        # Stored profit stale after discount: 800-600=200, not stored 400.
+        self.assertEqual(sale_profit({"total": 800, "cogs": 600, "profit": 400}), 200)
+        self.assertEqual(return_profit({"refund_total": 400, "refund_cogs": 300, "refund_profit": 250}), 100)
+        self.assertEqual(sale_profit({"total": 800, "profit": 200}), 200)
+        # Missing/unknown bucket = operating (as displayed), cuts Net.
+        self.assertEqual(expense_bucket({}), "operating")
+        self.assertEqual(expense_bucket({"bucket": "direct"}), "operating")
+        result = calculate_finance_totals(
+            [{"subtotal": 1000, "total": 1000, "cogs": 600, "profit": 400}],
+            [], [{"amount": 100}, {"bucket": "unknown", "amount": 50}], [], [])
+        self.assertEqual(result["operating_expenses"], 150)
+        self.assertEqual(result["net_profit"], 250)
+        self.assertEqual(result["total_expenses"], 150)
+        # Zero-cost diagnostic: 3 of 10 sold at Rs0 cost, Rs300 pure profit;
+        # stock 5 with layers 2@0 + 1@50 + missing 2 at purchase_price 0.
+        audit = zero_cost_audit(
+            [{"items": [{"quantity": 10, "unit_price": 100,
+                         "cost_layers_used": [{"quantity": 7, "unit_cost": 60},
+                                              {"quantity": 3, "unit_cost": 0}]}]}],
+            [{"quantity": 5, "purchase_price": 0,
+              "cost_layers": [{"quantity": 2, "unit_cost": 0},
+                              {"quantity": 1, "unit_cost": 50}]}])
+        self.assertEqual(audit, {"zero_cost_sold_quantity": 3,
+                                 "zero_cost_sales_value": 300,
+                                 "zero_cost_stock_quantity": 4})
+
+    def test_screenshot_reconciliation_implied_gross(self):
+        # User screenshots: Total Sell 625,269, supplier payments
+        # 519,604.30, opening 178,100, adjustment +1,781.80, RB -2,118.08
+        # (COGS expenses 0, refunds 0) => Gross before allocation must be
+        # 625,269-519,604.30+178,100+1,781.80+2,118.08 = 287,664.58 and
+        # COGS goods = 625,269-287,664.58 = 337,604.42 (46.0% margin).
+        gross = 625269 - 519604.30 + 178100 + 1781.80 + 2118.08
+        self.assertEqual(round(gross, 2), 287664.58)
+        self.assertEqual(round(625269 - gross, 2), 337604.42)
+        result = calculate_finance_totals(
+            [{"subtotal": 643069, "total": 630269, "cogs": 337604.42,
+              "profit": 292664.58}],
+            [{"refund_total": 5000, "refund_cogs": 0, "refund_profit": 5000}],
+            [], [{"kind": "pay", "party_type": "supplier", "amount": 519604.30}],
+            [{"accounting_target": "remaining_balance",
+              "remaining_balance_adjustment": 1781.80}],
+            opening_purchase_budget=178100)
+        self.assertEqual(result["revenue"], 625269)
+        self.assertEqual(result["gross_profit_before_partner_allocation"], 287664.58)
+        self.assertEqual(result["remaining_balance"], -2118.08)
 
 
 if __name__ == "__main__":
@@ -621,3 +673,28 @@ class AuditDedupeTest(unittest.TestCase):
         self.assertEqual(result["income_in"], 100)
         self.assertEqual(result["income_out"], 30)
         self.assertEqual(result["remaining_balance"], 70)
+
+
+    def test_profit_discount_deep_audit(self):
+        # Gross 643,069, discount 12,800, returns 5,000 => revenue 625,269;
+        # gross-revenue 17,800 is discount+returns, discount_total 12,800.
+        result = calculate_finance_totals(
+            [{"subtotal": 643069, "discount": 12800, "total": 630269,
+              "cogs": 400000, "profit": 230269}],
+            [{"refund_total": 5000, "refund_cogs": 3000, "refund_profit": 2000}],
+            [], [], [])
+        self.assertEqual(result["gross_revenue"], 643069)
+        self.assertEqual(result["discount_total"], 12800)
+        self.assertEqual(result["revenue"], 625269)
+        self.assertEqual(result["gross_profit_before_partner_allocation"], 228269)
+        # Legacy sale without subtotal: gross = total + discount.
+        legacy = calculate_finance_totals(
+            [{"discount": 100, "total": 900, "cogs": 600}], [], [], [], [])
+        self.assertEqual(legacy["gross_revenue"], 1000)
+        self.assertEqual(legacy["discount_total"], 100)
+        self.assertEqual(legacy["gross_profit_before_partner_allocation"], 300)
+        # Discount above subtotal: effective discount capped by total floor.
+        capped = calculate_finance_totals(
+            [{"subtotal": 50, "discount": 80, "total": 0, "cogs": 30, "profit": -30}],
+            [], [], [], [])
+        self.assertEqual(capped["discount_total"], 50)

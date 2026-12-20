@@ -61,9 +61,11 @@ try:
         is_supplier_refund,
         dedupe_payments,
         dedupe_rows,
+        dedupe_adjustments,
         sale_profit,
         return_profit,
         opening_budget_movement,
+        zero_cost_audit,
     )
 except ImportError:
     from finance_math import (
@@ -83,9 +85,11 @@ except ImportError:
         is_supplier_refund,
         dedupe_payments,
         dedupe_rows,
+        dedupe_adjustments,
         sale_profit,
         return_profit,
         opening_budget_movement,
+        zero_cost_audit,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -360,6 +364,40 @@ def transaction_date_query(start: Optional[datetime], end: Optional[datetime], t
     }
 
 
+def _local_period_bounds(start, end, tz_offset_minutes: int = 0):
+    local_start = (start - timedelta(minutes=tz_offset_minutes)).date() if start else None
+    local_end = (end - timedelta(minutes=tz_offset_minutes)).date() if end else None
+    return local_start, local_end
+
+
+def _row_business_day(row: dict, tz_offset_minutes: int = 0, *keys: str):
+    """Valid business date wins; invalid/empty falls back to created_at."""
+    for key in keys:
+        if key == "created_at":
+            continue
+        if row.get(key):
+            return local_business_date(row.get(key), row.get("created_at"), tz_offset_minutes)
+    return local_business_date(None, row.get("created_at"), tz_offset_minutes)
+
+
+def _row_in_period(row: dict, start, end, tz_offset_minutes: int = 0, *keys: str) -> bool:
+    if start is None and end is None:
+        return True
+    day = _row_business_day(row, tz_offset_minutes, *keys)
+    if day is None:
+        return False
+    local_start, local_end = _local_period_bounds(start, end, tz_offset_minutes)
+    return (local_start is None or day >= local_start) and (local_end is None or day < local_end)
+
+
+def _validate_report_range(range_: str) -> None:
+    if range_ in ("today", "day", "week", "month", "year", "all"):
+        return
+    if range_.startswith(("month:", "year:", "date:", "date-range:")):
+        return
+    raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD or YYYY-MM.")
+
+
 # ----- Auth models -----
 class UserCreate(BaseModel):
     email: EmailStr
@@ -579,16 +617,21 @@ async def _ensure_cost_layers(product: dict) -> list:
         return layers
     if total < qty:
         return _append_cost_layer(layers, qty - total, float(product.get("purchase_price", 0) or 0), None)
+    # Layers exceed authoritative stock: the missing consumption came
+    # from the OLDEST FIFO lots, so keep the newest tail. Keeping the
+    # oldest head valued remaining stock (and next sale COGS) at old
+    # cheap lots: stock 5, layers 5@60 + 5@100 kept 5@60 (COGS 300,
+    # profit overstated) instead of 5@100 (COGS 500).
     result = []
     remaining = qty
-    for layer in layers:
+    for layer in reversed(layers):
         if remaining <= 1e-9:
             break
         take = min(float(layer.get("quantity", 0) or 0), remaining)
         if take > 1e-9:
             result.append({**layer, "quantity": take})
             remaining -= take
-    return result
+    return list(reversed(result))
 
 
 def _consume_cost_layers(layers: list, quantity: float, fallback_unit_cost: float = 0.0) -> tuple[list, float]:
@@ -977,7 +1020,7 @@ async def lifespan(app: FastAPI):
         if not await db.opening_budget_transactions.find({}).to_list(1):
             legacy_budget = await db.budget.find_one({"_id": "singleton"})
             try:
-                legacy_opening = round(float((legacy_budget or {}).get("opening_amount", 0) or 0), 2)
+                legacy_opening = money_round(float((legacy_budget or {}).get("opening_amount", 0) or 0))
             except (TypeError, ValueError):
                 legacy_opening = 0.0
             if legacy_opening:
@@ -1535,8 +1578,8 @@ def _normalize_stock_accounting(
     """Enforce one-field routing; Both/Split are the only multi-field choices."""
     allowed = ("none", "inventory_only", "split_50_50", "net_profit", "remaining_balance", "both", "net_profit_to_remaining_balance")
     selected = target if target in allowed else "none"
-    net_amount = round(float(net_profit_amount or 0), 2)
-    balance_amount = round(float(remaining_balance_amount or 0), 2)
+    net_amount = money_round(float(net_profit_amount or 0))
+    balance_amount = money_round(float(remaining_balance_amount or 0))
     if selected == "net_profit":
         return selected, net_amount, 0.0
     if selected == "remaining_balance":
@@ -1651,8 +1694,9 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
             return {"ok": True, "adjustment": {k: existing_adjustment.get(k) for k in ("id", "product_id", "product_name", "delta", "reason", "adjustment_type", "date", "loss_cost", "cost_layers_used", "net_profit_adjustment", "remaining_balance_adjustment", "gross_profit_adjustment", "accounting_target", "client_id", "user_name", "created_at", "edited_at")},
                     "product": product_public(product)}
     current = float(product.get("quantity", 0) or 0)
-    if -delta > current + 1e-9:
-        raise HTTPException(status_code=400, detail="Quantity exceeds available stock")
+    # Negative stock stays negative (user rule). A queued/offline adjustment
+    # valid when entered must apply its exact signed delta even if another
+    # sale synced first; UI entry guards still stop deliberate over-entry.
     layers = await _ensure_cost_layers(product)
     loss_cost = 0.0
     cost_layers_used = []
@@ -1663,7 +1707,7 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
     else:
         unit_cost = max(0.0, float(body.loss_cost or 0) / delta) if body.loss_cost > 0 else max(0.0, float(product.get("purchase_price", 0) or 0))
         layers = _append_cost_layer(layers, delta, unit_cost, None)
-        loss_cost = round(delta * unit_cost, 2)
+        loss_cost = money_round(delta * unit_cost)
     next_qty = current + delta
     ts = now_iso()
     await db.products.update_one({"_id": ObjectId(body.product_id)}, {"$set": {
@@ -1677,7 +1721,7 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
     row = {
         "product_id": body.product_id, "product_name": product.get("name", ""), "delta": delta, "reason": body.reason.strip(),
         "adjustment_type": body.adjustment_type, "date": normalize_transaction_date(body.date),
-        "loss_cost": round(loss_cost, 2),
+        "loss_cost": money_round(loss_cost),
         "cost_layers_used": cost_layers_used,
         # None and inventory-only are strictly stock valuation/quantity changes.
         "net_profit_adjustment": net_adjustment,
@@ -1719,8 +1763,8 @@ async def _reversed_inventory_adjustment_state(row: dict, product: dict) -> tupl
             layers = _append_cost_layer(layers, qty, unit_cost, None)
         next_qty = current + qty
     elif delta > 0:
-        if qty > current + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Cannot reverse: only {current:g} units remain in stock")
+        # Reversing +3 at stock -5 must give -8 so history still equals
+        # stock; blocking/clamping would hide the negative balance.
         unit_cost = float(row.get("loss_cost", 0) or 0) / qty if qty > 1e-9 else float(product.get("purchase_price", 0) or 0)
         layers, _ = await _consume_cost_layers_matching(layers, qty, unit_cost)
         next_qty = current - qty
@@ -1786,7 +1830,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
             body.net_profit_adjustment,
             body.remaining_balance_adjustment,
         )
-        cost = round(float(old.get("loss_cost", 0) or 0), 2)
+        cost = money_round(float(old.get("loss_cost", 0) or 0))
         gross_adjustment = 0.0
         await db.inventory_adjustments.update_one(
             {"_id": ObjectId(adjustment_id)},
@@ -1838,8 +1882,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
         base_layers = await _ensure_cost_layers(target)
 
     delta = float(body.delta)
-    if delta < 0 and -delta > base_qty + 1e-9:
-        raise HTTPException(status_code=400, detail=f"Only {base_qty:g} units available after reversing the old entry")
+    # Exact signed delta even into/through negative stock (see create).
 
     # Build the replacement adjustment entirely in memory.
     cost_layers_used = []
@@ -1856,14 +1899,14 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
         if same_product and old_delta > 0:
             old_qty = abs(old_delta)
             unit_cost = max(0.0, float(old.get("loss_cost", 0) or 0) / old_qty) if old_qty > 1e-9 else 0.0
-            cost = round(delta * unit_cost, 2)
+            cost = money_round(delta * unit_cost)
         else:
             cost = max(0.0, float(body.loss_cost or 0))
             unit_cost = cost / delta if cost > 0 else max(0.0, float(target.get("purchase_price", 0) or 0))
-            cost = round(delta * unit_cost, 2)
+            cost = money_round(delta * unit_cost)
         next_layers = _append_cost_layer(base_layers, delta, unit_cost, None)
 
-    next_qty = round(max(0.0, base_qty + delta), 8)
+    next_qty = round(base_qty + delta, 8)
     next_layers = [
         {"quantity": round(float(layer.get("quantity", 0) or 0), 8),
          "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
@@ -1900,7 +1943,7 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
             "reason": body.reason.strip(),
             "adjustment_type": body.adjustment_type,
             "date": normalize_transaction_date(body.date, old.get("date") or old.get("created_at")),
-            "loss_cost": round(cost, 2),
+            "loss_cost": money_round(cost),
             "cost_layers_used": cost_layers_used,
             "net_profit_adjustment": net_adjustment,
             "remaining_balance_adjustment": balance_adjustment,
@@ -2007,12 +2050,12 @@ async def create_stock_transfer(body: StockTransferIn, user: Staff):
     elif layered_remaining > source_remaining_qty + 1e-9:
         trimmed = []
         left_to_keep = source_remaining_qty
-        for layer in kept_layers:
+        for layer in reversed(kept_layers):
             take = min(max(0.0, float(layer.get("quantity", 0) or 0)), left_to_keep)
             if take > 1e-9:
                 trimmed.append({**layer, "quantity": take})
                 left_to_keep -= take
-        kept_layers = trimmed
+        kept_layers = list(reversed(trimmed))
     ts = now_iso()
     await db.products.update_one({"_id": ObjectId(source["_id"])}, {"$set": {
         "quantity": round(float(source.get("quantity", 0)) - qty, 8), "cost_layers": kept_layers, "updated_at": ts
@@ -2035,7 +2078,7 @@ def party_public(d: dict, balance: float = 0.0) -> PartyOut:
     return PartyOut(
         id=oid(d["_id"]), name=d["name"], type=d["type"],
         phone=d.get("phone", ""), address=d.get("address", ""),
-        created_at=d.get("created_at", ""), balance=round(balance, 2),
+        created_at=d.get("created_at", ""), balance=money_round(balance),
     )
 
 
@@ -2192,7 +2235,7 @@ def payment_public(d: dict) -> dict:
         "party_name": d.get("party_name", ""),
         "party_type": d.get("party_type", ""),
         "kind": d.get("kind"),
-        "amount": d.get("amount", 0),
+        "amount": money_round(float(d.get("amount", 0) or 0)),
         "adjustment": d.get("adjustment", 0),
         "note": d.get("note", ""),
         "user_name": d.get("user_name", ""),
@@ -2259,7 +2302,7 @@ async def _validate_bill_payment_link(
         for row in linked
         if not exclude_payment_id or str(row.get("_id")) != exclude_payment_id
     )
-    remaining = max(0.0, round(base_due - already_paid, 2))
+    remaining = max(0.0, money_round(base_due - already_paid))
     if body.amount > remaining + 0.004:
         raise HTTPException(status_code=400, detail=f"Only {remaining:.2f} remains on bill {ref}")
     return ref
@@ -2280,10 +2323,10 @@ async def _linked_bill_payments(*, sale_id: Optional[str] = None, purchase_id: O
 
 
 def _linked_payments_total(rows: list) -> float:
-    return round(sum(
+    return money_round(sum(
         float(row.get("amount", 0) or 0) + float(row.get("adjustment", 0) or 0)
         for row in rows
-    ), 2)
+    ))
 
 
 @api.post("/payments", status_code=201)
@@ -2314,13 +2357,14 @@ async def create_payment(body: PaymentIn, user: Staff):
         "party_name": party["name"],
         "party_type": party["type"],
         "kind": body.kind.value,
-        "amount": round(body.amount, 2),
-        "adjustment": round(body.adjustment, 2),
+        "amount": money_round(body.amount),
+        "adjustment": money_round(body.adjustment),
         "note": body.note,
         "sale_id": body.sale_id,
         "purchase_id": body.purchase_id,
         "bill_ref": bill_ref,
         "client_id": body.client_id,
+        "user_id": oid(user["_id"]),
         "user_name": user.get("name", user["email"]),
         "deleted": False,
         "transaction_date": normalize_transaction_date(body.transaction_date, now_iso()),
@@ -2352,7 +2396,7 @@ async def edit_payment(payment_id: str, body: PaymentIn, _: AdminOnly):
     allowed = ("pay", "supplier_refund") if party["type"] == "supplier" else ("receive", "customer_refund")
     if body.kind.value not in allowed: raise HTTPException(status_code=400, detail=f"Use one of {', '.join(allowed)} for this party")
     bill_ref = await _validate_bill_payment_link(body, party, exclude_payment_id=payment_id)
-    update={"party_id":body.party_id,"party_name":party["name"],"party_type":party["type"],"kind":body.kind.value,"amount":round(body.amount,2),"adjustment":round(body.adjustment,2),"note":body.note,"sale_id":body.sale_id,"purchase_id":body.purchase_id,"bill_ref":bill_ref,"transaction_date":normalize_transaction_date(body.transaction_date or existing.get("transaction_date"), existing.get("created_at")),"edited_at":now_iso()}
+    update={"party_id":body.party_id,"party_name":party["name"],"party_type":party["type"],"kind":body.kind.value,"amount":money_round(body.amount),"adjustment":money_round(body.adjustment),"note":body.note,"sale_id":body.sale_id,"purchase_id":body.purchase_id,"bill_ref":bill_ref,"transaction_date":normalize_transaction_date(body.transaction_date or existing.get("transaction_date"), existing.get("created_at")),"edited_at":now_iso()}
     await db.payments.update_one({"_id": ObjectId(payment_id)}, {"$set": update})
     return payment_public(await db.payments.find_one({"_id": ObjectId(payment_id)}))
 
@@ -2361,14 +2405,14 @@ async def edit_payment(payment_id: str, body: PaymentIn, _: AdminOnly):
 # Customer balance transfers (non-cash, signed customer ledger movements)
 # ---------------------------------------------------------------------------
 def customer_balance_transfer_public(doc: dict) -> dict:
-    signed_amount = round(float(doc.get("balance_amount", 0) or 0), 2)
+    signed_amount = money_round(float(doc.get("balance_amount", 0) or 0))
     return {
         "id": oid(doc["_id"]),
         "from_party_id": doc.get("from_party_id", ""),
         "to_party_id": doc.get("to_party_id", ""),
         "from_party_name": doc.get("from_party_name", ""),
         "to_party_name": doc.get("to_party_name", ""),
-        "amount": round(abs(signed_amount), 2),
+        "amount": money_round(abs(signed_amount)),
         "balance_amount": signed_amount,
         "balance_type": "receivable" if signed_amount > 0 else "customer_credit",
         "source_balance_before": doc.get("source_balance_before"),
@@ -2409,8 +2453,8 @@ async def create_customer_balance_transfer(body: CustomerBalanceTransferIn, user
         raise HTTPException(status_code=404, detail="Destination customer not found")
 
     current_balances = await _party_balances()
-    source_before = round(float(current_balances.get(body.from_party_id, 0.0) or 0.0), 2)
-    destination_before = round(float(current_balances.get(body.to_party_id, 0.0) or 0.0), 2)
+    source_before = money_round(float(current_balances.get(body.from_party_id, 0.0) or 0.0))
+    destination_before = money_round(float(current_balances.get(body.to_party_id, 0.0) or 0.0))
     try:
         signed_amount = signed_customer_balance_transfer(source_before, body.amount)
     except ValueError as exc:
@@ -2422,13 +2466,13 @@ async def create_customer_balance_transfer(body: CustomerBalanceTransferIn, user
         "client_id": body.client_id,
         "from_party_name": source.get("name", ""),
         "to_party_name": destination.get("name", ""),
-        "amount": round(float(body.amount), 2),
+        "amount": money_round(float(body.amount)),
         "balance_amount": signed_amount,
         "balance_type": "receivable" if signed_amount > 0 else "customer_credit",
         "source_balance_before": source_before,
-        "source_balance_after": round(source_before - signed_amount, 2),
+        "source_balance_after": money_round(source_before - signed_amount),
         "destination_balance_before": destination_before,
-        "destination_balance_after": round(destination_before + signed_amount, 2),
+        "destination_balance_after": money_round(destination_before + signed_amount),
         "note": body.note.strip(),
         "user_name": user.get("name", user["email"]),
         "deleted": False,
@@ -2445,7 +2489,7 @@ async def create_customer_balance_transfer(body: CustomerBalanceTransferIn, user
 def opening_budget_public(doc: dict) -> dict:
     return {
         "id": oid(doc["_id"]),
-        "amount": round(float(doc.get("amount", 0) or 0), 2),
+        "amount": money_round(float(doc.get("amount", 0) or 0)),
         "date": doc.get("date", ""),
         "note": doc.get("note", ""),
         "client_id": doc.get("client_id"),
@@ -2477,7 +2521,7 @@ async def _migrate_legacy_opening_budget() -> None:
         return
     budget_doc = await db.budget.find_one({"_id": "singleton"})
     try:
-        legacy = round(float((budget_doc or {}).get("opening_amount", 0) or 0), 2)
+        legacy = money_round(float((budget_doc or {}).get("opening_amount", 0) or 0))
     except (TypeError, ValueError):
         legacy = 0.0
     if not legacy:
@@ -2528,7 +2572,7 @@ async def create_opening_budget_transaction(body: OpeningBudgetTransactionIn, _:
         raise HTTPException(status_code=400, detail="Date must be YYYY-MM-DD")
     now = now_iso()
     doc = {
-        "amount": round(float(body.amount), 2),
+        "amount": money_round(float(body.amount)),
         "date": parsed_date.strftime("%Y-%m-%d"),
         "note": body.note.strip(),
         "client_id": body.client_id,
@@ -2549,7 +2593,7 @@ async def update_opening_budget_transaction(transaction_id: str, body: OpeningBu
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid transaction ID or date")
     update = {
-        "amount": round(float(body.amount), 2),
+        "amount": money_round(float(body.amount)),
         "date": parsed_date.strftime("%Y-%m-%d"),
         "note": body.note.strip(),
         "updated_at": now_iso(),
@@ -2614,25 +2658,25 @@ async def get_budget(_: Staff, tz_offset_minutes: int = Query(-300, ge=-840, le=
         "deleted": {"$ne": True},
         **transaction_date_query(start, end, tz_offset_minutes),
     }).to_list(None)
-    spent = round(sum(e.get("amount", 0) for e in month_expenses), 2)
+    spent = money_round(sum(e.get("amount", 0) for e in month_expenses))
     purchase_docs = await db.purchases.find({"deleted": {"$ne": True}}).to_list(None)
-    purchase_spent = round(sum(p.get("total", 0) for p in purchase_docs), 2)
-    return {"monthly_amount": round(monthly, 2), "opening_amount": opening, "opening_transactions": opening_transactions, "spent_this_month": spent, "purchase_spent": purchase_spent, "purchase_remaining": round(max(0.0, opening - purchase_spent), 2)}
+    purchase_spent = money_round(sum(p.get("total", 0) for p in purchase_docs))
+    return {"monthly_amount": money_round(monthly), "opening_amount": opening, "opening_transactions": opening_transactions, "spent_this_month": spent, "purchase_spent": purchase_spent, "purchase_remaining": money_round(max(0.0, opening - purchase_spent))}
 
 
 @api.put("/budget")
 async def set_budget(body: BudgetIn, _: AdminOnly):
-    values = {"monthly_amount": round(max(0.0, body.monthly_amount), 2)}
+    values = {"monthly_amount": money_round(max(0.0, body.monthly_amount))}
     await db.budget.update_one({"_id": "singleton"}, {"$set": values}, upsert=True)
     if body.opening_amount is not None:
         # The Expenses screen edits the opening budget here; this used to be
         # silently dropped. Apply the difference as a dated ledger
         # adjustment (negative when reduced) so the edit is real and
         # auditable in the Opening Budget list, never silently ignored.
-        target = round(max(0.0, float(body.opening_amount)), 2)
+        target = money_round(max(0.0, float(body.opening_amount)))
         await _migrate_legacy_opening_budget()
         current = await _opening_budget_total()
-        delta = round(target - current, 2)
+        delta = money_round(target - current)
         if abs(delta) >= 0.005:
             now = now_iso()
             await db.opening_budget_transactions.insert_one({
@@ -2669,12 +2713,11 @@ def sale_public(d: dict) -> dict:
             float(it.get("line_cogs", float(it.get("quantity", 0) or 0) * float(it.get("purchase_price", 0) or 0)) or 0)
             for it in d.get("items", [])
         )),
-        "profit": d.get("profit") if d.get("profit") is not None else round(
+        "profit": d.get("profit") if d.get("profit") is not None else money_round(
             float(d.get("total", 0) or 0) - float(d.get("cogs", sum(
                 float(it.get("line_cogs", float(it.get("quantity", 0) or 0) * float(it.get("purchase_price", 0) or 0)) or 0)
                 for it in d.get("items", [])
-            )) or 0), 2
-        ),
+            )) or 0)),
         "note": d.get("note", ""),
         "cashier_id": d.get("cashier_id"),
         "cashier_name": d.get("cashier_name", ""),
@@ -2706,7 +2749,7 @@ async def get_sale(sale_id: str, _: AnyUser):
         for it in r.get("items", []):
             returned[it["product_id"]] = returned.get(it["product_id"], 0) + it["quantity"]
     result["returned_items"] = returned
-    result["returned_total"] = round(sum(r.get("refund_total", 0) for r in rets), 2)
+    result["returned_total"] = money_round(sum(r.get("refund_total", 0) for r in rets))
     return result
 
 
@@ -2758,7 +2801,7 @@ async def create_sale(body: SaleIn, user: AnyUser):
         available = float(p.get("quantity", 0) or 0)
         if it.quantity > available and not body.allow_negative_stock:
             raise HTTPException(status_code=400, detail=f"Only {available:g} of {p['name']} in stock")
-        line_total = round(it.quantity * it.unit_price, 2)
+        line_total = money_round(it.quantity * it.unit_price)
         layers = working_cost_layers.get(it.product_id)
         if layers is None:
             layers = await _ensure_cost_layers(p)
@@ -2777,14 +2820,14 @@ async def create_sale(body: SaleIn, user: AnyUser):
             "quantity": it.quantity,
             "unit_price": it.unit_price,
             "purchase_price": unit_cost,
-            "line_cogs": round(line_cogs, 2),
+            "line_cogs": money_round(line_cogs),
             "cost_layers_used": cost_layers_used,
             "line_total": line_total,
         })
 
     discount = capped_discount(subtotal, body.discount)
-    total = round(max(0.0, subtotal - discount), 2)
-    profit = round(total - cogs, 2)
+    total = money_round(max(0.0, subtotal - discount))
+    profit = money_round(total - cogs)
 
     customer_name = "Walk-in"
     if body.customer_id and ObjectId.is_valid(body.customer_id):
@@ -2801,15 +2844,15 @@ async def create_sale(body: SaleIn, user: AnyUser):
     credit = bool(body.credit and body.customer_id)
     credit_applied = 0.0
     if body.apply_customer_credit and body.customer_id and current_balance < 0:
-        credit_applied = round(min(total, max(0.0, -current_balance)), 2)
+        credit_applied = money_round(min(total, max(0.0, -current_balance)))
     if body.include_previous_balance and current_balance > 0:
-        previous_balance = round(current_balance, 2)
+        previous_balance = money_round(current_balance)
     elif body.apply_customer_credit and current_balance < 0:
-        previous_balance = round(current_balance, 2)
+        previous_balance = money_round(current_balance)
     else:
         previous_balance = 0.0
-    amount_due = round(max(0.0, total - credit_applied), 2)
-    combined_due = round(max(0.0, previous_balance + total), 2) if previous_balance else amount_due
+    amount_due = money_round(max(0.0, total - credit_applied))
+    combined_due = money_round(max(0.0, previous_balance + total)) if previous_balance else amount_due
 
     seq = await next_seq("sale")
     created_at = now_iso()
@@ -2819,14 +2862,14 @@ async def create_sale(body: SaleIn, user: AnyUser):
         "items": items,
         "customer_id": body.customer_id,
         "customer_name": customer_name,
-        "subtotal": round(subtotal, 2),
+        "subtotal": money_round(subtotal),
         "discount": discount,
         "total": total,
         "credit_applied": credit_applied,
         "amount_due": amount_due,
         "previous_balance": previous_balance,
         "combined_due": combined_due,
-        "cogs": round(cogs, 2),
+        "cogs": money_round(cogs),
         "profit": profit,
         "note": body.note,
         "cashier_id": oid(user["_id"]),
@@ -2995,10 +3038,10 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             p = await db.products.find_one({"_id": ObjectId(it.product_id), "deleted": {"$ne": True}})
             if not p:
                 raise HTTPException(status_code=400, detail="Product not found in cart")
-            line_total = round(float(it.quantity) * float(it.unit_price), 2)
+            line_total = money_round(float(it.quantity) * float(it.unit_price))
             product_qty = old_qty.get(it.product_id, 0.0)
             unit_cost = old_cost_by_product.get(it.product_id, 0.0) / product_qty if product_qty > 0 else 0.0
-            line_cogs = round(float(it.quantity) * unit_cost, 2)
+            line_cogs = money_round(float(it.quantity) * unit_cost)
             subtotal += line_total
             items.append({
                 "product_id": it.product_id,
@@ -3016,7 +3059,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             })
             used_quantity_by_product[it.product_id] = used_quantity_by_product.get(it.product_id, 0.0) + float(it.quantity)
         discount = capped_discount(subtotal, body.discount)
-        total = round(max(0.0, subtotal - discount), 2)
+        total = money_round(max(0.0, subtotal - discount))
         credit = bool(body.credit and body.customer_id)
         prior_customer_balance = await _customer_balance_before_edit(sale, body.customer_id)
         _totals = edited_sale_totals(
@@ -3049,7 +3092,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 "items": items,
                 "customer_id": body.customer_id,
                 "customer_name": customer_name,
-                "subtotal": round(subtotal, 2),
+                "subtotal": money_round(subtotal),
                 "discount": discount,
                 "total": total,
                 "credit": credit,
@@ -3058,7 +3101,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 "previous_balance": previous_balance,
                 "combined_due": combined_due,
                 "cogs": old_cogs,
-                "profit": round(total - old_cogs, 2),
+                "profit": money_round(total - old_cogs),
                 "note": body.note,
                 "allow_negative_stock": bool(body.allow_negative_stock),
                 "transaction_date": transaction_date,
@@ -3117,7 +3160,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
         available = float(state["quantity"])
         if float(it.quantity) > available + 1e-9 and not body.allow_negative_stock:
             raise HTTPException(status_code=400, detail=f"Only {available:g} of {product['name']} in stock")
-        line_total = round(float(it.quantity) * float(it.unit_price), 2)
+        line_total = money_round(float(it.quantity) * float(it.unit_price))
         next_layers, line_cogs, cost_layers_used = _consume_cost_layers_with_breakdown(
             state["layers"],
             float(it.quantity),
@@ -3134,13 +3177,13 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             "quantity": it.quantity,
             "unit_price": it.unit_price,
             "purchase_price": unit_cost,
-            "line_cogs": round(line_cogs, 2),
+            "line_cogs": money_round(line_cogs),
             "cost_layers_used": cost_layers_used,
             "line_total": line_total,
         })
 
     discount = capped_discount(subtotal, body.discount)
-    total = round(max(0.0, subtotal - discount), 2)
+    total = money_round(max(0.0, subtotal - discount))
     credit = bool(body.credit and body.customer_id)
     prior_customer_balance = await _customer_balance_before_edit(sale, body.customer_id)
     _totals = edited_sale_totals(
@@ -3193,7 +3236,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             "items": items,
             "customer_id": body.customer_id,
             "customer_name": customer_name,
-            "subtotal": round(subtotal, 2),
+            "subtotal": money_round(subtotal),
             "discount": discount,
             "total": total,
             "credit": credit,
@@ -3201,8 +3244,8 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             "amount_due": amount_due,
             "previous_balance": previous_balance,
             "combined_due": combined_due,
-            "cogs": round(cogs, 2),
-            "profit": round(total - cogs, 2),
+            "cogs": money_round(cogs),
+            "profit": money_round(total - cogs),
             "note": body.note,
             "allow_negative_stock": bool(body.allow_negative_stock),
             "transaction_date": transaction_date,
@@ -3252,7 +3295,7 @@ async def get_purchase(purchase_id: str, _: Staff):
         for it in r.get("items", []):
             returned[it["product_id"]] = returned.get(it["product_id"], 0) + it["quantity"]
     result["returned_items"] = returned
-    result["returned_total"] = round(sum(r.get("refund_total", 0) for r in rets), 2)
+    result["returned_total"] = money_round(sum(r.get("refund_total", 0) for r in rets))
     return result
 
 
@@ -3264,10 +3307,10 @@ async def _ensure_purchase_paid_payment(purchase_doc: dict, body, user: dict) ->
     cash leaves, and a later Pay Supplier must not cut a second time for
     money already paid now.
     """
-    paid = round(float(getattr(body, "paid_amount", 0) or purchase_doc.get("paid_amount", 0) or 0), 2)
+    paid = money_round(float(getattr(body, "paid_amount", 0) or purchase_doc.get("paid_amount", 0) or 0))
     if paid <= 0:
         return
-    total = round(float(purchase_doc.get("total", 0) or 0), 2)
+    total = money_round(float(purchase_doc.get("total", 0) or 0))
     if paid > total + 0.004:
         raise HTTPException(status_code=400, detail=f"Paid amount cannot exceed purchase total Rs {total:.2f}")
     purchase_id = oid(purchase_doc["_id"])
@@ -3282,7 +3325,7 @@ async def _ensure_purchase_paid_payment(purchase_doc: dict, body, user: dict) ->
         # Replay with a corrected paid amount/date updates the one
         # linked payment instead of leaving the old cut in place.
         new_date = normalize_transaction_date(getattr(body, "transaction_date", None) or purchase_doc.get("transaction_date"), purchase_doc.get("created_at"))
-        if round(float(existing.get("amount", 0) or 0), 2) != paid or str(existing.get("transaction_date") or "")[:10] != str(new_date)[:10]:
+        if money_round(float(existing.get("amount", 0) or 0)) != paid or str(existing.get("transaction_date") or "")[:10] != str(new_date)[:10]:
             await db.payments.update_one({"_id": existing["_id"]}, {"$set": {"amount": paid, "transaction_date": new_date}})
         return
     supplier_id = purchase_doc.get("supplier_id")
@@ -3356,7 +3399,7 @@ async def create_purchase(body: PurchaseIn, user: Staff):
                 raise HTTPException(status_code=400, detail=f"Expiry date is required for {p['name']} (YYYY-MM-DD), or mark it as non-expiring")
         elif it.non_expiring and expiry:
             raise HTTPException(status_code=400, detail=f"Non-expiring item {p['name']} must not have an expiry date")
-        line_total = round(it.quantity * it.unit_cost, 2)
+        line_total = money_round(it.quantity * it.unit_cost)
         total += line_total
         items.append({
             "product_id": it.product_id,
@@ -3369,8 +3412,8 @@ async def create_purchase(body: PurchaseIn, user: Staff):
             "non_expiring": bool(it.non_expiring),
         })
 
-    if round(float(body.paid_amount or 0), 2) > round(total, 2) + 0.004:
-        raise HTTPException(status_code=400, detail=f"Paid amount cannot exceed purchase total Rs {round(total, 2):.2f}")
+    if money_round(float(body.paid_amount or 0)) > money_round(total) + 0.004:
+        raise HTTPException(status_code=400, detail=f"Paid amount cannot exceed purchase total Rs {money_round(total):.2f}")
     await _enforce_opening_budget_cap(total)
 
     supplier_name = "—"
@@ -3386,8 +3429,8 @@ async def create_purchase(body: PurchaseIn, user: Staff):
         "items": items,
         "supplier_id": body.supplier_id,
         "supplier_name": supplier_name,
-        "total": round(total, 2),
-        "paid_amount": round(float(body.paid_amount or 0), 2),
+        "total": money_round(total),
+        "paid_amount": money_round(float(body.paid_amount or 0)),
         "note": body.note,
         "user_name": user.get("name", user["email"]),
         "client_id": body.client_id,
@@ -3530,7 +3573,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
                 raise HTTPException(status_code=400, detail=f"Expiry date is required for {p['name']} (YYYY-MM-DD), or mark it as non-expiring")
         elif it.non_expiring and expiry:
             raise HTTPException(status_code=400, detail=f"Non-expiring item {p['name']} must not have an expiry date")
-        line_total = round(it.quantity * it.unit_cost, 2)
+        line_total = money_round(it.quantity * it.unit_cost)
         total += line_total
         items.append({
             "product_id": it.product_id,
@@ -3551,7 +3594,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
         paid_total = _linked_payments_total(linked_payments)
         if str(body.supplier_id or "") != str(purchase.get("supplier_id") or ""):
             raise HTTPException(status_code=400, detail=f"Cannot change the supplier on a purchase with linked payments (Rs {paid_total:.2f} paid). Delete/reverse those payments first.")
-        if paid_total > round(total, 2) + 0.004:
+        if paid_total > money_round(total) + 0.004:
             raise HTTPException(status_code=400, detail=f"Purchase total cannot be reduced below the Rs {paid_total:.2f} already paid on this bill. Delete/reverse the payment first.")
 
     supplier = await db.parties.find_one({"_id": ObjectId(body.supplier_id), "deleted": {"$ne": True}})
@@ -3569,7 +3612,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
                 "items": items,
                 "supplier_id": body.supplier_id,
                 "supplier_name": supplier_name,
-                "total": round(total, 2),
+                "total": money_round(total),
                 "note": body.note,
                 "transaction_date": transaction_date,
                 "edited_at": now_iso(),
@@ -3598,7 +3641,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
             continue
         layers = await _ensure_cost_layers(prod)
         layers = _remove_purchase_lot(layers, old_qty, purchase_id)
-        next_qty = max(0.0, float(prod.get("quantity", 0) or 0) - old_qty)
+        next_qty = float(prod.get("quantity", 0) or 0) - old_qty
         layers = await _ensure_cost_layers({**prod, "quantity": next_qty, "cost_layers": layers})
         await db.products.update_one(
             {"_id": ObjectId(product_id)},
@@ -3611,7 +3654,7 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
             "items": items,
             "supplier_id": body.supplier_id,
             "supplier_name": supplier_name,
-            "total": round(total, 2),
+            "total": money_round(total),
             "note": body.note,
             "transaction_date": transaction_date,
             "edited_at": now_iso(),
@@ -3644,12 +3687,16 @@ def expense_public(d: dict) -> dict:
         "title": d.get("title"),
         "category": d.get("category", "Other"),
         "bucket": d.get("bucket", "operating"),
-        "amount": d.get("amount", 0),
+        "amount": money_round(float(d.get("amount", 0) or 0)),
         "note": d.get("note", ""),
         "user_name": d.get("user_name", ""),
         "client_id": d.get("client_id"),
         "created_at": d.get("created_at"),
-        "transaction_date": str(d.get("transaction_date") or d.get("created_at") or "")[:10],
+        "transaction_date": (
+            _row_business_day(d, -300, "transaction_date").isoformat()
+            if _row_business_day(d, -300, "transaction_date") else ""
+        ),
+        "deleted": d.get("deleted") is True,
     }
 
 
@@ -3658,7 +3705,16 @@ async def list_expenses(_: Staff, bucket: Optional[ExpenseBucket] = None):
     q: dict = {"deleted": {"$ne": True}}
     if bucket:
         q["bucket"] = bucket.value
-    docs = await db.expenses.find(q).sort("created_at", -1).to_list(None)
+    docs = dedupe_rows(await db.expenses.find(q).to_list(None))
+    docs.sort(
+        key=lambda d: (
+            _row_business_day(d, -300, "transaction_date").isoformat()
+            if _row_business_day(d, -300, "transaction_date") else "",
+            str(d.get("created_at") or ""),
+            str(d.get("_id") or ""),
+        ),
+        reverse=True,
+    )
     return [expense_public(d) for d in docs]
 
 
@@ -3670,6 +3726,7 @@ async def create_expense(body: ExpenseIn, user: Staff):
             return expense_public(existing_expense)
     doc = body.model_dump()
     doc["bucket"] = body.bucket.value
+    doc["amount"] = money_round(body.amount)
     created_at = now_iso()
     doc["transaction_date"] = normalize_transaction_date(body.transaction_date, created_at)
     doc.update({"deleted": False, "user_name": user.get("name", user["email"]), "created_at": created_at})
@@ -3689,7 +3746,7 @@ async def edit_expense(expense_id: str, body: ExpenseIn, _: AdminOnly):
     if not ObjectId.is_valid(expense_id): raise HTTPException(status_code=404, detail="Expense not found")
     existing = await db.expenses.find_one({"_id": ObjectId(expense_id), "deleted": {"$ne": True}})
     if not existing: raise HTTPException(status_code=404, detail="Expense not found")
-    update = body.model_dump(); update["bucket"] = body.bucket.value
+    update = body.model_dump(); update["bucket"] = body.bucket.value; update["amount"] = money_round(body.amount)
     if not update.get("client_id"):
         update.pop("client_id", None)  # an edit must not erase the idempotency id
     update["transaction_date"] = normalize_transaction_date(body.transaction_date, existing.get("transaction_date") or existing.get("created_at"))
@@ -3764,7 +3821,7 @@ async def create_return(body: ReturnIn, user: Staff):
             name = sale_lines_by_product[product_id][0].get("name", "Item")
             raise HTTPException(status_code=400, detail=f"Only {remaining} of {name} can be returned")
 
-    prior_refund_total = round(sum(float(r.get("refund_total", 0) or 0) for r in prev), 2)
+    prior_refund_total = money_round(sum(float(r.get("refund_total", 0) or 0) for r in prev))
     completes_bill = all(
         abs((already.get(pid, 0.0) + requested.get(pid, 0.0)) - qty) <= 1e-9
         for pid, qty in sold_qty.items()
@@ -3799,10 +3856,10 @@ async def create_return(body: ReturnIn, user: Staff):
             segment_qty = float(segment["quantity"])
             return_layers = _cost_layer_slice(original_layers, segment_offset, segment_qty)
             segment_offset += segment_qty
-            line_cogs = round(sum(
+            line_cogs = money_round(sum(
                 float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
                 for layer in return_layers
-            ), 2)
+            ))
             gross_total += float(segment["gross_line_total"])
             refund_cogs += line_cogs
             pending_items.append({
@@ -3827,7 +3884,7 @@ async def create_return(body: ReturnIn, user: Staff):
         for line in sale.get("items", [])
     )
     refund_total = discounted_return_refund(
-        gross_refund=round(gross_total, 2),
+        gross_refund=money_round(gross_total),
         subtotal=bill_subtotal,
         total=float(sale.get("total", 0) or 0),
         prior_refund_total=prior_refund_total,
@@ -3844,9 +3901,9 @@ async def create_return(body: ReturnIn, user: Staff):
         "customer_id": sale.get("customer_id"),
         "customer_name": sale.get("customer_name", "Walk-in"),
         "items": items,
-        "refund_total": round(refund_total, 2),
-        "refund_cogs": round(refund_cogs, 2),
-        "refund_profit": round(refund_total - refund_cogs, 2),
+        "refund_total": money_round(refund_total),
+        "refund_cogs": money_round(refund_cogs),
+        "refund_profit": money_round(refund_total - refund_cogs),
         "reason": body.reason,
         "user_name": user.get("name", user["email"]),
         "client_id": body.client_id,
@@ -4003,7 +4060,7 @@ async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
         "supplier_id": purchase.get("supplier_id"),
         "supplier_name": purchase.get("supplier_name", "—"),
         "items": items,
-        "refund_total": round(refund_total, 2),
+        "refund_total": money_round(refund_total),
         "reason": body.reason,
         "user_name": user.get("name", user["email"]),
         "client_id": body.client_id,
@@ -4134,10 +4191,10 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
             segment_qty = float(segment["quantity"])
             return_layers = _cost_layer_slice(original_layers, segment_offset, segment_qty)
             segment_offset += segment_qty
-            line_cogs = round(sum(
+            line_cogs = money_round(sum(
                 float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
                 for layer in return_layers
-            ), 2)
+            ))
             gross_total += float(segment["gross_line_total"])
             refund_cogs += line_cogs
             for lot in return_layers:
@@ -4167,9 +4224,9 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
 
     # Net of bill discount, same rule as create_return. Other returns on
     # this bill count as prior refunds; this edit replaces its own.
-    prior_refund_total = round(sum(float(r.get("refund_total", 0) or 0) for r in prev), 2)
+    prior_refund_total = money_round(sum(float(r.get("refund_total", 0) or 0) for r in prev))
     completes_bill = all(
-        abs((already.get(pid, 0.0) + returned_in_this_edit.get(pid, 0.0)) - qty) <= 1e-9
+        abs((already_all.get(pid, 0.0) + returned_in_this_edit.get(pid, 0.0)) - qty) <= 1e-9
         for pid, qty in sold_qty.items()
     )
     bill_subtotal = float(sale.get("subtotal", 0) or 0) or sum(
@@ -4177,7 +4234,7 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
         for line in sale.get("items", [])
     )
     refund_total = discounted_return_refund(
-        gross_refund=round(gross_total, 2),
+        gross_refund=money_round(gross_total),
         subtotal=bill_subtotal,
         total=float(sale.get("total", 0) or 0),
         prior_refund_total=prior_refund_total,
@@ -4190,9 +4247,9 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
         {"_id": ObjectId(return_id)},
         {"$set": {
             "items": items,
-            "refund_total": round(refund_total, 2),
-            "refund_cogs": round(refund_cogs, 2),
-            "refund_profit": round(refund_total - refund_cogs, 2),
+            "refund_total": money_round(refund_total),
+            "refund_cogs": money_round(refund_cogs),
+            "refund_profit": money_round(refund_total - refund_cogs),
             "reason": body.reason,
             "edited_at": now_iso(),
         }},
@@ -4410,7 +4467,7 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
         {"_id": ObjectId(return_id)},
         {"$set": {
             "items": items,
-            "refund_total": round(total, 2),
+            "refund_total": money_round(total),
             "reason": body.reason,
             "edited_at": now_iso(),
         }},
@@ -4514,7 +4571,11 @@ async def report_inventory_usage(
     returned units. The calculation stays server-side so the mobile Stock screen
     does not load the entire sales history just to render usage analytics.
     """
-    start = range_start(range, tz_offset_minutes)
+    _validate_report_range(range)
+    try:
+        start = range_start(range, tz_offset_minutes)
+    except (ValueError, IndexError):
+        raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD.")
     end = None
     try:
         if range.startswith("date:"):
@@ -4537,18 +4598,14 @@ async def report_inventory_usage(
         raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD.")
     if end is None:
         end = range_end(range, tz_offset_minutes)
-    time_q: dict = {}
-    if start or end:
-        time_q["created_at"] = {}
-        if start: time_q["created_at"]["$gte"] = start.isoformat()
-        if end: time_q["created_at"]["$lt"] = end.isoformat()
-    sales = await db.sales.find({
-        "deleted": {"$ne": True},
-        **transaction_date_query(start, end, tz_offset_minutes),
-    }).to_list(None)
-    returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    products = await db.products.find({"deleted": {"$ne": True}}).to_list(None)
-    all_lost_adjustments = await db.inventory_adjustments.find({"adjustment_type": {"$in": ["lost_product", "profit_product"]}, "deleted": {"$ne": True}}).to_list(None)
+    # Dedupe globally before period classification; invalid business dates
+    # fall back to created_at instead of sorting into the wrong month.
+    all_sales = dedupe_rows(await db.sales.find({"deleted": {"$ne": True}}).to_list(None))
+    all_returns = dedupe_rows(await db.returns.find({"deleted": {"$ne": True}}).to_list(None))
+    sales = [r for r in all_sales if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    returns = [r for r in all_returns if _row_in_period(r, start, end, tz_offset_minutes, "created_at")]
+    products = dedupe_rows(await db.products.find({"deleted": {"$ne": True}}).to_list(None))
+    all_lost_adjustments = dedupe_adjustments(await db.inventory_adjustments.find({"adjustment_type": {"$in": ["lost_product", "profit_product"]}, "deleted": {"$ne": True}}).to_list(None))
 
     usage: dict[str, dict[str, Any]] = {}
     for product in products:
@@ -4577,7 +4634,7 @@ async def report_inventory_usage(
 
     rows = []
     for row in usage.values():
-        row["quantity"] = max(0, int(row["quantity"]))
+        row["quantity"] = max(0.0, round(float(row["quantity"]), 8))
         rows.append(row)
     active = [row for row in rows if row["quantity"] > 0]
     average = (sum(row["quantity"] for row in active) / len(active)) if active else 0
@@ -4645,50 +4702,31 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD or YYYY-MM.")
     if end is None:
         end = range_end(range, tz_offset_minutes)
-    time_q: dict = {}
-    if start or end:
-        time_q["created_at"] = {}
-        if start:
-            time_q["created_at"]["$gte"] = start.isoformat()
-        if end:
-            time_q["created_at"]["$lt"] = end.isoformat()
-
-    # Returns/payments are dated when the cash movement happens. They must
-    # therefore be filtered independently from the original sale/purchase;
-    # otherwise a return made today against an older invoice disappears from
-    # today's cash report.
-    # Sales are grouped by the editable business date, not the immutable
-    # timestamp recording when the invoice was originally entered.
-    sales = await db.sales.find({
-        "deleted": {"$ne": True},
-        **transaction_date_query(start, end, tz_offset_minutes),
-    }).to_list(None)
+    # Fetch each collection once and dedupe globally BEFORE period/carry
+    # classification. Deduping inside each bucket let one replayed sale,
+    # return, expense or adjustment count in opening carry and again in
+    # the selected period (duplicate Dec/Jan sale closing Rs180,100 instead
+    # of Rs179,100). Deterministic earliest copy wins, matching offline;
+    # adjustments use newest edited copy on both sides.
     all_sales = dedupe_rows(await db.sales.find({"deleted": {"$ne": True}}).to_list(None))
-    # Expenses are allocated to the month/day selected by the user.
-    # Legacy expenses without transaction_date continue using created_at.
-    expenses = await db.expenses.find({
-        "deleted": {"$ne": True},
-        **transaction_date_query(start, end, tz_offset_minutes),
-    }).to_list(None)
-    purchases = await db.purchases.find({
-        "deleted": {"$ne": True},
-        **transaction_date_query(start, end, tz_offset_minutes),
-    }).to_list(None)
-    # DB string comparison cannot reject invalid business dates
-    # ("2026-13-01" sorts inside December); re-check with the tolerant
-    # matcher, which falls back to created_at like the offline report.
-    if start is not None or end is not None:
-        sales = [r for r in sales if _transaction_date_matches(r, start, end, tz_offset_minutes)]
-        expenses = [r for r in expenses if _transaction_date_matches(r, start, end, tz_offset_minutes)]
-        purchases = [r for r in purchases if _transaction_date_matches(r, start, end, tz_offset_minutes)]
-    returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    purchase_returns = await db.purchase_returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    products = await db.products.find({"deleted": {"$ne": True}}).to_list(None)
+    all_expenses = dedupe_rows(await db.expenses.find({"deleted": {"$ne": True}}).to_list(None))
+    all_purchases = dedupe_rows(await db.purchases.find({"deleted": {"$ne": True}}).to_list(None))
+    all_returns = dedupe_rows(await db.returns.find({"deleted": {"$ne": True}}).to_list(None))
+    all_purchase_returns = dedupe_rows(await db.purchase_returns.find({"deleted": {"$ne": True}}).to_list(None))
+    all_payments = dedupe_payments(await db.payments.find({"deleted": {"$ne": True}}).to_list(None))
+    products = dedupe_rows(await db.products.find({"deleted": {"$ne": True}}).to_list(None))
     # Every adjustment type: finance effect comes only from the explicit
-    # accounting_target (finance_math), matching the offline report. Loading
-    # only lost/profit types silently dropped a generic adjustment routed
-    # to Remaining Balance online while offline counted it.
-    all_adjustments = await db.inventory_adjustments.find({"deleted": {"$ne": True}}).to_list(None)
+    # accounting_target (finance_math), matching the offline report.
+    all_adjustments = dedupe_adjustments(await db.inventory_adjustments.find({"deleted": {"$ne": True}}).to_list(None))
+
+    # Sales/purchases/expenses/payments use business date; returns use
+    # created_at. Invalid business dates fall back to created_at.
+    sales = [r for r in all_sales if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    expenses = [r for r in all_expenses if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    purchases = [r for r in all_purchases if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    returns = [r for r in all_returns if _row_in_period(r, start, end, tz_offset_minutes, "created_at")]
+    purchase_returns = [r for r in all_purchase_returns if _row_in_period(r, start, end, tz_offset_minutes, "created_at")]
+    payments = [r for r in all_payments if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
 
     # Gross Revenue is before invoice discounts (subtotal); Revenue is the
     # actual billed sale total after invoice discounts and before returns.
@@ -4697,7 +4735,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             return float(value or 0)
         except (TypeError, ValueError):
             return 0.0
-    gross_revenue = money_round(sum(_num(s.get("subtotal", s.get("total", 0))) for s in sales))
+    gross_revenue = money_round(sum(_num(s.get("subtotal", _num(s.get("total", 0)) + max(0.0, _num(s.get("discount", 0))))) for s in sales))
     sales_revenue = money_round(sum(_num(s.get("total", 0)) for s in sales))
     returns_total = money_round(sum(_num(r.get("refund_total", 0)) for r in returns))
     returns_cogs = money_round(sum(_num(r.get("refund_cogs", 0)) for r in returns))
@@ -4723,29 +4761,6 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     cogs_total = money_round(cogs_goods + cogs_expenses)
     total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
-    all_payments = await db.payments.find({"deleted": {"$ne": True}}).to_list(None)
-    # Payments cut Remaining Balance in their business-date period
-    # (transaction_date, legacy fallback created_at), so a backdated or
-    # offline-synced supplier payment does not move period on sync.
-    # Dedupe by client_id BEFORE period filtering, in deterministic
-    # order: deduping inside each period let the same payment cut two
-    # months while All-Time cut once (months summed to double).
-    all_payments = dedupe_payments(sorted(
-        all_payments,
-        key=lambda r: (str(r.get("created_at") or ""), str(r.get("_id") or "")),
-    ))
-    payments = []
-    for p in all_payments:
-        entry = local_business_date(p.get("transaction_date"), p.get("created_at"), tz_offset_minutes)
-        if start is None and end is None:
-            payments.append(p)
-        elif entry is not None:
-            # start/end are UTC instants; compare via local date bounds
-            from datetime import timedelta as _td
-            local_start = (start - _td(minutes=tz_offset_minutes)).date() if start else None
-            local_end = (end - _td(minutes=tz_offset_minutes)).date() if end else None
-            if (local_start is None or entry >= local_start) and (local_end is None or entry < local_end):
-                payments.append(p)
     supplier_payments = money_round(sum(_num(p.get("amount", 0)) for p in payments if is_supplier_payment(p)))
     customer_receipts = money_round(sum(_num(p.get("amount", 0)) for p in payments if p.get("kind") == "receive"))
     supplier_refunds = money_round(sum(_num(p.get("amount", 0)) for p in payments if is_supplier_refund(p)))
@@ -4826,9 +4841,9 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
     # Partner allocations dated in the selected period cut that period's
     # Gross/Net Profit (user, 2026-12-19); all-time includes every active
     # allocation. Dateless rows belong to all-time only, like adjustments.
-    all_partner_transactions = await db.partner_transactions.find(
+    all_partner_transactions = dedupe_rows(await db.partner_transactions.find(
         {"kind": "profit_allocation", "deleted": {"$ne": True}}
-    ).to_list(None)
+    ).to_list(None))
     def _allocation_in_period(row: dict) -> bool:
         entry = local_business_date(row.get("transaction_date"), row.get("created_at"), tz_offset_minutes)
         if entry is None:
@@ -4972,8 +4987,6 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         return d is None or d < opening_period_start
     rb_opening_carry = 0.0
     if opening_period_start is not None:
-        all_returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
-        all_expenses = await db.expenses.find({"deleted": {"$ne": True}}).to_list(None)
         opening_before = _opening_movement["carry_before"]
         carry_totals = calculate_finance_totals(
             sales=[r for r in all_sales if _before(r, "transaction_date")],
@@ -5074,6 +5087,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         return on_hand * max(0.0, unit_cost)
 
     inventory_value = money_round(sum(_inventory_value(p) for p in products))
+    zero_cost = zero_cost_audit(sales, products)
     return {
         "range": range,
         "revenue": revenue,
@@ -5132,6 +5146,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "purchase_gross": purchase_total,
         "purchase_returns_total": purchase_returns_total,
         "inventory_value": inventory_value,
+        **zero_cost,
         "product_count": len(products),
         "low_stock": low_stock,
     }
@@ -5139,61 +5154,62 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
 
 @api.get("/reports/customers")
 async def report_customers(_: Staff, range: str = "all", tz_offset_minutes: int = Query(0, ge=-840, le=840)):
-    start = range_start(range, tz_offset_minutes)
-    end = range_end(range, tz_offset_minutes)
-    time_q: dict = {}
-    if start or end:
-        time_q["created_at"] = {}
-        if start: time_q["created_at"]["$gte"] = start.isoformat()
-        if end: time_q["created_at"]["$lt"] = end.isoformat()
-    sales = await db.sales.find({
-        "deleted": {"$ne": True},
-        **transaction_date_query(start, end, tz_offset_minutes),
-    }).to_list(None)
-    returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
+    _validate_report_range(range)
+    try:
+        start = range_start(range, tz_offset_minutes)
+        end = range_end(range, tz_offset_minutes)
+    except (ValueError, IndexError):
+        raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD or YYYY-MM.")
+    # Dedupe globally before period classification. A return-only customer
+    # in the period still appears (sale Nov Rs1,000, return Dec Rs300:
+    # December row total -Rs300, matching December report revenue).
+    all_sales = dedupe_rows(await db.sales.find({"deleted": {"$ne": True}}).to_list(None))
+    all_returns = dedupe_rows(await db.returns.find({"deleted": {"$ne": True}}).to_list(None))
+    sales = [r for r in all_sales if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    returns = [r for r in all_returns if _row_in_period(r, start, end, tz_offset_minutes, "created_at")]
     agg: dict = {}
-    for s in sales:
-        key = s.get("customer_id") or "walkin"
-        name = s.get("customer_name", "Walk-in")
-        row = agg.setdefault(key, {"customer_id": s.get("customer_id"), "name": name,
+    for sale in sales:
+        key = sale.get("customer_id") or "walkin"
+        row = agg.setdefault(key, {"customer_id": sale.get("customer_id"),
+                                   "name": sale.get("customer_name") or "Walk-in",
                                    "orders": 0, "total": 0.0, "units": 0.0})
         row["orders"] += 1
-        row["total"] += s.get("total", 0)
-        row["units"] += sum(i.get("quantity", 0) for i in s.get("items", []))
-    for r in returns:
-        key = r.get("customer_id") or "walkin"
-        row = agg.get(key)
-        if row:
-            row["total"] -= r.get("refund_total", 0)
-            row["units"] -= sum(i.get("quantity", 0) for i in r.get("items", []))
+        row["total"] += float(sale.get("total", 0) or 0)
+        row["units"] += sum(float(i.get("quantity", 0) or 0) for i in sale.get("items", []) or [])
+    for ret in returns:
+        key = ret.get("customer_id") or "walkin"
+        row = agg.setdefault(key, {"customer_id": ret.get("customer_id"),
+                                   "name": ret.get("customer_name") or "Walk-in",
+                                   "orders": 0, "total": 0.0, "units": 0.0})
+        row["total"] -= float(ret.get("refund_total", 0) or 0)
+        row["units"] -= sum(float(i.get("quantity", 0) or 0) for i in ret.get("items", []) or [])
     rows = sorted(agg.values(), key=lambda r: r["total"], reverse=True)
-    for r in rows:
-        r["total"] = money_round(r["total"])
+    for row in rows:
+        row["total"] = money_round(row["total"])
+        row["units"] = round(float(row["units"]), 8)
     return rows
 
 
 @api.get("/reports/day-close")
 async def report_day_close(user: AnyUser, range: str = "today", tz_offset_minutes: int = Query(0, ge=-840, le=840)):
-    start = range_start(range, tz_offset_minutes)
-    end = range_end(range, tz_offset_minutes)
-    sales = await db.sales.find({
-        "deleted": {"$ne": True},
-        **transaction_date_query(start, end, tz_offset_minutes),
-    }).to_list(None)
-    time_q: dict = {}
-    if start or end:
-        time_q["created_at"] = {}
-        if start:
-            time_q["created_at"]["$gte"] = start.isoformat()
-        if end:
-            time_q["created_at"]["$lt"] = end.isoformat()
-    payments = await db.payments.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
-    returns = await db.returns.find({**time_q, "deleted": {"$ne": True}}).to_list(None)
+    _validate_report_range(range)
+    try:
+        start = range_start(range, tz_offset_minutes)
+        end = range_end(range, tz_offset_minutes)
+    except (ValueError, IndexError):
+        raise HTTPException(status_code=400, detail="Invalid date range. Use YYYY-MM-DD or YYYY-MM.")
+    # Dedupe globally before classification. Payments use business date
+    # (a receipt dated yesterday but entered today belongs yesterday, as in
+    # Remaining Balance); sales use business date, returns created_at.
+    all_sales = dedupe_rows(await db.sales.find({"deleted": {"$ne": True}}).to_list(None))
+    all_payments = dedupe_rows(await db.payments.find({"deleted": {"$ne": True}}).to_list(None))
+    all_returns = dedupe_rows(await db.returns.find({"deleted": {"$ne": True}}).to_list(None))
+    sales = [r for r in all_sales if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    payments = [r for r in all_payments if _row_in_period(r, start, end, tz_offset_minutes, "transaction_date")]
+    returns = [r for r in all_returns if _row_in_period(r, start, end, tz_offset_minutes, "created_at")]
 
     def summarize(sale_rows, payment_rows, return_rows):
         gross = money_round(sum(float(s.get("total", 0) or 0) for s in sale_rows))
-        # Effective discount given: subtotal - total (stored discount above
-        # subtotal floors total at 0; excess is not discount given).
         discount = money_round(sum(
             max(0.0, float(s.get("subtotal", float(s.get("total", 0) or 0) + float(s.get("discount", 0) or 0)) or 0)
                 - float(s.get("total", 0) or 0))
@@ -5204,46 +5220,52 @@ async def report_day_close(user: AnyUser, range: str = "today", tz_offset_minute
         )
         # Net collected = cash actually collected: cash sales (amount due
         # after stored credit applied; credit sales excluded) + customer
-        # receipts - customer refunds. Adjustments are non-cash.
+        # receipts - customer refunds. Adjustments are non-cash. A sale
+        # return leaves the till only when recorded as a customer refund.
         cash_sales = money_round(sum(
             max(0.0, float(s.get("amount_due", float(s.get("total", 0) or 0) - float(s.get("credit_applied", 0) or 0)) or 0))
             for s in sale_rows if not s.get("credit")))
         receipts = money_round(sum(float(p.get("amount", 0) or 0) for p in payment_rows if p.get("kind") == "receive"))
         refunds = money_round(sum(float(p.get("amount", 0) or 0) for p in payment_rows if p.get("kind") == "customer_refund"))
         return {
-            "transactions": len(sale_rows), "units": units, "gross_sales": gross,
+            "transactions": len(sale_rows), "units": round(float(units), 8), "gross_sales": gross,
             "discount": discount, "cash_sales": cash_sales, "receipts": receipts,
             "refunds": refunds, "net_collected": money_round(cash_sales + receipts - refunds),
         }
 
+    my_id = oid(user["_id"])
     my_name = user.get("name", user["email"])
-    mine = [s for s in sales if s.get("cashier_id") == oid(user["_id"])]
+    def _mine(row, id_keys):
+        row_id = next((str(row.get(k)) for k in id_keys if row.get(k)), "")
+        if row_id:
+            return row_id == my_id
+        return str(row.get("user_name") or row.get("cashier_name") or "") == my_name
     me = {"user_name": my_name, "range": range, **summarize(
-        mine,
-        [p for p in payments if p.get("user_name") == my_name],
-        [r for r in returns if r.get("user_name") == my_name],
+        [s for s in sales if _mine(s, ("cashier_id", "user_id"))],
+        [p for p in payments if _mine(p, ("user_id",))],
+        [r for r in returns if _mine(r, ("user_id",))],
     )}
 
     by_user = None
     if user["role"] in ("admin", "partner"):
+        # Group by stable user id when present; name is only the legacy
+        # fallback, so two cashiers sharing a name never double-count.
         groups: dict = {}
-        for s in sales:
-            key = s.get("cashier_id") or "?"
-            groups.setdefault(key, {"user_name": s.get("cashier_name", "Unknown"), "rows": []})
-            groups[key]["rows"].append(s)
-        for p in payments:
-            if p.get("kind") not in ("receive", "customer_refund"):
-                continue
-            if not any(g["user_name"] == p.get("user_name") for g in groups.values()):
-                groups.setdefault("name:" + str(p.get("user_name") or "Unknown"),
-                                  {"user_name": p.get("user_name") or "Unknown", "rows": []})
+        def _group(row, id_keys, name_keys):
+            row_id = next((str(row.get(k)) for k in id_keys if row.get(k)), "")
+            name = next((str(row.get(k)) for k in name_keys if row.get(k)), "Unknown")
+            key = f"id:{row_id}" if row_id else f"name:{name}"
+            return groups.setdefault(key, {"user_name": name, "sales": [], "payments": [], "returns": []})
+        for sale in sales:
+            _group(sale, ("cashier_id", "user_id"), ("cashier_name", "user_name"))["sales"].append(sale)
+        for payment in payments:
+            if payment.get("kind") in ("receive", "customer_refund"):
+                _group(payment, ("user_id",), ("user_name",))["payments"].append(payment)
+        for ret in returns:
+            _group(ret, ("user_id",), ("user_name",))["returns"].append(ret)
         by_user = [
-            {"user_name": g["user_name"], **summarize(
-                g["rows"],
-                [p for p in payments if p.get("user_name") == g["user_name"]],
-                [r for r in returns if r.get("user_name") == g["user_name"]],
-            )}
-            for g in sorted(groups.values(), key=lambda g: -sum(float(r.get("total", 0) or 0) for r in g["rows"]))
+            {"user_name": g["user_name"], **summarize(g["sales"], g["payments"], g["returns"])}
+            for g in sorted(groups.values(), key=lambda g: -sum(float(r.get("total", 0) or 0) for r in g["sales"]))
         ]
 
     return {"me": me, "by_user": by_user}
@@ -5362,7 +5384,7 @@ def _partner_public(row: dict, balance: float = 0.0) -> dict:
         "phone": row.get("phone", ""), "address": row.get("address", ""),
         "note": row.get("note", ""), "created_at": row.get("created_at"),
         "client_id": row.get("client_id"),
-        "balance": round(float(balance), 2),
+        "balance": money_round(float(balance)),
     }
 
 
@@ -5371,7 +5393,7 @@ def _partner_tx_public(row: dict) -> dict:
         "id": oid(row["_id"]), "partner_id": str(row.get("partner_id", "") or ""),
         "partner_name": row.get("partner_name", ""), "kind": row.get("kind", ""),
         "source": row.get("source", "other"),
-        "amount": round(float(row.get("amount", 0) or 0), 2),
+        "amount": money_round(float(row.get("amount", 0) or 0)),
         "transaction_date": str(row.get("transaction_date") or row.get("created_at") or "")[:10],
         "note": row.get("note", ""), "user_name": row.get("user_name", ""),
         "client_id": row.get("client_id"),
@@ -5380,11 +5402,11 @@ def _partner_tx_public(row: dict) -> dict:
 
 
 async def _gross_profit_lifetime() -> float:
-    sales = await db["sales"].find({"deleted": {"$ne": True}}).to_list(None)
-    returns = await db["returns"].find({"deleted": {"$ne": True}}).to_list(None)
-    sold_profit = sum(float(row.get("profit", 0) or 0) for row in sales)
-    returned_profit = sum(float(row.get("refund_profit", 0) or 0) for row in returns)
-    return round(sold_profit - returned_profit, 2)
+    sales = dedupe_rows(await db["sales"].find({"deleted": {"$ne": True}}).to_list(None))
+    returns = dedupe_rows(await db["returns"].find({"deleted": {"$ne": True}}).to_list(None))
+    sold_profit = sum(sale_profit(row) for row in sales)
+    returned_profit = sum(return_profit(row) for row in returns)
+    return money_round(sold_profit - returned_profit)
 
 
 async def _partner_totals(partner_id: Optional[str] = None) -> dict:
@@ -5397,13 +5419,13 @@ async def _partner_totals(partner_id: Optional[str] = None) -> dict:
             query["$or"] = [{"partner_id": partner_id}, {"partner_id": ObjectId(partner_id)}]
         else:
             query["partner_id"] = partner_id
-    rows = await db["partner_transactions"].find(query).to_list(None)
+    rows = dedupe_rows(await db["partner_transactions"].find(query).to_list(None))
     totals = {"cash_in": 0.0, "cash_out": 0.0, "profit_allocation": 0.0, "profit_payment": 0.0}
     for row in rows:
         kind = row.get("kind")
         if kind in totals:
             totals[kind] += float(row.get("amount", 0) or 0)
-    totals["balance"] = round(totals["cash_in"] + totals["profit_allocation"] - totals["cash_out"] - totals["profit_payment"], 2)
+    totals["balance"] = money_round(totals["cash_in"] + totals["profit_allocation"] - totals["cash_out"] - totals["profit_payment"])
     return totals
 
 
@@ -5428,7 +5450,7 @@ async def create_partner(body: PartnerIn, user: AdminOnly):
     doc.update({"deleted": False, "created_at": now_iso(), "created_by": user.get("name", user.get("email", ""))})
     result = await db["partners"].insert_one(doc)
     doc["_id"] = result.inserted_id
-    opening = round(float(body.opening_balance or 0), 2)
+    opening = money_round(float(body.opening_balance or 0))
     if opening:
         tx = {
             "partner_id": oid(doc["_id"]), "partner_name": doc["name"],
@@ -5521,7 +5543,7 @@ async def _check_partner_allocation_cap(body, exclude_transaction_id=None) -> No
         float(totals["net_profit_before_partner_allocation"])
         - allocated["gross"] - allocated["net"]
     )
-    if body.amount > available_net + 0.005:
+    if money_round(body.amount) > available_net + 0.005:
         raise HTTPException(
             status_code=400,
             detail=f"Allocation exceeds available net profit ({available_net:.2f}).",
@@ -5530,7 +5552,7 @@ async def _check_partner_allocation_cap(body, exclude_transaction_id=None) -> No
         available_gross = money_round(
             float(totals["gross_profit_before_partner_allocation"]) - allocated["gross"]
         )
-        if body.amount > available_gross + 0.005:
+        if money_round(body.amount) > available_gross + 0.005:
             raise HTTPException(
                 status_code=400,
                 detail=f"Allocation exceeds available gross profit ({available_gross:.2f}).",
@@ -5575,7 +5597,8 @@ async def list_partner_transactions(_: AdminOnly, partner_id: Optional[str] = No
             query["$or"] = [{"partner_id": partner_id}, {"partner_id": ObjectId(partner_id)}]
         else:
             query["partner_id"] = partner_id
-    rows = await db["partner_transactions"].find(query).sort([("transaction_date", -1), ("created_at", -1)]).to_list(None)
+    rows = dedupe_rows(await db["partner_transactions"].find(query).to_list(None))
+    rows.sort(key=lambda r: (str(r.get("transaction_date") or ""), str(r.get("created_at") or ""), str(r.get("_id") or "")), reverse=True)
     return [_partner_tx_public(row) for row in rows]
 
 
@@ -5593,13 +5616,14 @@ async def create_partner_transaction(body: PartnerTransactionIn, user: AdminOnly
     await _check_partner_allocation_cap(body)
     if body.kind == "profit_payment":
         partner_query = {"$or": [{"partner_id": body.partner_id}, {"partner_id": ObjectId(body.partner_id)}], "deleted": {"$ne": True}}
-        rows = await db["partner_transactions"].find(partner_query).to_list(None)
+        rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation")
         paid = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment")
-        if body.amount > allocated - paid + 0.005:
+        if money_round(body.amount) > allocated - paid + 0.005:
             raise HTTPException(status_code=400, detail=f"Payment exceeds unpaid allocated profit ({max(0, allocated-paid):.2f}).")
     created_at = now_iso()
     doc = body.model_dump()
+    doc["amount"] = money_round(body.amount)
     doc["source"] = _normalize_partner_tx_source(body.kind, body.source)
     doc["transaction_date"] = normalize_transaction_date(body.transaction_date, created_at)
     doc.update({
@@ -5628,23 +5652,24 @@ async def update_partner_transaction(transaction_id: str, body: PartnerTransacti
     await _check_partner_allocation_cap(body, exclude_transaction_id=transaction_id)
     if body.kind == "profit_payment":
         partner_query = {"$or": [{"partner_id": body.partner_id}, {"partner_id": ObjectId(body.partner_id)}], "deleted": {"$ne": True}}
-        rows = await db["partner_transactions"].find(partner_query).to_list(None)
+        rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation" and oid(row["_id"]) != transaction_id)
         paid_other = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment" and oid(row["_id"]) != transaction_id)
-        if body.amount > allocated - paid_other + 0.005:
+        if money_round(body.amount) > allocated - paid_other + 0.005:
             raise HTTPException(status_code=400, detail=f"Payment exceeds unpaid allocated profit ({max(0, allocated-paid_other):.2f}).")
     if existing.get("kind") == "profit_allocation" or body.kind == "profit_allocation":
         # Allocated Rs1,000 and Rs800 already paid out: editing the
         # allocation down to Rs500 left Rs300 paid against nothing.
         partner_query = {"$or": [{"partner_id": body.partner_id}, {"partner_id": ObjectId(body.partner_id)}], "deleted": {"$ne": True}}
-        rows = await db["partner_transactions"].find(partner_query).to_list(None)
+        rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated_after = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation" and oid(row["_id"]) != transaction_id)
         if body.kind == "profit_allocation":
-            allocated_after += float(body.amount)
+            allocated_after += money_round(body.amount)
         paid_total = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment" and oid(row["_id"]) != transaction_id)
         if allocated_after + 0.005 < paid_total:
             raise HTTPException(status_code=400, detail=f"Allocation cannot be reduced below the Rs {paid_total:.2f} already paid to this partner. Reverse the profit payment first.")
     update = body.model_dump()
+    update["amount"] = money_round(body.amount)
     update["source"] = _normalize_partner_tx_source(body.kind, body.source)
     if not update.get("client_id"):
         update.pop("client_id", None)
@@ -5669,7 +5694,7 @@ async def delete_partner_transaction(transaction_id: str, _: AdminOnly):
         if ObjectId.is_valid(partner_id):
             partner_query["$or"].append({"partner_id": ObjectId(partner_id)})
         partner_query["deleted"] = {"$ne": True}
-        rows = await db["partner_transactions"].find(partner_query).to_list(None)
+        rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated_after = sum(float(item.get("amount", 0) or 0) for item in rows if item.get("kind") == "profit_allocation" and oid(item["_id"]) != transaction_id)
         paid = sum(float(item.get("amount", 0) or 0) for item in rows if item.get("kind") == "profit_payment")
         # Deleting this allocation used to silently soft-delete the newest

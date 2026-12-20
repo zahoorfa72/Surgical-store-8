@@ -90,21 +90,21 @@ export default function ExpenseForm() {
             <BucketOption
               active={bucket === "operating"}
               title="Operating"
-              desc="Cut from net profit"
+              desc="Cut from Net Profit"
               onPress={() => setBucket("operating")}
               testID="bucket-operating"
             />
             <BucketOption
               active={bucket === "cogs"}
               title="Direct (COGS)"
-              desc="Cut from net profit"
+              desc="Cut from Remaining Balance"
               onPress={() => setBucket("cogs")}
               testID="bucket-cogs"
             />
             <BucketOption
               active={bucket === "personal"}
               title="Personal exp"
-              desc="Cut from gross profit"
+              desc="Cut from Net Profit"
               onPress={() => setBucket("personal")}
               testID="bucket-personal"
             />

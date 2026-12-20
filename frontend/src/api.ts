@@ -10,7 +10,7 @@ import NetInfo from "@react-native-community/netinfo";
 import { Platform } from "react-native";
 
 import { storage } from "@/src/utils/storage";
-import { partnerAllocationTotals } from "@/src/utils/report-math";
+import { activeUniqueRows, cappedDiscount, expenseBucket, partnerAllocationTotals, returnProfit, roundMoneyHalfUp, saleProfit, uniqueAdjustmentRows } from "@/src/utils/report-math";
 import { queryClient } from "@/src/query-client";
 import { addToTrash, removeTrashEntry } from "@/src/trash";
 import { todayIsoDate } from "@/src/format";
@@ -228,15 +228,17 @@ function ensureCostLayers(product: any): any[] {
     layers.push({ quantity: qty - total, unit_cost: Number(product?.purchase_price ?? 0), purchase_id: null });
     return layers;
   }
+  // Layers exceed stock: missing consumption was oldest FIFO, keep the
+  // newest tail (stock 5, layers 5@60+5@100 -> 5@100, not cheap 5@60).
   const result: any[] = [];
   let remaining = qty;
-  for (const layer of layers) {
+  for (const layer of [...layers].reverse()) {
     if (remaining <= 1e-9) break;
     const take = Math.min(Number(layer.quantity ?? 0), remaining);
     if (take > 1e-9) result.push({ ...layer, quantity: take });
     remaining -= take;
   }
-  return result;
+  return result.reverse();
 }
 
 function appendCostLayer(layers: any[], quantity: number, unitCost: number, purchaseId: string | null = null, batchNumber = "", expiryDate: string | null = null, nonExpiring = false): any[] {
@@ -480,13 +482,13 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       to_party_id: destination.id,
       from_party_name: source.name,
       to_party_name: destination.name,
-      amount: Math.round(amount * 100) / 100,
-      balance_amount: Math.round(signedAmount * 100) / 100,
+      amount: roundMoneyHalfUp(amount),
+      balance_amount: roundMoneyHalfUp(signedAmount),
       balance_type: signedAmount > 0 ? "receivable" : "customer_credit",
       source_balance_before: sourceBefore,
-      source_balance_after: Math.round((sourceBefore - signedAmount) * 100) / 100,
+      source_balance_after: roundMoneyHalfUp((sourceBefore - signedAmount)),
       destination_balance_before: destinationBefore,
-      destination_balance_after: Math.round((destinationBefore + signedAmount) * 100) / 100,
+      destination_balance_after: roundMoneyHalfUp((destinationBefore + signedAmount)),
       note: String(body.note ?? ""),
       user_name: "",
       created_at: now(),
@@ -506,11 +508,17 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
     }
     const keys = [["expenses", "all"], ["expenses", "cogs"], ["expenses", "operating"], ["expenses", "personal"]];
     if (method === "POST") {
-      const rec = { id: tempId, client_id: body.client_id ?? null, title: body.title, category: body.category ?? "Other", bucket: body.bucket ?? "operating", amount: body.amount ?? 0, note: body.note ?? "", user_name: "", transaction_date: body.transaction_date || todayIsoDate(), created_at: now(), pending: true };
+      const rec = { id: tempId, client_id: body.client_id ?? null, title: body.title, category: body.category ?? "Other", bucket: body.bucket ?? "operating", amount: roundMoneyHalfUp(Number(body.amount ?? 0)), note: body.note ?? "", user_name: "", transaction_date: body.transaction_date || todayIsoDate(), created_at: now(), pending: true };
       queryClient.setQueryData<any[]>(["expenses", "all"], (old) => [rec, ...(old ?? [])]);
       queryClient.setQueryData<any[]>(["expenses", rec.bucket], (old) => [rec, ...(old ?? [])]);
     } else if (method === "PUT" && id) {
-      keys.forEach((k) => queryClient.setQueryData<any[]>(k, (old) => (old ?? []).map((e) => e.id === id ? { ...e, ...body, pending: true } : e)));
+      const editBody = { ...body, amount: body.amount != null ? roundMoneyHalfUp(Number(body.amount)) : body.amount };
+      const all = (queryClient.getQueryData<any[]>(["expenses", "all"]) ?? [])
+        .map((e) => e.id === id ? { ...e, ...editBody, pending: true } : e);
+      queryClient.setQueryData<any[]>(["expenses", "all"], all);
+      for (const bucket of ["cogs", "operating", "personal"]) {
+        queryClient.setQueryData<any[]>(["expenses", bucket], all.filter((e) => e.bucket === bucket));
+      }
     } else if (method === "DELETE" && id) {
       keys.forEach((k) => queryClient.setQueryData<any[]>(k, (old) => (old ?? []).filter((e) => e.id !== id)));
     }
@@ -595,7 +603,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         }
       }
       const apply = (saleRow: any) => saleRow && saleRow.id === saleId
-        ? { ...saleRow, returned_items, returned_total: Math.round(returned_total * 100) / 100 }
+        ? { ...saleRow, returned_items, returned_total: roundMoneyHalfUp(returned_total) }
         : saleRow;
       queryClient.setQueryData<any>(["sale", saleId], apply);
       queryClient.setQueryData<any[]>(["sales"], (salesRows) => (salesRows ?? []).map((saleRow) => apply(saleRow)));
@@ -662,7 +670,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           purchase_price: take > 0 ? lineCogs / take : 0,
           cost_layers_used: costLayersUsed,
           line_cogs: lineCogs,
-          gross_line_total: Math.round(take * unitPrice * 100) / 100,
+          gross_line_total: roundMoneyHalfUp(take * unitPrice),
         });
         remainingQty -= take;
       }
@@ -685,18 +693,18 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
     const completesBill = !!sale && Object.entries(soldByProduct).every(
       ([pid, sold]) => Math.abs((alreadyAll[pid] ?? 0) + (usedInThisReturn[pid] ?? 0) - sold) <= 1e-9);
     const refund_total = completesBill
-      ? Math.round(Math.max(0, billTotal - priorRefundTotal) * 100) / 100
+      ? roundMoneyHalfUp(Math.max(0, billTotal - priorRefundTotal))
       : Math.round(Math.min(Math.max(0, billTotal - priorRefundTotal), gross_total * netRefundRatio) * 100) / 100;
     let allocatedNet = 0;
     const items = grossItems.map((item: any, index: number) => {
       const line_total = index === grossItems.length - 1
-        ? Math.round((refund_total - allocatedNet) * 100) / 100
+        ? roundMoneyHalfUp((refund_total - allocatedNet))
         : Math.round((gross_total > 0 ? refund_total * Number(item.gross_line_total ?? 0) / gross_total : 0) * 100) / 100;
       allocatedNet += line_total;
       return { ...item, line_total };
     });
     const refund_cogs = Math.round(items.reduce((sum: number, it: any) => sum + Number(it.line_cogs ?? 0), 0) * 100) / 100;
-    const refund_profit = Math.round((refund_total - refund_cogs) * 100) / 100;
+    const refund_profit = roundMoneyHalfUp((refund_total - refund_cogs));
 
     if (method === "PUT" && id) {
       // Reverse the old return's exact stock lots, then add the replacement
@@ -890,7 +898,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
                 expiry_date: line.expiry_date ?? null,
                 non_expiring: !!line.non_expiring,
               }],
-              line_total: Math.round(take * unitCost * 100) / 100,
+              line_total: roundMoneyHalfUp(take * unitCost),
             });
             remainingQty -= take;
           }
@@ -1116,7 +1124,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         // (Rs1,000 -> Rs1,500 must add +Rs500 today immediately).
         const target = Math.max(0, Number(body.opening_amount) || 0);
         const current = transactions.reduce((sum: number, row: any) => sum + Number(row.amount ?? 0), 0);
-        const delta = Math.round((target - current) * 100) / 100;
+        const delta = roundMoneyHalfUp((target - current));
         if (Math.abs(delta) >= 0.005) {
           const nowDate = new Date();
           const today = nowDate.getFullYear() + "-" + String(nowDate.getMonth() + 1).padStart(2, "0") + "-" + String(nowDate.getDate()).padStart(2, "0");
@@ -1152,16 +1160,16 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           ...it,
           name: product?.name ?? "Item",
           purchase_price: qty > 0 ? consumed.totalCost / qty : 0,
-          line_cogs: Math.round(consumed.totalCost * 100) / 100,
+          line_cogs: roundMoneyHalfUp(consumed.totalCost),
           cost_layers_used: consumed.usedLayers,
           _line_cogs_exact: consumed.totalCost,
-          line_total: Math.round(qty * unitPrice * 100) / 100,
+          line_total: roundMoneyHalfUp(qty * unitPrice),
         };
       });
-      const subtotal = Math.round(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0) * 100) / 100;
-      const discount = Math.min(subtotal, Math.max(0, Number(body.discount ?? 0)));
-      const total = Math.round(Math.max(0, subtotal - discount) * 100) / 100;
-      const cogs = Math.round(exactCogs * 100) / 100;
+      const subtotal = roundMoneyHalfUp(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0));
+      const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
+      const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
+      const cogs = roundMoneyHalfUp(exactCogs);
       const customer = body.customer_id ? (queryClient.getQueryData<any[]>(["parties", "customer"]) ?? []).find((p: any) => p.id === body.customer_id) : null;
       // Customer credit: a cash sale that applies stored credit consumes
       // it (balance -1000, sale 600 -> -400, matching the backend ledger
@@ -1176,12 +1184,12 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       const previousBalance = Number.isFinite(Number(body.previous_balance)) && body.previous_balance !== undefined
         ? Number(body.previous_balance)
         : ((body.include_previous_balance && creditSnapshot > 0) || (body.apply_customer_credit && creditSnapshot < 0) ? creditSnapshot : 0);
-      const amountDue = Math.max(0, Math.round((total - creditApplied) * 100) / 100);
+      const amountDue = Math.max(0, roundMoneyHalfUp((total - creditApplied)));
       const rec = { id: tempId, invoice_no: body.invoice_no ?? `OFFLINE-INV-${tempId.split("-").pop()}`, items,
         customer_id: body.customer_id ?? null, customer_name: customer?.name ?? body.customer_name ?? "Walk-in",
-        subtotal, discount, total, cogs, profit: Math.round((total - cogs) * 100) / 100, note: body.note ?? "",
+        subtotal, discount, total, cogs, profit: roundMoneyHalfUp((total - cogs)), note: body.note ?? "",
         credit_applied: creditApplied, amount_due: amountDue, previous_balance: previousBalance,
-        combined_due: previousBalance ? Math.max(0, Math.round((total + previousBalance) * 100) / 100) : amountDue,
+        combined_due: previousBalance ? Math.max(0, roundMoneyHalfUp((total + previousBalance))) : amountDue,
         credit: !!(body.credit && body.customer_id), cashier_name: body.cashier_name ?? "", transaction_date: body.transaction_date || todayIsoDate(), created_at: body.created_at ?? now(), pending: true };
       queryClient.setQueryData<any[]>(["sales"], (old) => [rec, ...(old ?? [])]);
       queryClient.setQueryData<any>(["sale", tempId], rec);
@@ -1263,9 +1271,9 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
               ...it,
               name: product?.name ?? "Item",
               purchase_price: unitCost,
-              line_cogs: Math.round(qty * unitCost * 100) / 100,
+              line_cogs: roundMoneyHalfUp(qty * unitCost),
               cost_layers_used: costLayersUsed,
-              line_total: Math.round(qty * price * 100) / 100,
+              line_total: roundMoneyHalfUp(qty * price),
             };
           });
         } else {
@@ -1301,9 +1309,9 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
                 ...newItem,
                 name: product?.name ?? "Item",
                 purchase_price: qty > 0 ? consumed.totalCost / qty : 0,
-                line_cogs: Math.round(consumed.totalCost * 100) / 100,
+                line_cogs: roundMoneyHalfUp(consumed.totalCost),
                 cost_layers_used: consumed.usedLayers,
-                line_total: Math.round(qty * price * 100) / 100,
+                line_total: roundMoneyHalfUp(qty * price),
               });
             }
             return {
@@ -1317,8 +1325,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           queryClient.setQueryData<any[]>(["products"], updatedProducts);
         }
         const subtotal = newItems.reduce((a:number,x:any)=>a+Number(x.line_total||0),0);
-        const discount = Math.min(subtotal, Math.max(0, Number(body.discount ?? 0)));
-        const total = Math.max(0,subtotal-discount);
+        const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
+        const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
         const credit = !!(body.credit && body.customer_id);
         const oldCredit = !!oldSale.credit;
         const oldCustomer = oldSale.customer_id;
@@ -1338,8 +1346,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         const creditApplied = body.apply_customer_credit
           ? Math.round(Math.min(total, Math.max(0, -balanceBeforeEdit)) * 100) / 100
           : 0;
-        const amountDue = Math.max(0, Math.round((total - creditApplied) * 100) / 100);
-        const combinedDue = previousBalance ? Math.max(0, Math.round((total + previousBalance) * 100) / 100) : amountDue;
+        const amountDue = Math.max(0, roundMoneyHalfUp((total - creditApplied)));
+        const combinedDue = previousBalance ? Math.max(0, roundMoneyHalfUp((total + previousBalance))) : amountDue;
         const oldEffect = oldCredit ? Number(oldSale.total ?? 0) : Number(oldSale.credit_applied ?? 0);
         const newEffect = credit ? total : creditApplied;
         if (oldCustomer && oldEffect) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===oldCustomer?{...p,balance:Number(p.balance??0)-oldEffect}:p));
@@ -1362,8 +1370,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           amount_due: amountDue,
           previous_balance: previousBalance,
           combined_due: combinedDue,
-          cogs: Math.round(newCogsExact * 100) / 100,
-          profit: Math.round((total - Math.round(newCogsExact * 100) / 100) * 100) / 100,
+          cogs: roundMoneyHalfUp(newCogsExact),
+          profit: roundMoneyHalfUp(total - roundMoneyHalfUp(newCogsExact)),
           credit,
           pending: true,
         };
@@ -1465,7 +1473,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         const product = products.find((p: any) => p.id === it.product_id);
         const qty = Number(it.quantity ?? 0);
         const unitCost = Number(it.unit_cost ?? 0);
-        return { ...it, name: product?.name ?? "Item", line_total: Math.round(qty * unitCost * 100) / 100 };
+        return { ...it, name: product?.name ?? "Item", line_total: roundMoneyHalfUp(qty * unitCost) };
       });
       const total = items.reduce((s: number, it: any) => s + Number(it.line_total ?? 0), 0);
       const budgetCache = queryClient.getQueryData<any>(["budget"]);
@@ -1475,7 +1483,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           .filter((row: any) => !row.deleted)
           .reduce((sum: number, row: any) => sum + Number(row.total ?? 0), 0);
         if (alreadySpent + total > openingBudget + 0.0001) {
-          throw new Error(`Purchase exceeds remaining opening budget of ${Math.max(0, openingBudget - alreadySpent).toFixed(2)}`);
+          throw new Error(`Purchase exceeds remaining opening budget of ${roundMoneyHalfUp(Math.max(0, openingBudget - alreadySpent)).toFixed(2)}`);
         }
       }
       const supplier = supplierId ? (queryClient.getQueryData<any[]>(["parties", "supplier"]) ?? []).find((p: any) => p.id === supplierId) : null;
@@ -1525,7 +1533,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
             .filter((row: any) => !row.deleted && String(row.id) !== String(id))
             .reduce((sum: number, row: any) => sum + Number(row.total ?? 0), 0);
           if (alreadySpent + newTotal > openingBudget + 0.0001) {
-            throw new Error(`Purchase exceeds remaining opening budget of ${Math.max(0, openingBudget - alreadySpent).toFixed(2)}`);
+            throw new Error(`Purchase exceeds remaining opening budget of ${roundMoneyHalfUp(Math.max(0, openingBudget - alreadySpent)).toFixed(2)}`);
           }
         }
         const oldItems=oldPurchase.items??[];
@@ -1606,6 +1614,24 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         for (const it of (r.items ?? [])) returnedQty[it.product_id] = (returnedQty[it.product_id] ?? 0) + Number(it.quantity ?? 0);
       }
       if (purchase) {
+        // Pre-block like backend: bought 10, stock -5 must not optimistic-
+        // delete to -15 then fail sync. Lot/stock guard protects FIFO.
+        const productsNow = queryClient.getQueryData<any[]>(["products"]) ?? [];
+        const boughtByProduct: Record<string, number> = {};
+        for (const it of purchase.items ?? []) boughtByProduct[it.product_id] = (boughtByProduct[it.product_id] ?? 0) + Number(it.quantity ?? 0);
+        for (const [productId, bought] of Object.entries(boughtByProduct)) {
+          const required = Math.max(0, bought - Number(returnedQty[productId] ?? 0));
+          if (required <= 0) continue;
+          const prod = productsNow.find((x: any) => String(x.id) === String(productId));
+          if (!prod || Number(prod.quantity ?? 0) + 1e-9 < required) {
+            throw new Error("Cannot delete purchase: stock has already been used");
+          }
+          const lotQty = ensureCostLayers(prod).filter((l: any) => String(l.purchase_id ?? "") === String(id))
+            .reduce((a: number, l: any) => a + Number(l.quantity ?? 0), 0);
+          if (lotQty + 1e-9 < required) {
+            throw new Error("Cannot delete purchase safely: its original stock lot has been used or cannot be reconciled. Other lots were left untouched.");
+          }
+        }
         if (purchase.supplier_id) {
           const delta = -Number(purchase.total ?? 0) + refundSum;
           if (delta) queryClient.setQueryData<any[]>(["parties","supplier"], (old) => (old ?? []).map((p) => p.id === purchase.supplier_id ? { ...p, balance: Number(p.balance ?? 0) + delta } : p));
@@ -2335,15 +2361,15 @@ function localCacheForPath(path: string): any {
     return partnerId ? rows.filter((row) => String(row.partner_id) === partnerId) : rows;
   }
   if (route === "/partners/summary") {
-    const partners = queryClient.getQueryData<any[]>(["partners"]) ?? [];
-    const transactions = cachedPartnerTransactions().filter((row) => !row.deleted);
-    const sales = (queryClient.getQueryData<any[]>(["sales"]) ?? []).filter((row) => !row.deleted);
-    const returns = (queryClient.getQueryData<any[]>(["returns"]) ?? []).filter((row) => !row.deleted);
-    const expenses = (queryClient.getQueryData<any[]>(["expenses", "all"]) ?? []).filter((row) => !row.deleted);
-    const adjustments = (queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []).filter((row) => !row.deleted);
-    const gross_profit = sales.reduce((n, row) => n + Number(row.profit ?? 0), 0) - returns.reduce((n, row) => n + Number(row.refund_profit ?? 0), 0);
-    const personal = expenses.filter((row) => row.bucket === "personal").reduce((n, row) => n + Number(row.amount ?? 0), 0);
-    const operating = expenses.filter((row) => row.bucket === "operating").reduce((n, row) => n + Number(row.amount ?? 0), 0);
+    const partners = activeUniqueRows(queryClient.getQueryData<any[]>(["partners"]) ?? []);
+    const transactions = activeUniqueRows(cachedPartnerTransactions());
+    const sales = activeUniqueRows(queryClient.getQueryData<any[]>(["sales"]) ?? []);
+    const returns = activeUniqueRows(queryClient.getQueryData<any[]>(["returns"]) ?? []);
+    const expenses = activeUniqueRows(queryClient.getQueryData<any[]>(["expenses", "all"]) ?? []);
+    const adjustments = uniqueAdjustmentRows(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []);
+    const gross_profit = roundMoneyHalfUp(sales.reduce((n, row) => n + saleProfit(row), 0) - returns.reduce((n, row) => n + returnProfit(row), 0));
+    const personal = expenses.filter((row) => expenseBucket(row) === "personal").reduce((n, row) => n + Number(row.amount ?? 0), 0);
+    const operating = expenses.filter((row) => expenseBucket(row) === "operating").reduce((n, row) => n + Number(row.amount ?? 0), 0);
     const net_profit_adjustment = adjustments.filter((row) => ["net_profit", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))).reduce((n, row) => n + Number(row.net_profit_adjustment ?? 0), 0);
     // finance_math.py: COGS expenses route to Remaining Balance only and do
     // not reduce Net Profit (offline partner pool must match online).

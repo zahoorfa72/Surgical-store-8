@@ -9,6 +9,7 @@ import { isAdmin, useAuth } from "@/src/auth";
 import { Field, Loader, PrimaryButton, ScreenHeader, money, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { purchaseReturnPreviewTotal } from "@/src/utils/report-math";
 
 export default function PurchaseReturnForm() {
   const styles=useStyles(); const {colors}=useTheme(); const insets=useSafeAreaInsets();
@@ -33,7 +34,7 @@ export default function PurchaseReturnForm() {
   // quantity input, so typing 3 submitted 6 back to the supplier.
   const rows=useMemo(()=>{if(!purchase)return[];const byProduct=new Map<string,any>();for(const it of purchase.items){const ex=byProduct.get(it.product_id);if(ex){const q=ex.quantity+Number(it.quantity??0);ex.unit_cost=q>0?(Number(ex.unit_cost??0)*ex.quantity+Number(it.unit_cost??0)*Number(it.quantity??0))/q:ex.unit_cost;ex.quantity=q;}else byProduct.set(it.product_id,{...it,quantity:Number(it.quantity??0)});}return[...byProduct.values()].map(it=>{const already=Number(returned[it.product_id]??0);const own=editing?(existingReturn?.items??[]).filter((x:any)=>x.product_id===it.product_id).reduce((sum:number,x:any)=>sum+Number(x.quantity??0),0):0;return{...it,already,remaining:Math.max(0,it.quantity-already+own)};});},[purchase,returned,editing,existingReturn]);
   useEffect(()=>{if(editing&&existingReturn&&draftReady&&!draftRestored){const initial:any={};for(const it of existingReturn.items??[])initial[it.product_id]=String(Number(initial[it.product_id]??0)+Number(it.quantity??0));setQtys(initial);setReason(existingReturn.reason??"");}},[editing,existingReturn,draftReady,draftRestored]);
-  const total=rows.reduce((sum,row)=>sum+Math.min(parseFloat(qtys[row.product_id]||"0")||0,row.remaining)*Math.max(0,Number(row.unit_cost??0)),0);
+  const total=purchase?purchaseReturnPreviewTotal({purchase:purchase as any,returns:(returnRows??[]) as any[],quantitiesByProduct:Object.fromEntries(rows.map(r=>[r.product_id,Math.min(parseFloat(qtys[r.product_id]||"0")||0,r.remaining)])),editingReturnId:editing?return_id:null}):0;
   const submit=async()=>{
     const items=rows.map(r=>({product_id:r.product_id,quantity:Math.min(parseFloat(qtys[r.product_id]||"0")||0,r.remaining)})).filter(x=>x.quantity>0);
     if(!items.length){toast("Enter quantity to return","error");return;}

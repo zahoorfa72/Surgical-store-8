@@ -252,6 +252,9 @@ export type ReportSummary = {
   purchase_gross?: number;
   purchase_returns_total?: number;
   inventory_value: number;
+  zero_cost_sold_quantity?: number;
+  zero_cost_sales_value?: number;
+  zero_cost_stock_quantity?: number;
   product_count: number;
   low_stock: Product[];
 };

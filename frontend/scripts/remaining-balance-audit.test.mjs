@@ -136,7 +136,7 @@ test("offline opening-budget edit writes the dated delta the report sums", () =>
 test("backend report loads explicitly routed adjustments of any type", () => {
   const server = read("backend/server.py");
   assert.match(server,
-    /all_adjustments = await db\.inventory_adjustments\.find\(\{"deleted": \{"\$ne": True\}\}\)/);
+    /all_adjustments = dedupe_adjustments\(await db\.inventory_adjustments\.find\(\{"deleted": \{"\$ne": True\}\}\)/);
   // Adjustment with no date: local calendar day, not the UTC date slice
   // (2026-12-14T20:00Z is 2026-12-15 in Karachi).
   assert.match(server, /local_business_date/);
@@ -195,7 +195,7 @@ test("balance modal fallback includes Remaining Balance adjustment", () => {
 // components and must not appear in its movements list.
 test("balance movements list only Remaining Balance movements", () => {
   const index = read("frontend/app/(tabs)/index.tsx");
-  assert.match(index, /balanceDayExpenses\.filter\(\(e: any\) => e\.bucket === "cogs"\)/);
+  assert.match(index, /balanceDayExpenses\.filter\(\(e: any\) => expenseBucket\(e\) === "cogs"\)/);
   assert.match(index, /balanceDayPayments\.filter\(\(p: any\) => isSupplierPayment\(p\) \|\| isSupplierRefund\(p\)\)/);
 });
 
@@ -291,7 +291,7 @@ test("backend report range validation and Karachi fallback dates", () => {
   assert.match(server, /astimezone\(STORE_TZ\)\.date\(\)\.isoformat\(\)/);
   assert.doesNotMatch(server, /body\.date or now_iso\(\)\[:10\]/);
   // Invalid business dates re-checked, string/None amounts cannot crash.
-  assert.match(server, /_transaction_date_matches\(r, start, end, tz_offset_minutes\)/);
+  assert.match(server, /_row_in_period\(r, start, end, tz_offset_minutes, "transaction_date"\)/);
   assert.match(server, /def _num\(value\) -> float:/);
 });
 

@@ -12,6 +12,7 @@ import { OpeningBudgetTransaction } from "@/src/models";
 import { money, ScreenHeader, useToast } from "@/src/ui";
 import { useTheme } from "@/src/theme";
 import { usePersistentDraft, draftFieldSetter } from "@/src/utils/use-persistent-draft";
+import { roundMoneyHalfUp } from "@/src/utils/report-math";
 
 const STORAGE_KEY = "ssm.openingBudgetTransactions";
 const todayIso = () => {
@@ -116,7 +117,7 @@ export default function OpeningBudgetLedger() {
     if (!validDate) return toast("Enter the date as YYYY-MM-DD", "error");
     setSaving(true);
     try {
-      const body = { amount: Math.round(value * 100) / 100, date, note: note.trim() };
+      const body = { amount: roundMoneyHalfUp(value), date, note: note.trim() };
       if (editingId) {
         const updated = await apiRequest<OpeningBudgetTransaction>(`/opening-budget-transactions/${editingId}`, { method: "PUT", body });
         const next = items.map((item) => item.id === editingId ? { ...item, ...body, ...updated } : item);

@@ -17,6 +17,7 @@ import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-di
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { fuzzyFilter } from "@/src/utils/fuzzy-search";
 import { useAdjustmentHistory, useTransferHistory, adjustmentTotalFor, transferNetFor, historyCount, adjustmentLabel } from "@/src/stock-adjustments";
+import { activeUniqueRows, businessDay, inventoryRetailValue, inventoryValue, productSalesProfit, saleLineProfit } from "@/src/utils/report-math";
 
 const formatDetailDate = (value: string) => new Date(value).toLocaleString();
 
@@ -30,12 +31,12 @@ export default function Products() {
   const { user } = useAuth();
   const staff = canManageStore(user?.role);
 
-  const { data: products, isLoading } = useProducts();
+  const { data: rawProducts, isLoading } = useProducts(); const products = activeUniqueRows(rawProducts ?? []);
   const { data: settings } = useSettings();
-  const { data: purchases = [] } = usePurchases();
-  const { data: sales = [] } = useSales();
-  const { data: returns = [] } = useReturns();
-  const { data: purchaseReturns = [] } = usePurchaseReturns();
+  const { data: rawPurchases = [] } = usePurchases(); const purchases = activeUniqueRows(rawPurchases);
+  const { data: rawSales = [] } = useSales(); const sales = activeUniqueRows(rawSales);
+  const { data: rawReturns = [] } = useReturns(); const returns = activeUniqueRows(rawReturns);
+  const { data: rawPurchaseReturns = [] } = usePurchaseReturns(); const purchaseReturns = activeUniqueRows(rawPurchaseReturns);
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
   const [categoriesExpanded, setCategoriesExpanded] = useState(false);
@@ -107,14 +108,16 @@ export default function Products() {
     const rangeStart = replenishmentRange === "month"
       ? new Date(now.getFullYear(), now.getMonth(), 1)
       : replenishmentRange === "year" ? new Date(now.getFullYear(), 0, 1) : null;
-    const relevantSales = (sales ?? []).filter((sale) => {
-      const rawDate = sale.transaction_date || sale.created_at;
-      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
-      return Number.isFinite(timestamp) && timestamp > 0 && (!rangeStart || timestamp >= rangeStart.getTime());
+    const rangeEnd = replenishmentRange === "month" ? new Date(now.getFullYear(), now.getMonth() + 1, 1)
+      : replenishmentRange === "year" ? new Date(now.getFullYear() + 1, 0, 1) : null;
+    const relevantSales = (sales ?? []).filter((sale: any) => {
+      const day = businessDay(sale, "transaction_date");
+      const timestamp = day ? new Date(day + "T12:00:00").getTime() : 0;
+      return timestamp > 0 && (!rangeStart || timestamp >= rangeStart.getTime()) && (!rangeEnd || timestamp < rangeEnd.getTime());
     });
     const firstSaleTime = relevantSales.reduce((earliest, sale) => {
-      const rawDate = sale.transaction_date || sale.created_at;
-      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
+      const day = businessDay(sale as any, "transaction_date");
+      const timestamp = day ? new Date(day + "T12:00:00").getTime() : 0;
       return timestamp > 0 ? Math.min(earliest, timestamp) : earliest;
     }, now.getTime());
     const periodStart = rangeStart?.getTime() ?? firstSaleTime;
@@ -129,9 +132,9 @@ export default function Products() {
     // stock and were not really sold, so counting them inflates the
     // suggested quantity.
     for (const row of returns ?? []) {
-      const rawDate = (row as any).transaction_date || row.created_at;
-      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
-      if (!Number.isFinite(timestamp) || timestamp <= 0 || (rangeStart && timestamp < rangeStart.getTime())) continue;
+      const day = businessDay(row as any, "created_at");
+      const timestamp = day ? new Date(day + "T12:00:00").getTime() : 0;
+      if (timestamp <= 0 || (rangeStart && timestamp < rangeStart.getTime()) || (rangeEnd && timestamp >= rangeEnd.getTime())) continue;
       for (const line of row.items ?? []) {
         soldByProduct[line.product_id] = Math.max(0, (soldByProduct[line.product_id] ?? 0) - Number(line.quantity ?? 0));
       }
@@ -178,10 +181,10 @@ export default function Products() {
 
   const inventoryFinance = useMemo(() => {
     const rows = products ?? [];
-    const realCostValue = rows.reduce((n, p) => n + (p.cost_layers?.length
-      ? p.cost_layers.reduce((sum, layer) => sum + Number(layer.quantity ?? 0) * Number(layer.unit_cost ?? 0), 0)
-      : Number(p.quantity ?? 0) * Number(p.purchase_price ?? 0)), 0);
-    const realRetailValue = rows.reduce((n, p) => n + Number(p.quantity ?? 0) * Number(p.sale_price ?? 0), 0);
+    // Stored quantity authoritative; layers only weighted-average cost.
+    // Negative stock display value 0, matching report (qty unchanged).
+    const realCostValue = inventoryValue(rows as any[]);
+    const realRetailValue = inventoryRetailValue(rows as any[]);
     return {
       costValue: fakeFinanceDisplay ? fakeDisplayAmount(realCostValue) : realCostValue,
       retailValue: fakeFinanceDisplay ? fakeDisplayAmount(realRetailValue) : realRetailValue,
@@ -435,11 +438,9 @@ export default function Products() {
           }
           renderItem={({ item }) => {
             const low = item.quantity <= item.low_stock_threshold;
-            const realStockCost = item.cost_layers?.length
-              ? item.cost_layers.reduce((sum, layer) => sum + Number(layer.quantity ?? 0) * Number(layer.unit_cost ?? 0), 0)
-              : Number(item.quantity ?? 0) * Number(item.purchase_price ?? 0);
+            const realStockCost = inventoryValue([item] as any[]);
             const displayStockCost = fakeFinanceDisplay ? fakeDisplayAmount(realStockCost) : realStockCost;
-            const realMargin = Number(item.quantity ?? 0) * Number(item.sale_price ?? 0) - realStockCost;
+            const realMargin = inventoryRetailValue([item] as any[]) - realStockCost;
             const displayMargin = fakeFinanceDisplay ? fakeDisplayAmount(realMargin) : realMargin;
             return (
               <Pressable
@@ -667,7 +668,7 @@ export default function Products() {
               const productTransfers = transferHistory.filter((row) => row.from_product_id === p.id || row.to_product_id === p.id);
               const transferQty = transferNetFor(transferHistory, p.id);
               const historyQty = historyCount({ bought: boughtQty, sold: soldQty, customerReturns: customerReturnQty, supplierReturns: supplierReturnQty, adjustments: adjustmentQty, transfersNet: transferQty });
-              const salesProfit = productSales.reduce((sum, { line }) => sum + (Number(line.unit_price ?? 0) - Number(line.purchase_price ?? 0)) * Number(line.quantity ?? 0), 0);
+              const salesProfit = productSalesProfit(sales as any[], returns as any[], p.id);
               const lostQty = productAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Math.abs(Number(row.delta ?? 0)), 0);
               const lostValue = productAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Number(row.loss_cost ?? 0), 0);
               const addedQty = productAdjustments.filter((row) => Number(row.delta ?? 0) > 0).reduce((sum, row) => sum + Number(row.delta ?? 0), 0);
@@ -691,7 +692,7 @@ export default function Products() {
                       return <View key={purchase.id + ":" + line.product_id + ":" + String(line.quantity)} style={styles.detailRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.detailName}>{purchase.ref_no} · {line.quantity} units</Text>
-                          <Text style={styles.meta}>{purchase.supplier_name} · {formatDetailDate(purchase.created_at)}</Text>
+                          <Text style={styles.meta}>{purchase.supplier_name} · {businessDay(purchase as any, "transaction_date") || ""}</Text>
                           {(line.batch_number || line.expiry_date) && (
                             <Text style={styles.meta}>
                               {line.batch_number ? `Batch ${line.batch_number}` : "Batch not recorded"}
@@ -712,11 +713,12 @@ export default function Products() {
                     {productSales.map(({ sale, line, index }) => {
                       const qty = Number(line.quantity ?? 0);
                       const sell = Number(line.unit_price ?? 0);
-                      const profit = fakeFinanceDisplay ? fakeDisplayAmount((sell - Number(line.purchase_price ?? 0)) * qty) : (sell - Number(line.purchase_price ?? 0)) * qty;
+                      const lineProfit = saleLineProfit(sale as any, line as any);
+                      const profit = fakeFinanceDisplay ? fakeDisplayAmount(lineProfit) : lineProfit;
                       return <View key={sale.id + ":" + line.product_id + ":" + String(index)} style={styles.detailRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.detailName}>{sale.invoice_no} · {qty} units</Text>
-                          <Text style={styles.meta}>{sale.customer_name || "Walk-in customer"} · {formatDetailDate(sale.created_at)}</Text>
+                          <Text style={styles.meta}>{sale.customer_name || "Walk-in customer"} · {businessDay(sale as any, "transaction_date") || ""}</Text>
                         </View>
                         <View style={{ alignItems: "flex-end" }}>
                           <Text style={styles.detailValue}>Sell {money(sell * qty)}</Text>
@@ -765,7 +767,7 @@ export default function Products() {
                   {!grossHidden && (
                     <Card>
                       <Text style={styles.detailTitle}>Product profit history</Text>
-                      <Text style={styles.meta}>Profit from sales of this product (sell price − buy cost, per sale line below): {money(fakeFinanceDisplay ? fakeDisplayAmount(salesProfit) : salesProfit)}</Text>
+                      <Text style={styles.meta}>Profit from sales of this product (net of bill discount and customer returns): {money(fakeFinanceDisplay ? fakeDisplayAmount(salesProfit) : salesProfit)}</Text>
                       <Text style={styles.meta}>Lost/damaged: {lostQty} units · loss value {money(fakeFinanceDisplay ? fakeDisplayAmount(lostValue) : lostValue)}</Text>
                       <Text style={styles.meta}>Added by adjustment/added-product: {addedQty} units</Text>
                     </Card>

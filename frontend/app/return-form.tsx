@@ -12,6 +12,7 @@ import { isAdmin, useAuth } from "@/src/auth";
 import { Field, Loader, PrimaryButton, ScreenHeader, money, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { customerReturnPreviewRefund } from "@/src/utils/report-math";
 
 export default function ReturnForm() {
   const styles = useStyles();
@@ -68,10 +69,11 @@ export default function ReturnForm() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sale, returnedMap, editing, existingReturn]);
 
-  const refundTotal = rows.reduce((s, r) => {
-    const q = Math.min(parseFloat(qtys[r.product_id] || "0") || 0, r.remaining);
-    return s + q * r.unit_price;
-  }, 0);
+  const refundTotal = sale ? customerReturnPreviewRefund({
+    sale: sale as any, returns: (returnRows ?? []) as any[],
+    quantitiesByProduct: Object.fromEntries(rows.map((r) => [r.product_id, Math.min(parseFloat(qtys[r.product_id] || "0") || 0, r.remaining)])),
+    editingReturnId: editing ? return_id : null,
+  }) : 0;
 
   useEffect(() => {
     if (editing && existingReturn && draftReady && !draftRestored) {

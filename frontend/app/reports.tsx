@@ -141,20 +141,20 @@ export default function Reports() {
             {Number(data.opening_purchase_budget ?? 0) !== 0 && <Row label="Income in — Opening budget (one time, this period only)" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.opening_purchase_budget ?? 0) : data.opening_purchase_budget ?? 0)} muted />}
             <Row label="Income out — Supplier payments" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.supplier_payments) : data.supplier_payments)} muted />
             <Row label="Income out — Direct / purchase expenses" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.cogs_expenses) : data.cogs_expenses)} muted />
-            {Number(data.remaining_balance_adjustment ?? 0) !== 0 && <Row label="Admin-selected adjustment" value={(Number(data.remaining_balance_adjustment) > 0 ? "+ " : "- ") + money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(Number(data.remaining_balance_adjustment))) : Math.abs(Number(data.remaining_balance_adjustment)))} muted />}
+            {Number(data.remaining_balance_adjustment ?? 0) !== 0 && <Row label={Number(data.remaining_balance_adjustment) > 0 ? "Income in — Admin-selected adjustment" : "Income out — Admin-selected adjustment"} value={(Number(data.remaining_balance_adjustment) > 0 ? "+ " : "- ") + money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(Number(data.remaining_balance_adjustment))) : Math.abs(Number(data.remaining_balance_adjustment)))} muted />}
             <Row label="Total income in" value={"+ " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.income_in ?? 0) : data.income_in ?? 0)} />
             <Row label="Total income out" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.income_out ?? 0) : data.income_out ?? 0)} />
             <Divider />
             <Row label="Closing Remaining Balance" value={money(fakeFinanceDisplay ? fakeDisplayAmount(data.remaining_balance) : data.remaining_balance)} bold tone={Number(data.remaining_balance ?? 0) >= 0 ? "success" : "error"} />
             <Text style={{ color: colors.muted, fontSize: 12, marginTop: 8 }}>Selected date closing balance = opening balance carried forward + Total Sell − Gross Profit before partner allocation − supplier payments − COGS expenses + supplier refunds + opening entries ± adjustment. Partner allocation does not change Remaining Balance. Cash received from customers ({money(fakeFinanceDisplay ? fakeDisplayAmount(data.customer_receipts) : data.customer_receipts)}) is collection of sales already counted, not counted twice. Operating/personal expenses are not deducted here (operating cuts Gross Profit only).</Text>
             {!!data.rb_daily?.length && <>
-              <Text style={{ color: colors.onSurface, fontWeight: "700", marginTop: 12, marginBottom: 4 }}>Date-by-date comparison</Text>
+              <Text style={{ color: colors.onSurface, fontWeight: "700", marginTop: 12, marginBottom: 4 }}>Date-by-date comparison (last 31 days)</Text>
               {data.rb_daily.slice(-31).map((row) => (
                 <Row key={"rb-day-"+row.date} label={`${row.date} · In ${money(fakeFinanceDisplay ? fakeDisplayAmount(row.income_in) : row.income_in)} · Out ${money(fakeFinanceDisplay ? fakeDisplayAmount(row.income_out) : row.income_out)} · Net ${row.net >= 0 ? "+" : "-"}${money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(row.net)) : Math.abs(row.net))}`} value={money(fakeFinanceDisplay ? fakeDisplayAmount(row.closing_balance) : row.closing_balance)} muted />
               ))}
             </>}
             {!!data.rb_monthly?.length && <>
-              <Text style={{ color: colors.onSurface, fontWeight: "700", marginTop: 12, marginBottom: 4 }}>Monthly comparison</Text>
+              <Text style={{ color: colors.onSurface, fontWeight: "700", marginTop: 12, marginBottom: 4 }}>Monthly comparison (last 12 months)</Text>
               {data.rb_monthly.slice(-12).map((row) => (
                 <Row key={"rb-month-"+row.month} label={`${row.month} · In ${money(fakeFinanceDisplay ? fakeDisplayAmount(row.income_in) : row.income_in)} · Out ${money(fakeFinanceDisplay ? fakeDisplayAmount(row.income_out) : row.income_out)} · Net ${row.net >= 0 ? "+" : "-"}${money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(row.net)) : Math.abs(row.net))}`} value={money(fakeFinanceDisplay ? fakeDisplayAmount(row.closing_balance) : row.closing_balance)} muted />
               ))}
@@ -169,6 +169,11 @@ export default function Reports() {
             <Row label="Less: returns / refunds" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.returns_total) : data.returns_total)} muted />
             <Divider />
             <Row label="Net sales" value={money(fakeFinanceDisplay ? fakeReportRevenue(data) : data.revenue)} bold tone="brand" />
+            {(Number(data.zero_cost_sold_quantity ?? 0) > 0 || Number(data.zero_cost_stock_quantity ?? 0) > 0) && (
+              <Text style={{ color: colors.error, fontSize: 12, marginTop: 8 }}>
+                Zero-cost check: {Number(data.zero_cost_sold_quantity ?? 0)} sold unit(s) worth {money(fakeFinanceDisplay ? fakeDisplayAmount(data.zero_cost_sales_value ?? 0) : data.zero_cost_sales_value ?? 0)} had Rs0 recorded cost, so that amount counted as pure profit. {Number(data.zero_cost_stock_quantity ?? 0)} stock unit(s) also have Rs0 cost. Check purchase cost / product purchase price for those items; profit is too high until cost is recorded.
+              </Text>
+            )}
             <Row label="Transactions" value={String(data.transactions)} muted />
             <Row label="Units sold" value={String(data.units_sold)} muted />
           </Card>

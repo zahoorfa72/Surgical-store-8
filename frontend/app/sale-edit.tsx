@@ -1,3 +1,4 @@
+import { cappedDiscount, roundMoneyHalfUp } from "@/src/utils/report-math";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -52,6 +53,7 @@ export default function SaleEdit() {
   const [productPickerOpen, setProductPickerOpen] = useState(false);
   const [productSearch, setProductSearch] = useState("");
   const [busy, setBusy] = useState(false);
+  const [qtyTextById, setQtyTextById] = useState<Record<string, string>>({});
   const [prefilled, setPrefilled] = useState(false);
   const showSellProfitDiscount = true;
   const [saleEditLockHours, setSaleEditLockHours] = useState(0);
@@ -113,8 +115,8 @@ export default function SaleEdit() {
   };
 
   const subtotal = lines.reduce((s, l) => s + l.quantity * l.unit_price, 0);
-  const discountNum = Math.max(0, parseFloat(discount) || 0);
-  const total = Math.max(0, subtotal - discountNum);
+  const discountNum = cappedDiscount(subtotal, parseFloat(discount) || 0);
+  const total = roundMoneyHalfUp(Math.max(0, subtotal - discountNum));
   const selectedCustomer = customers?.find((c) => c.id === customerId);
   const customerName = selectedCustomer?.name ?? (customerId && customerId === sale?.customer_id ? sale?.customer_name : customerId ? "Selected customer" : "Walk-in customer");
   const balanceBeforeEditedSale = selectedCustomer
@@ -173,7 +175,7 @@ export default function SaleEdit() {
     if (invalid) { toast("Check quantity and price for every item", "error"); return; }
     const stockById = new Map((products ?? []).map((p: any) => [p.id, Number(p.quantity ?? 0)]));
     const requested = new Map<string, number>();
-    for (const l of lines) requested.set(l.id, (requested.get(l.id) ?? 0) + Math.floor(l.quantity));
+    for (const l of lines) requested.set(l.id, (requested.get(l.id) ?? 0) + l.quantity);
     for (const [pid, qty] of requested) {
       const originalQty = sale.items.find((x) => x.product_id === pid)?.quantity ?? 0;
       const availableAfterRestore = (stockById.get(pid) ?? 0) + originalQty;
@@ -302,8 +304,8 @@ export default function SaleEdit() {
                   testID={`edit-qty-${l.id}`}
                   style={styles.miniInput}
                   keyboardType="numeric"
-                  value={String(l.quantity)}
-                  onChangeText={(t) => setQty(l.id, parseInt(t || "0", 10))}
+                  value={qtyTextById[l.id] ?? String(l.quantity)}
+                  onChangeText={(t) => { const cleaned = t.replace(/[^0-9.]/g, "").replace(/(\..*)\./g, "$1"); setQtyTextById((prev) => ({ ...prev, [l.id]: cleaned })); setQty(l.id, parseFloat(cleaned || "0") || 0); }}
                 />
               </View>
               <View style={styles.miniField}>
