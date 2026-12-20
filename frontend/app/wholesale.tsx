@@ -11,6 +11,7 @@ import { ScreenHeader, money, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { scheduleAutomaticGoogleDriveBackup } from "@/src/auto-backup";
 import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
+import { roundMoneyHalfUp } from "@/src/utils/report-math";
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
 import { useAuth } from "@/src/auth";
@@ -106,20 +107,20 @@ export default function WholesaleStore() {
   }, [state, storeName, loaded]);
 
   const patchState = (patch: Partial<WState>) => setState(prev => ({ ...prev, ...patch }));
-  const total = cart.reduce((sum, item) => sum + item.price * item.quantity, 0);
+  const total = roundMoneyHalfUp(cart.reduce((sum, item) => sum + item.price * item.quantity, 0));
   const itemDiscountAmount = (item: WItem) => {
     const base = item.price * item.quantity;
     const value = Math.max(0, item.itemDiscountValue || 0);
     const requested = item.itemDiscountMode === "percentage" ? base * Math.min(100, value) / 100 : value * item.quantity;
-    return Math.min(base, requested);
+    return roundMoneyHalfUp(Math.min(base, requested));
   };
-  const itemDiscountTotal = cart.reduce((sum, item) => sum + itemDiscountAmount(item), 0);
+  const itemDiscountTotal = roundMoneyHalfUp(cart.reduce((sum, item) => sum + itemDiscountAmount(item), 0));
   const afterItemDiscounts = Math.max(0, total - itemDiscountTotal);
   const requestedCartDiscount = Math.max(0, n(discount));
-  const discountValue = Math.min(afterItemDiscounts, discountMode === "percentage" ? afterItemDiscounts * Math.min(100, requestedCartDiscount) / 100 : requestedCartDiscount);
-  const net = Math.max(0, afterItemDiscounts - discountValue);
-  const totalDiscount = itemDiscountTotal + discountValue;
-  const profit = net - cart.reduce((sum, item) => sum + item.cost * item.quantity, 0);
+  const discountValue = roundMoneyHalfUp(Math.min(afterItemDiscounts, discountMode === "percentage" ? afterItemDiscounts * Math.min(100, requestedCartDiscount) / 100 : requestedCartDiscount));
+  const net = roundMoneyHalfUp(Math.max(0, afterItemDiscounts - discountValue));
+  const totalDiscount = roundMoneyHalfUp(itemDiscountTotal + discountValue);
+  const profit = roundMoneyHalfUp(net - cart.reduce((sum, item) => sum + item.cost * item.quantity, 0));
   const rangeStart = useMemo(() => {
     const d = new Date();
     if (range === "today") d.setHours(0, 0, 0, 0);
@@ -135,14 +136,14 @@ export default function WholesaleStore() {
   };
   const salesInRange = state.sales.filter(s => matchesRange(s.date));
   const expensesInRange = (state.expenses || []).filter(e => matchesRange(e.date));
-  const revenue = salesInRange.reduce((s, r) => s + r.total, 0);
-  const grossProfit = salesInRange.reduce((s, r) => s + r.profit, 0);
-  const goodsSoldAmount = revenue - grossProfit;
-  const expenseTotal = expensesInRange.reduce((s, e) => s + e.amount, 0);
-  const netProfit = grossProfit - expenseTotal;
-  const inventoryValue = state.products.reduce((sum, p) => sum + Math.max(0, p.quantity) * Math.max(0, p.cost), 0);
+  const revenue = roundMoneyHalfUp(salesInRange.reduce((s, r) => s + r.total, 0));
+  const grossProfit = roundMoneyHalfUp(salesInRange.reduce((s, r) => s + r.profit, 0));
+  const goodsSoldAmount = roundMoneyHalfUp(revenue - grossProfit);
+  const expenseTotal = roundMoneyHalfUp(expensesInRange.reduce((s, e) => s + e.amount, 0));
+  const netProfit = roundMoneyHalfUp(grossProfit - expenseTotal);
+  const inventoryValue = roundMoneyHalfUp(state.products.reduce((sum, p) => sum + Math.max(0, p.quantity) * Math.max(0, p.cost), 0));
   const saveExpense = () => {
-    const amount = n(expenseAmount);
+    const amount = roundMoneyHalfUp(n(expenseAmount));
     if (!expenseTitle.trim()) return toast("Enter an expense title.", "error");
     if (!(amount > 0)) return toast("Enter an expense amount greater than zero.", "error");
     const expense: WExpense = { id: uid(), title: expenseTitle.trim(), amount, note: expenseNote.trim(), date: new Date().toISOString() };

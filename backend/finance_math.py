@@ -224,21 +224,82 @@ def opening_budget_movement(rows, legacy_amount=0.0, period_start=None, period_e
 
 
 def sale_profit(row) -> float:
-    """Stored profit, with legacy fallback total-cogs when profit missing.
+    """Sale profit is total after discount minus COGS, by definition.
 
-    RB uses revenue - gross profit; a legacy/restored sale with profit
-    missing counted as 0 inflated RB by the whole COGS (sale 1,500,
-    cogs 1,000, profit missing -> RB +1,500 instead of +1,000).
+    Recompute whenever COGS is present instead of trusting a stored
+    profit that an edit/restore may have left stale (total 800, cogs
+    600, stored profit 400 from before a Rs200 discount showed Gross
+    Rs200 too high and made Total Sell - Gross != COGS). Stored profit
+    is only the fallback for legacy rows with no COGS field at all.
     """
-    if row.get("profit") is None:
-        return _amount(row, "total") - _amount(row, "cogs")
-    return _amount(row, "profit")
+    if row.get("cogs") is None and row.get("profit") is not None:
+        return _amount(row, "profit")
+    return _amount(row, "total") - _amount(row, "cogs")
 
 
 def return_profit(row) -> float:
-    if row.get("refund_profit") is None:
-        return _amount(row, "refund_total") - _amount(row, "refund_cogs")
-    return _amount(row, "refund_profit")
+    if row.get("refund_cogs") is None and row.get("refund_profit") is not None:
+        return _amount(row, "refund_profit")
+    return _amount(row, "refund_total") - _amount(row, "refund_cogs")
+
+
+def expense_bucket(row) -> str:
+    """Missing/unknown legacy bucket is operating, as expense_public
+    already displays it; excluding it left Net Profit too high."""
+    bucket = str(row.get("bucket") or "").strip().lower()
+    return bucket if bucket in ("cogs", "operating", "personal") else "operating"
+
+
+def zero_cost_audit(sales, products) -> dict:
+    """Diagnostic only (no formula change): units sold/stocked at zero
+    recorded cost count as pure profit, the main suspect when Gross
+    Profit looks too high. Sale lines use cost_layers_used when present
+    so a partly zero-cost line is measured exactly."""
+    sold_qty = 0.0
+    sold_value = 0.0
+    for sale in sales or []:
+        if sale.get("deleted") is True:
+            continue
+        for item in sale.get("items") or []:
+            qty = max(0.0, _amount(item, "quantity"))
+            if qty <= 0:
+                continue
+            lots = item.get("cost_layers_used") or []
+            if lots:
+                zero_qty = sum(max(0.0, _amount(lot, "quantity")) for lot in lots
+                               if _amount(lot, "unit_cost") <= 0)
+                zero_qty = min(qty, zero_qty)
+            else:
+                line_cogs = item.get("line_cogs")
+                unit_cost = (_amount(item, "line_cogs") / qty if line_cogs is not None
+                             else _amount(item, "purchase_price"))
+                zero_qty = qty if unit_cost <= 0 else 0.0
+            if zero_qty > 0:
+                sold_qty += zero_qty
+                sold_value += zero_qty * max(0.0, _amount(item, "unit_price"))
+    stock_qty = 0.0
+    for product in products or []:
+        if product.get("deleted") is True:
+            continue
+        on_hand = max(0.0, _amount(product, "quantity"))
+        if on_hand <= 0:
+            continue
+        layers = [lot for lot in (product.get("cost_layers") or [])
+                  if _amount(lot, "quantity") > 0]
+        if layers:
+            zero_qty = sum(_amount(lot, "quantity") for lot in layers
+                           if _amount(lot, "unit_cost") <= 0)
+            layer_qty = sum(_amount(lot, "quantity") for lot in layers)
+            if layer_qty < on_hand and _amount(product, "purchase_price") <= 0:
+                zero_qty += on_hand - layer_qty
+            stock_qty += min(on_hand, zero_qty)
+        elif _amount(product, "purchase_price") <= 0:
+            stock_qty += on_hand
+    return {
+        "zero_cost_sold_quantity": round(sold_qty, 8),
+        "zero_cost_sales_value": money_round(sold_value),
+        "zero_cost_stock_quantity": round(stock_qty, 8),
+    }
 
 
 def partner_allocation_source(row: Mapping[str, Any]):
@@ -292,7 +353,9 @@ def calculate_finance_totals(
     payments = dedupe_payments([row for row in payments if row.get("deleted") is not True])
     stock_adjustments = dedupe_adjustments([row for row in stock_adjustments if row.get("deleted") is not True])
 
-    gross_revenue = money_round(sum(_amount(row, "subtotal", _amount(row, "total")) for row in sales))
+    gross_revenue = money_round(sum(
+        _amount(row, "subtotal", _amount(row, "total") + max(0.0, _amount(row, "discount")))
+        for row in sales))
     sales_revenue = money_round(sum(_amount(row, "total") for row in sales))
     returns_total = money_round(sum(_amount(row, "refund_total") for row in returns))
     returns_cogs = money_round(sum(_amount(row, "refund_cogs") for row in returns))
@@ -314,9 +377,9 @@ def calculate_finance_totals(
     cogs_goods = money_round(
         sum(_amount(row, "cogs") for row in sales) - returns_cogs
     )
-    cogs_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "cogs"))
-    operating_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "operating"))
-    personal_expenses = money_round(sum(_amount(row, "amount") for row in expenses if row.get("bucket") == "personal"))
+    cogs_expenses = money_round(sum(_amount(row, "amount") for row in expenses if expense_bucket(row) == "cogs"))
+    operating_expenses = money_round(sum(_amount(row, "amount") for row in expenses if expense_bucket(row) == "operating"))
+    personal_expenses = money_round(sum(_amount(row, "amount") for row in expenses if expense_bucket(row) == "personal"))
     total_expenses = money_round(cogs_expenses + operating_expenses + personal_expenses)
 
     supplier_payments = money_round(sum(_amount(row, "amount") for row in payments if is_supplier_payment(row)))

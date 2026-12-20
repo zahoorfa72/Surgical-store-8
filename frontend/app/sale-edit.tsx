@@ -1,3 +1,4 @@
+import { cappedDiscount, roundMoneyHalfUp } from "@/src/utils/report-math";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -114,8 +115,8 @@ export default function SaleEdit() {
   };
 
   const subtotal = lines.reduce((s, l) => s + l.quantity * l.unit_price, 0);
-  const discountNum = Math.max(0, parseFloat(discount) || 0);
-  const total = Math.max(0, subtotal - discountNum);
+  const discountNum = cappedDiscount(subtotal, parseFloat(discount) || 0);
+  const total = roundMoneyHalfUp(Math.max(0, subtotal - discountNum));
   const selectedCustomer = customers?.find((c) => c.id === customerId);
   const customerName = selectedCustomer?.name ?? (customerId && customerId === sale?.customer_id ? sale?.customer_name : customerId ? "Selected customer" : "Walk-in customer");
   const balanceBeforeEditedSale = selectedCustomer

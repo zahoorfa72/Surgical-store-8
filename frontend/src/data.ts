@@ -20,7 +20,7 @@ import {
   netProfitFromGross, partnerAllocationTotals, profitAfterPartnerAllocation,
   remainingBalanceFromReport, roundMoneyHalfUp, supplierPaymentsTotal, supplierRefundsTotal, unitsSoldNet,
   dedupeRows, num, saleProfit, returnProfit, isSupplierPayment, isSupplierRefund, openingBudgetMovement,
-  activeUniqueRows, businessDay, uniqueAdjustmentRows, validIsoDay,
+  activeUniqueRows, businessDay, uniqueAdjustmentRows, validIsoDay, expenseBucket, zeroCostAudit,
 } from "@/src/utils/report-math";
 
 export const qk = {
@@ -305,9 +305,9 @@ function localReport(range: string): ReportSummary {
   const lostProductsNetProfitDetails = automaticLostRows.map((row) => stockAdjustmentDetail(row, true));
   const profitProductsNetProfitDetails = automaticProfitRows.map((row) => stockAdjustmentDetail(row, false));
   const cogsGoods = sales.reduce((n, s) => n + num(s.cogs ?? 0), 0) - returns.reduce((n, r) => n + num(r.refund_cogs ?? 0), 0);
-  const cogsExpenses = expenses.filter(e => e.bucket === "cogs").reduce((n, e) => n + num(e.amount ?? 0), 0);
-  const personal = expenses.filter(e => e.bucket === "personal").reduce((n, e) => n + num(e.amount ?? 0), 0);
-  const operating = expenses.filter(e => e.bucket === "operating").reduce((n, e) => n + num(e.amount ?? 0), 0);
+  const cogsExpenses = expenses.filter(e => expenseBucket(e) === "cogs").reduce((n, e) => n + num(e.amount ?? 0), 0);
+  const personal = expenses.filter(e => expenseBucket(e) === "personal").reduce((n, e) => n + num(e.amount ?? 0), 0);
+  const operating = expenses.filter(e => expenseBucket(e) === "operating").reduce((n, e) => n + num(e.amount ?? 0), 0);
   const lostProductsCost = periodAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? 0)), 0);
   const profitProductsValue = periodAdjustments.filter((row) => row.adjustment_type === "profit_product").reduce((sum, row) => sum + Math.max(0, num(row.loss_cost ?? row.profit_value ?? 0)), 0);
   // Route each field independently. Ignore stale values in the non-selected
@@ -341,7 +341,7 @@ function localReport(range: string): ReportSummary {
       + supplierRefundsTotal(rows.payments as any) + rows.opening
       + rows.adjustments.filter((r) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).reduce((n, r) => n + Math.max(0, num(r.remaining_balance_adjustment)), 0);
     const out = supplierPaymentsTotal(rows.payments as any)
-      + rows.expenses.filter((e) => e.bucket === "cogs").reduce((n, e) => n + num(e.amount), 0)
+      + rows.expenses.filter((e) => expenseBucket(e) === "cogs").reduce((n, e) => n + num(e.amount), 0)
       + rows.adjustments.filter((r) => ["remaining_balance","both","split_50_50","net_profit_to_remaining_balance"].includes(String(r.accounting_target ?? "none"))).reduce((n, r) => n + Math.max(0, -num(r.remaining_balance_adjustment)), 0);
     return { income_in: roundMoneyHalfUp(inn), income_out: roundMoneyHalfUp(out), net: roundMoneyHalfUp(inn - out) };
   };
@@ -369,7 +369,7 @@ function localReport(range: string): ReportSummary {
   sales.forEach((r: any) => addDay(rowDay(r, "transaction_date"), num(r.total) - saleProfit(r)));
   returns.forEach((r: any) => addDay(rowDay(r, "created_at"), -(num(r.refund_total) - returnProfit(r))));
   payments.forEach((r: any) => { if (isSupplierPayment(r)) addDay(rowDay(r, "transaction_date"), 0, num(r.amount)); else if (isSupplierRefund(r)) addDay(rowDay(r, "transaction_date"), num(r.amount)); });
-  expenses.filter((e: any) => e.bucket === "cogs").forEach((r: any) => addDay(rowDay(r, "transaction_date"), 0, num(r.amount)));
+  expenses.filter((e: any) => expenseBucket(e) === "cogs").forEach((r: any) => addDay(rowDay(r, "transaction_date"), 0, num(r.amount)));
   // Daily/monthly: opening is In only on its transaction date (later
   // months show it in closing carry, never as In again). Legacy
   // singleton has no transaction date: No-date row, counted once.
@@ -440,6 +440,7 @@ function localReport(range: string): ReportSummary {
       netProfitAdjustment, allocations: partnerAllocations,
     }).netProfit,
     transactions: sales.length, purchase_total: roundMoneyHalfUp(purchaseTotal), purchase_gross: roundMoneyHalfUp(purchaseGross), purchase_returns_total: roundMoneyHalfUp(purchaseReturnsTotal), inventory_value: inventoryValue,
+    ...zeroCostAudit(sales as any, products as any),
     product_count: products.length,
     low_stock: products.filter(p => num(p.quantity ?? 0) <= num(p.low_stock_threshold ?? 0)),
   };

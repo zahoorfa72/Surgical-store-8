@@ -169,6 +169,11 @@ export default function Reports() {
             <Row label="Less: returns / refunds" value={"- " + money(fakeFinanceDisplay ? fakeDisplayAmount(data.returns_total) : data.returns_total)} muted />
             <Divider />
             <Row label="Net sales" value={money(fakeFinanceDisplay ? fakeReportRevenue(data) : data.revenue)} bold tone="brand" />
+            {(Number(data.zero_cost_sold_quantity ?? 0) > 0 || Number(data.zero_cost_stock_quantity ?? 0) > 0) && (
+              <Text style={{ color: colors.error, fontSize: 12, marginTop: 8 }}>
+                Zero-cost check: {Number(data.zero_cost_sold_quantity ?? 0)} sold unit(s) worth {money(fakeFinanceDisplay ? fakeDisplayAmount(data.zero_cost_sales_value ?? 0) : data.zero_cost_sales_value ?? 0)} had Rs0 recorded cost, so that amount counted as pure profit. {Number(data.zero_cost_stock_quantity ?? 0)} stock unit(s) also have Rs0 cost. Check purchase cost / product purchase price for those items; profit is too high until cost is recorded.
+              </Text>
+            )}
             <Row label="Transactions" value={String(data.transactions)} muted />
             <Row label="Units sold" value={String(data.units_sold)} muted />
           </Card>

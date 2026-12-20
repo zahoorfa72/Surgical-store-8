@@ -10,7 +10,7 @@ import NetInfo from "@react-native-community/netinfo";
 import { Platform } from "react-native";
 
 import { storage } from "@/src/utils/storage";
-import { activeUniqueRows, partnerAllocationTotals, returnProfit, roundMoneyHalfUp, saleProfit, uniqueAdjustmentRows } from "@/src/utils/report-math";
+import { activeUniqueRows, cappedDiscount, expenseBucket, partnerAllocationTotals, returnProfit, roundMoneyHalfUp, saleProfit, uniqueAdjustmentRows } from "@/src/utils/report-math";
 import { queryClient } from "@/src/query-client";
 import { addToTrash, removeTrashEntry } from "@/src/trash";
 import { todayIsoDate } from "@/src/format";
@@ -228,15 +228,17 @@ function ensureCostLayers(product: any): any[] {
     layers.push({ quantity: qty - total, unit_cost: Number(product?.purchase_price ?? 0), purchase_id: null });
     return layers;
   }
+  // Layers exceed stock: missing consumption was oldest FIFO, keep the
+  // newest tail (stock 5, layers 5@60+5@100 -> 5@100, not cheap 5@60).
   const result: any[] = [];
   let remaining = qty;
-  for (const layer of layers) {
+  for (const layer of [...layers].reverse()) {
     if (remaining <= 1e-9) break;
     const take = Math.min(Number(layer.quantity ?? 0), remaining);
     if (take > 1e-9) result.push({ ...layer, quantity: take });
     remaining -= take;
   }
-  return result;
+  return result.reverse();
 }
 
 function appendCostLayer(layers: any[], quantity: number, unitCost: number, purchaseId: string | null = null, batchNumber = "", expiryDate: string | null = null, nonExpiring = false): any[] {
@@ -1164,8 +1166,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           line_total: roundMoneyHalfUp(qty * unitPrice),
         };
       });
-      const subtotal = Math.round(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0) * 100) / 100;
-      const discount = Math.min(subtotal, Math.max(0, Number(body.discount ?? 0)));
+      const subtotal = roundMoneyHalfUp(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0));
+      const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
       const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
       const cogs = roundMoneyHalfUp(exactCogs);
       const customer = body.customer_id ? (queryClient.getQueryData<any[]>(["parties", "customer"]) ?? []).find((p: any) => p.id === body.customer_id) : null;
@@ -1323,8 +1325,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           queryClient.setQueryData<any[]>(["products"], updatedProducts);
         }
         const subtotal = newItems.reduce((a:number,x:any)=>a+Number(x.line_total||0),0);
-        const discount = Math.min(subtotal, Math.max(0, Number(body.discount ?? 0)));
-        const total = Math.max(0,subtotal-discount);
+        const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
+        const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
         const credit = !!(body.credit && body.customer_id);
         const oldCredit = !!oldSale.credit;
         const oldCustomer = oldSale.customer_id;
@@ -1369,7 +1371,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           previous_balance: previousBalance,
           combined_due: combinedDue,
           cogs: roundMoneyHalfUp(newCogsExact),
-          profit: Math.round((total - roundMoneyHalfUp(newCogsExact)) * 100) / 100,
+          profit: roundMoneyHalfUp(total - roundMoneyHalfUp(newCogsExact)),
           credit,
           pending: true,
         };
@@ -2366,8 +2368,8 @@ function localCacheForPath(path: string): any {
     const expenses = activeUniqueRows(queryClient.getQueryData<any[]>(["expenses", "all"]) ?? []);
     const adjustments = uniqueAdjustmentRows(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []);
     const gross_profit = roundMoneyHalfUp(sales.reduce((n, row) => n + saleProfit(row), 0) - returns.reduce((n, row) => n + returnProfit(row), 0));
-    const personal = expenses.filter((row) => row.bucket === "personal").reduce((n, row) => n + Number(row.amount ?? 0), 0);
-    const operating = expenses.filter((row) => row.bucket === "operating").reduce((n, row) => n + Number(row.amount ?? 0), 0);
+    const personal = expenses.filter((row) => expenseBucket(row) === "personal").reduce((n, row) => n + Number(row.amount ?? 0), 0);
+    const operating = expenses.filter((row) => expenseBucket(row) === "operating").reduce((n, row) => n + Number(row.amount ?? 0), 0);
     const net_profit_adjustment = adjustments.filter((row) => ["net_profit", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))).reduce((n, row) => n + Number(row.net_profit_adjustment ?? 0), 0);
     // finance_math.py: COGS expenses route to Remaining Balance only and do
     // not reduce Net Profit (offline partner pool must match online).

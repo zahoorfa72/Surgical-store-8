@@ -226,12 +226,62 @@ export function num(value: unknown): number {
   const n = Number(value ?? 0);
   return Number.isFinite(n) ? n : 0;
 }
-/** Legacy sale profit fallback: total - cogs when profit is missing. */
+/** Sale profit = total after discount - COGS. Recompute when COGS is
+ * present; a stored profit left stale by edit/restore (800 total, 600
+ * cogs, stored 400) overstated Gross by 200. Stored is legacy fallback. */
 export function saleProfit(row: { profit?: number; total?: number; cogs?: number }): number {
-  return row.profit == null ? num(row.total) - num(row.cogs) : num(row.profit);
+  return row.cogs == null && row.profit != null ? num(row.profit) : num(row.total) - num(row.cogs);
 }
 export function returnProfit(row: { refund_profit?: number; refund_total?: number; refund_cogs?: number }): number {
-  return row.refund_profit == null ? num(row.refund_total) - num(row.refund_cogs) : num(row.refund_profit);
+  return row.refund_cogs == null && row.refund_profit != null ? num(row.refund_profit) : num(row.refund_total) - num(row.refund_cogs);
+}
+/** Missing/unknown legacy expense bucket displays as operating, so it
+ * must also cut Net Profit as operating (was excluded, Net too high). */
+export function expenseBucket(row: { bucket?: string }): "cogs" | "operating" | "personal" {
+  const bucket = String(row?.bucket ?? "").trim().toLowerCase();
+  return bucket === "cogs" || bucket === "personal" ? bucket : "operating";
+}
+/** Diagnostic only: zero-cost units sold count as pure profit. */
+export function zeroCostAudit(sales: any[] = [], products: any[] = []) {
+  let soldQty = 0; let soldValue = 0;
+  for (const sale of sales ?? []) {
+    if (sale?.deleted === true) continue;
+    for (const item of sale?.items ?? []) {
+      const qty = Math.max(0, num(item?.quantity));
+      if (qty <= 0) continue;
+      const lots = Array.isArray(item?.cost_layers_used) ? item.cost_layers_used : [];
+      let zeroQty = 0;
+      if (lots.length) {
+        zeroQty = Math.min(qty, lots.filter((lot: any) => num(lot?.unit_cost) <= 0)
+          .reduce((n: number, lot: any) => n + Math.max(0, num(lot?.quantity)), 0));
+      } else {
+        const unitCost = item?.line_cogs != null ? num(item.line_cogs) / qty : num(item?.purchase_price);
+        zeroQty = unitCost <= 0 ? qty : 0;
+      }
+      soldQty += zeroQty;
+      soldValue += zeroQty * Math.max(0, num(item?.unit_price));
+    }
+  }
+  let stockQty = 0;
+  for (const product of products ?? []) {
+    if (product?.deleted === true) continue;
+    const onHand = Math.max(0, num(product?.quantity));
+    if (onHand <= 0) continue;
+    const layers = (Array.isArray(product?.cost_layers) ? product.cost_layers : [])
+      .filter((lot: any) => num(lot?.quantity) > 0);
+    if (layers.length) {
+      let zeroQty = layers.filter((lot: any) => num(lot?.unit_cost) <= 0)
+        .reduce((n: number, lot: any) => n + num(lot?.quantity), 0);
+      const layerQty = layers.reduce((n: number, lot: any) => n + num(lot?.quantity), 0);
+      if (layerQty < onHand && num(product?.purchase_price) <= 0) zeroQty += onHand - layerQty;
+      stockQty += Math.min(onHand, zeroQty);
+    } else if (num(product?.purchase_price) <= 0) stockQty += onHand;
+  }
+  return {
+    zero_cost_sold_quantity: Math.round(soldQty * 1e8) / 1e8,
+    zero_cost_sales_value: roundMoneyHalfUp(soldValue),
+    zero_cost_stock_quantity: Math.round(stockQty * 1e8) / 1e8,
+  };
 }
 export function supplierPaymentsTotal(rows: PaymentRow[] = []): number {
   return roundMoneyHalfUp(dedupePayments(rows).filter(isSupplierPayment).reduce((n, p) => n + (Number(p.amount ?? 0) || 0), 0));
@@ -414,13 +464,23 @@ export function inventoryValue(
  * larger than the subtotal floors the total at 0, so the excess is not
  * discount given (Rs80 discount on a Rs50 bill = Rs50 given).
  */
+/** Discount stored/displayed: half-up, never below 0 or above subtotal. */
+export function cappedDiscount(subtotal: number, discount: number): number {
+  const sub = Number.isFinite(Number(subtotal)) ? Math.max(0, Number(subtotal)) : 0;
+  const disc = Number.isFinite(Number(discount)) ? Math.max(0, Number(discount)) : 0;
+  return roundMoneyHalfUp(Math.min(sub, disc));
+}
+export function effectiveSaleDiscount(sale: { subtotal?: number; discount?: number; total?: number }): number {
+  const subtotal = Number(sale?.subtotal ?? (Number(sale?.total ?? 0) + Number(sale?.discount ?? 0)));
+  if (sale?.total != null && Number.isFinite(Number(sale.total))) {
+    return roundMoneyHalfUp(Math.max(0, subtotal - Number(sale.total)));
+  }
+  return cappedDiscount(subtotal, Number(sale?.discount ?? 0));
+}
 export function effectiveDiscountTotal(
   sales: Array<{ subtotal?: number; discount?: number; total?: number }>,
 ): number {
-  const total = sales.reduce((sum, s) => {
-    const subtotal = Number(s.subtotal ?? (Number(s.total ?? 0) + Number(s.discount ?? 0)));
-    return sum + Math.max(0, subtotal - Number(s.total ?? 0));
-  }, 0);
+  const total = sales.reduce((sum, s) => sum + effectiveSaleDiscount(s), 0);
   return roundMoneyHalfUp(total);
 }
 

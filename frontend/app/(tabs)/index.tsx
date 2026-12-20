@@ -16,7 +16,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportRevenue, fakeReportProfit, fakeReportNetProfit, getFinanceDetailDrilldown, setFakeFinanceDisplay, notifyFakeFinanceDisplay } from "@/src/utils/finance-display";
 import { useProfitVisibility, updateProfitVisibilityCache } from "@/src/security/finance-security";
 import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
-import { activeUniqueRows, businessDay, isSupplierPayment, isSupplierRefund, returnProfit, saleProfit, supplierPaymentsTotal, supplierRefundsTotal, openingBudgetMovement, uniqueAdjustmentRows } from "@/src/utils/report-math";
+import { activeUniqueRows, businessDay, isSupplierPayment, isSupplierRefund, returnProfit, saleProfit, supplierPaymentsTotal, supplierRefundsTotal, openingBudgetMovement, uniqueAdjustmentRows, expenseBucket } from "@/src/utils/report-math";
 
 const displayFinanceAmount = (value: unknown, fake: boolean) => fake ? fakeDisplayAmount(value) : Number(value ?? 0) || 0;
 // Remaining Balance statement rows: a negative component flips the sign
@@ -290,7 +290,7 @@ export default function Dashboard() {
     balanceDaySales.reduce((n: number, s: any) => n + Number(s.cogs ?? 0), 0) -
     balanceDayReturns.reduce((n: number, r: any) => n + Number(r.refund_cogs ?? 0), 0);
   const balanceDayGrossProfit = balanceDaySales.reduce((n: number, s: any) => n + saleProfit(s), 0) - balanceDayReturns.reduce((n: number, r: any) => n + returnProfit(r), 0);
-  const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => e.bucket === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
+  const balanceDayCogsExpense = balanceDayExpenses.filter((e: any) => expenseBucket(e) === "cogs").reduce((n: number, e: any) => n + Number(e.amount ?? 0), 0);
   const balanceSupplierPayments = supplierPaymentsTotal(balanceDayPayments);
   const balanceSupplierRefunds = supplierRefundsTotal(balanceDayPayments);
   // Opening counts once, permanent: In in transaction period, carry
@@ -842,7 +842,7 @@ export default function Dashboard() {
                           <Text style={styles.detailOut}>-{money(displayFinanceAmount(r.refund_total, fakeFinanceDisplay))}</Text>
                         </View>
                       ))}
-                      {balanceDayExpenses.filter((e: any) => e.bucket === "cogs").map((e: any) => (
+                      {balanceDayExpenses.filter((e: any) => expenseBucket(e) === "cogs").map((e: any) => (
                         <View key={"expense-"+e.id} style={styles.detailLine}>
                           <Text style={styles.detailLabel}>{e.title} · {e.bucket}</Text>
                           <Text style={styles.detailOut}>-{money(displayFinanceAmount(e.amount, fakeFinanceDisplay))}</Text>

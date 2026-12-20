@@ -12,7 +12,7 @@ import { Expense, ExpenseBucket } from "@/src/models";
 import { Badge, ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDate, money, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
-import { activeUniqueRows, businessDay } from "@/src/utils/report-math";
+import { activeUniqueRows, businessDay, expenseBucket } from "@/src/utils/report-math";
 
 const FILTERS = [
   { key: "all", label: "All" },
@@ -48,9 +48,9 @@ export default function Expenses() {
 
   const total = expenses.reduce((s, e) => s + e.amount, 0);
   const branchTotals = {
-    operating: allExpenses.filter((e) => e.bucket === "operating").reduce((sum, e) => sum + e.amount, 0),
-    cogs: allExpenses.filter((e) => e.bucket === "cogs").reduce((sum, e) => sum + e.amount, 0),
-    personal: allExpenses.filter((e) => e.bucket === "personal").reduce((sum, e) => sum + e.amount, 0),
+    operating: allExpenses.filter((e) => expenseBucket(e) === "operating").reduce((sum, e) => sum + e.amount, 0),
+    cogs: allExpenses.filter((e) => expenseBucket(e) === "cogs").reduce((sum, e) => sum + e.amount, 0),
+    personal: allExpenses.filter((e) => expenseBucket(e) === "personal").reduce((sum, e) => sum + e.amount, 0),
   };
   const filterOptions = FILTERS.map((option) => ({
     ...option,

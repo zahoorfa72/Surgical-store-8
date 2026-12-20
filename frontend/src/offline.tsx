@@ -32,7 +32,7 @@ import { useToast } from "@/src/ui";
 import { money, todayIsoDate } from "@/src/format";
 import { makeStyles, useTheme } from "@/src/theme";
 import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
-import { roundMoneyHalfUp } from "./utils/report-math";
+import { cappedDiscount, roundMoneyHalfUp } from "./utils/report-math";
 
 const LOCAL_SEQ_KEY = "ssm.localseq.v1";
 
@@ -151,12 +151,50 @@ function partyName(id: string | null | undefined, type: "customer" | "supplier")
   return list.find((p) => p.id === id)?.name ?? (type === "customer" ? "Walk-in" : "—");
 }
 
+function reconcileCostLayers(product: any): any[] {
+  // Mirror backend _ensure_cost_layers: stock is authoritative, missing
+  // units at purchase_price, excess layers keep newest tail (missing
+  // consumption was oldest FIFO). Raw layers overstated/understated
+  // offline COGS when they drifted from stock.
+  const qty = Number(product?.quantity ?? 0);
+  if (qty <= 0) return [];
+  const layers: any[] = [];
+  for (const raw of (Array.isArray(product?.cost_layers) ? product.cost_layers : [])) {
+    const quantity = Number(raw?.quantity ?? 0);
+    if (quantity <= 1e-9) continue;
+    const layer = { ...raw, quantity };
+    const match = layers.find((x: any) =>
+      String(x?.purchase_id ?? "") === String(layer?.purchase_id ?? "") &&
+      Math.abs(Number(x?.unit_cost ?? 0) - Number(layer?.unit_cost ?? 0)) <= 1e-8 &&
+      String(x?.batch_number ?? "") === String(layer?.batch_number ?? "") &&
+      String(x?.expiry_date ?? "") === String(layer?.expiry_date ?? "") &&
+      !!x?.non_expiring === !!layer?.non_expiring);
+    if (match) match.quantity = Number(match.quantity ?? 0) + quantity;
+    else layers.push(layer);
+  }
+  const total = layers.reduce((n: number, x: any) => n + Number(x.quantity ?? 0), 0);
+  if (Math.abs(total - qty) <= 1e-9) return layers;
+  if (total < qty) {
+    layers.push({ quantity: qty - total, unit_cost: Number(product?.purchase_price ?? 0), purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false });
+    return layers;
+  }
+  const result: any[] = [];
+  let remaining = qty;
+  for (const layer of [...layers].reverse()) {
+    if (remaining <= 1e-9) break;
+    const take = Math.min(Number(layer.quantity ?? 0), remaining);
+    if (take > 1e-9) result.push({ ...layer, quantity: take });
+    remaining -= take;
+  }
+  return result.reverse();
+}
+
 async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
   const prods = products();
   const workingLayers = new Map<string, any[]>();
   const items = (body.items ?? []).map((it: any) => {
     const p = prods.find((x) => x.id === it.product_id);
-    const layers = workingLayers.get(it.product_id) ?? (Array.isArray(p?.cost_layers) ? p!.cost_layers.map((l: any) => ({ ...l, quantity: Number(l.quantity ?? 0) })) : []);
+    const layers = workingLayers.get(it.product_id) ?? reconcileCostLayers(p);
     let left = Math.max(0, Number(it.quantity) || 0), cogs = 0;
     const costLayersUsed: any[] = [];
     for (const layer of layers) {
@@ -179,14 +217,14 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
     return { product_id: it.product_id, name: p?.name ?? "Item", quantity: it.quantity, unit_price: it.unit_price, purchase_price: Number(it.quantity) > 0 ? cogs / Number(it.quantity) : 0, line_cogs: roundMoneyHalfUp(cogs), line_total: roundMoneyHalfUp(it.quantity * it.unit_price), cost_layers_used: costLayersUsed };
   });
   const subtotal = items.reduce((s: number, i: any) => s + i.line_total, 0);
-  const discount = Math.max(0, body.discount ?? 0);
-  const total = Math.max(0, subtotal - discount);
+  const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
+  const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
   const cogs = items.reduce((s: number, i: any) => s + Number(i.line_cogs ?? (i.quantity * i.purchase_price)), 0);
   const customerBalanceSnapshot = Number(body.previous_balance ?? 0) || 0;
   const previousBalance = (body.include_previous_balance && customerBalanceSnapshot > 0) ||
     (body.apply_customer_credit && customerBalanceSnapshot < 0) ? customerBalanceSnapshot : 0;
   const creditApplied = body.apply_customer_credit && customerBalanceSnapshot < 0
-    ? Math.round(Math.min(total, Math.abs(customerBalanceSnapshot)) * 100) / 100 : 0;
+    ? roundMoneyHalfUp(Math.min(total, Math.abs(customerBalanceSnapshot))) : 0;
   const amountDue = Math.max(0, roundMoneyHalfUp((total - creditApplied)));
   const combinedDue = previousBalance ? Math.max(0, roundMoneyHalfUp((total + previousBalance))) : amountDue;
   const seq = await nextLocalSeq();

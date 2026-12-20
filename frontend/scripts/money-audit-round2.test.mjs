@@ -103,7 +103,7 @@ test("negative expense rejected; stored discount capped at subtotal", () => {
   assert.match(finance, /def capped_discount/);
   assert.match(server, /discount = capped_discount\(subtotal, body\.discount\)/);
   assert.doesNotMatch(server, /discount = max\(0\.0, body\.discount\)/);
-  assert.match(api, /Math\.min\(subtotal, Math\.max\(0, Number\(body\.discount/);
+  assert.match(api, /cappedDiscount\(subtotal, Number\(body\.discount/);
   assert.match(api, /Expense amount cannot be negative/);
   // Real purchase-cost validation (the old match was a sale-create bug:
   // SaleItemIn has unit_price, so it.unit_cost crashed online sale create).

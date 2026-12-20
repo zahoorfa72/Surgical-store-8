@@ -65,6 +65,7 @@ try:
         sale_profit,
         return_profit,
         opening_budget_movement,
+        zero_cost_audit,
     )
 except ImportError:
     from finance_math import (
@@ -88,6 +89,7 @@ except ImportError:
         sale_profit,
         return_profit,
         opening_budget_movement,
+        zero_cost_audit,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -615,16 +617,21 @@ async def _ensure_cost_layers(product: dict) -> list:
         return layers
     if total < qty:
         return _append_cost_layer(layers, qty - total, float(product.get("purchase_price", 0) or 0), None)
+    # Layers exceed authoritative stock: the missing consumption came
+    # from the OLDEST FIFO lots, so keep the newest tail. Keeping the
+    # oldest head valued remaining stock (and next sale COGS) at old
+    # cheap lots: stock 5, layers 5@60 + 5@100 kept 5@60 (COGS 300,
+    # profit overstated) instead of 5@100 (COGS 500).
     result = []
     remaining = qty
-    for layer in layers:
+    for layer in reversed(layers):
         if remaining <= 1e-9:
             break
         take = min(float(layer.get("quantity", 0) or 0), remaining)
         if take > 1e-9:
             result.append({**layer, "quantity": take})
             remaining -= take
-    return result
+    return list(reversed(result))
 
 
 def _consume_cost_layers(layers: list, quantity: float, fallback_unit_cost: float = 0.0) -> tuple[list, float]:
@@ -2043,12 +2050,12 @@ async def create_stock_transfer(body: StockTransferIn, user: Staff):
     elif layered_remaining > source_remaining_qty + 1e-9:
         trimmed = []
         left_to_keep = source_remaining_qty
-        for layer in kept_layers:
+        for layer in reversed(kept_layers):
             take = min(max(0.0, float(layer.get("quantity", 0) or 0)), left_to_keep)
             if take > 1e-9:
                 trimmed.append({**layer, "quantity": take})
                 left_to_keep -= take
-        kept_layers = trimmed
+        kept_layers = list(reversed(trimmed))
     ts = now_iso()
     await db.products.update_one({"_id": ObjectId(source["_id"])}, {"$set": {
         "quantity": round(float(source.get("quantity", 0)) - qty, 8), "cost_layers": kept_layers, "updated_at": ts
@@ -4728,7 +4735,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
             return float(value or 0)
         except (TypeError, ValueError):
             return 0.0
-    gross_revenue = money_round(sum(_num(s.get("subtotal", s.get("total", 0))) for s in sales))
+    gross_revenue = money_round(sum(_num(s.get("subtotal", _num(s.get("total", 0)) + max(0.0, _num(s.get("discount", 0))))) for s in sales))
     sales_revenue = money_round(sum(_num(s.get("total", 0)) for s in sales))
     returns_total = money_round(sum(_num(r.get("refund_total", 0)) for r in returns))
     returns_cogs = money_round(sum(_num(r.get("refund_cogs", 0)) for r in returns))
@@ -5080,6 +5087,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         return on_hand * max(0.0, unit_cost)
 
     inventory_value = money_round(sum(_inventory_value(p) for p in products))
+    zero_cost = zero_cost_audit(sales, products)
     return {
         "range": range,
         "revenue": revenue,
@@ -5138,6 +5146,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "purchase_gross": purchase_total,
         "purchase_returns_total": purchase_returns_total,
         "inventory_value": inventory_value,
+        **zero_cost,
         "product_count": len(products),
         "low_stock": low_stock,
     }
@@ -5534,7 +5543,7 @@ async def _check_partner_allocation_cap(body, exclude_transaction_id=None) -> No
         float(totals["net_profit_before_partner_allocation"])
         - allocated["gross"] - allocated["net"]
     )
-    if body.amount > available_net + 0.005:
+    if money_round(body.amount) > available_net + 0.005:
         raise HTTPException(
             status_code=400,
             detail=f"Allocation exceeds available net profit ({available_net:.2f}).",
@@ -5543,7 +5552,7 @@ async def _check_partner_allocation_cap(body, exclude_transaction_id=None) -> No
         available_gross = money_round(
             float(totals["gross_profit_before_partner_allocation"]) - allocated["gross"]
         )
-        if body.amount > available_gross + 0.005:
+        if money_round(body.amount) > available_gross + 0.005:
             raise HTTPException(
                 status_code=400,
                 detail=f"Allocation exceeds available gross profit ({available_gross:.2f}).",
@@ -5610,7 +5619,7 @@ async def create_partner_transaction(body: PartnerTransactionIn, user: AdminOnly
         rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation")
         paid = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment")
-        if body.amount > allocated - paid + 0.005:
+        if money_round(body.amount) > allocated - paid + 0.005:
             raise HTTPException(status_code=400, detail=f"Payment exceeds unpaid allocated profit ({max(0, allocated-paid):.2f}).")
     created_at = now_iso()
     doc = body.model_dump()
@@ -5646,7 +5655,7 @@ async def update_partner_transaction(transaction_id: str, body: PartnerTransacti
         rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation" and oid(row["_id"]) != transaction_id)
         paid_other = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment" and oid(row["_id"]) != transaction_id)
-        if body.amount > allocated - paid_other + 0.005:
+        if money_round(body.amount) > allocated - paid_other + 0.005:
             raise HTTPException(status_code=400, detail=f"Payment exceeds unpaid allocated profit ({max(0, allocated-paid_other):.2f}).")
     if existing.get("kind") == "profit_allocation" or body.kind == "profit_allocation":
         # Allocated Rs1,000 and Rs800 already paid out: editing the
@@ -5655,7 +5664,7 @@ async def update_partner_transaction(transaction_id: str, body: PartnerTransacti
         rows = dedupe_rows(await db["partner_transactions"].find(partner_query).to_list(None))
         allocated_after = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_allocation" and oid(row["_id"]) != transaction_id)
         if body.kind == "profit_allocation":
-            allocated_after += float(body.amount)
+            allocated_after += money_round(body.amount)
         paid_total = sum(float(row.get("amount", 0) or 0) for row in rows if row.get("kind") == "profit_payment" and oid(row["_id"]) != transaction_id)
         if allocated_after + 0.005 < paid_total:
             raise HTTPException(status_code=400, detail=f"Allocation cannot be reduced below the Rs {paid_total:.2f} already paid to this partner. Reverse the profit payment first.")

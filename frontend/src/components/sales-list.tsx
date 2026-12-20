@@ -15,7 +15,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportProfit } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
-import { activeUniqueRows, returnProfit, saleProfit } from "@/src/utils/report-math";
+import { activeUniqueRows, effectiveSaleDiscount, returnProfit, saleProfit } from "@/src/utils/report-math";
 
 // Shared sales/receipt list used by the Receipts tab (cashier) and the
 // Sales history modal (staff). Admins get inline edit/delete.
@@ -207,7 +207,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                     <View style={styles.financeDetails} testID={`sale-profit-discount-${item.id}`}>
                       {showSellProfitDiscount && (
                         <Text style={styles.finance}>
-                          Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}
+                          Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(effectiveSaleDiscount(item as any)) : effectiveSaleDiscount(item as any))}
                         </Text>
                       )}
                       {!grossHidden && (
