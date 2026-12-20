@@ -473,7 +473,7 @@ export default function Dashboard() {
   const detailSales = sales.filter((x:any) => inDetailRange(x.transaction_date ? x.transaction_date + "T00:00:00" : x.created_at));
   // Effective discount given (subtotal - total); a stored discount above
   // the subtotal floors the total at 0 and the excess is not given.
-  const periodDiscount = detailSales.reduce((sum: number, sale: any) => sum + Math.max(0, Number(sale.subtotal ?? (Number(sale.total ?? 0) + Number(sale.discount ?? 0))) - Number(sale.total ?? 0)), 0);
+  const periodDiscount = Number(data?.discount_total ?? 0); // report period, not detail range
   const detailReturns = returns.filter((x:any) => inDetailRange(x.created_at));
   const detailPurchases = purchases.filter((x:any) => inDetailRange(x.transaction_date ? x.transaction_date + "T00:00:00" : x.created_at));
 
@@ -815,7 +815,8 @@ export default function Dashboard() {
                       <PLRow label="Supplier refunds" value={plusRow(displayFinanceAmount(balanceStatement.supplierRefunds, fakeFinanceDisplay))} muted />
                       {balanceStatement.openingBudget !== 0 && <PLRow label="Opening purchase budget (one time, this period only)" value={plusRow(displayFinanceAmount(balanceStatement.openingBudget, fakeFinanceDisplay))} muted />}                      {balanceSelectedAdjustment !== 0 && <PLRow label="Admin-selected Remaining Balance adjustment" value={(balanceSelectedAdjustment > 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(balanceSelectedAdjustment), fakeFinanceDisplay))} muted />}
                       <View style={styles.plDivider} />
-                      <PLRow label="Remaining balance" value={money(displayFinanceAmount(balanceSelectedRemaining, fakeFinanceDisplay))} bold tone={balanceSelectedRemaining >= 0 ? "success" : "error"} />
+                      <PLRow label="Remaining balance (selected period closing)" value={money(displayFinanceAmount(balanceSelectedRemaining, fakeFinanceDisplay))} bold tone={balanceSelectedRemaining >= 0 ? "success" : "error"} />
+                      <PLRow label="Period movement (closing − opening carried forward)" value={(balanceSelectedRemaining - Number(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore) >= 0 ? "+ " : "- ") + money(displayFinanceAmount(Math.abs(balanceSelectedRemaining - Number(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore)), fakeFinanceDisplay))} muted />
                       <View style={{ marginTop: 12, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.divider }}>
                         <Text style={styles.detailHeader}>All-time remaining balance</Text>
                         <Text style={styles.detailBig}>{money(displayFinanceAmount(balanceAllTime, fakeFinanceDisplay))}</Text>
@@ -855,8 +856,9 @@ export default function Dashboard() {
                       ))}
                     </Card>
                     <Card>
-                      <Text style={styles.detailHeader}>Selected period total</Text>
+                      <Text style={styles.detailHeader}>Selected period closing balance</Text>
                       <Text style={styles.detailBig}>{money(displayFinanceAmount(balanceSelectedRemaining, fakeFinanceDisplay))}</Text>
+                      <Text style={styles.balanceHint}>Period movement {money(displayFinanceAmount(balanceSelectedRemaining - Number(balanceSelectedReport?.remaining_balance_opening_carry ?? openingMovementForBalance.carryBefore), fakeFinanceDisplay))}. Closing = opening carried forward + period movement. All-time can equal selected closing when no movement happened after the selected date.</Text>
                     </Card>
                   </>
                 )}
@@ -1062,9 +1064,9 @@ const useStyles = makeStyles((colors) => ({
   quickBtn: { width: "48%", minHeight: 78, padding: 14, borderRadius: 14, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, justifyContent: "center", gap: 7 },
   quickText: { fontSize: 13, fontWeight: "800", color: colors.onSurface },
   permissionText: { fontSize: 13, lineHeight: 19, color: colors.onSurfaceSecondary },
-  plRow: { flexDirection: "row", justifyContent: "space-between", paddingVertical: 5 },
-  plLabel: { fontSize: 14, color: colors.onSurfaceSecondary },
-  plValue: { fontSize: 14, color: colors.onSurface, fontWeight: "600" },
+  plRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "flex-start", gap: 10, paddingVertical: 5 },
+  plLabel: { flex: 1, fontSize: 14, lineHeight: 19, color: colors.onSurfaceSecondary },
+  plValue: { flexShrink: 0, textAlign: "right", fontSize: 14, lineHeight: 19, color: colors.onSurface, fontWeight: "600" },
   plBold: { fontSize: 17, fontWeight: "800" },
   plDivider: { height: 1, backgroundColor: colors.divider, marginVertical: 6 },
   lowHead: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 10 },

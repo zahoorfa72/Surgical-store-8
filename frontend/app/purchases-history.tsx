@@ -11,7 +11,8 @@ import { isAdmin, useAuth } from "@/src/auth";
 import { Purchase } from "@/src/models";
 import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTime, money, transactionDateIso, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
-import { DateCalendar } from "@/src/components/date-calendar";
+import { DateRangeFilter } from "@/src/components/date-calendar";
+import { dateRangeActive, inDateRange } from "@/src/utils/date-range";
 import { getHiddenSupplierIds } from "@/src/utils/finance-display";
 import { useFakeFinanceDisplay, fakePurchaseTotal, fakePurchaseNetTotal } from "@/src/utils/finance-display";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
@@ -32,8 +33,8 @@ export default function PurchasesHistory() {
   const productsById = new Map(products.map((p: any) => [String(p.id), p]));
   const { data: purchaseReturns } = usePurchaseReturns();
   const [search, setSearch] = useState("");
-  const [date, setDate] = useState("");
-  const [calendarOpen, setCalendarOpen] = useState(false);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
   const [toDelete, setToDelete] = useState<Purchase | null>(null);
   const [busy, setBusy] = useState(false);
   const [hiddenSupplierIds, setHiddenSupplierIds] = useState<string[]>([]);
@@ -74,8 +75,6 @@ export default function PurchasesHistory() {
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
-    const d = date.trim();
-    const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d);
     // Party search must show only the typed supplier: the old fuzzy
     // threshold also matched "Mamo dadu" / "New app transfer" for
     // "Mansoor", so every supplier section stayed on screen.
@@ -84,11 +83,11 @@ export default function PurchasesHistory() {
       q,
       [(p) => p.ref_no, (p) => p.supplier_name],
     );
-    return searchFiltered.filter((p) => {
-      const matchesDate = !validDate || transactionDateIso(p.transaction_date, p.created_at) === d;
-      return matchesDate;
-    });
-  }, [purchases, search, date, hiddenSupplierIds, supplierFilterId]);
+    // From-To range, both dates inclusive; From = To is the old exact
+    // date behaviour. Business date with created_at fallback.
+    return searchFiltered.filter((p) =>
+      inDateRange(transactionDateIso(p.transaction_date, p.created_at), fromDate, toDate));
+  }, [purchases, search, fromDate, toDate, hiddenSupplierIds, supplierFilterId]);
 
   // Group purchases by supplier so each supplier is shown separately, each with
   // its own net (after supplier returns) subtotal.
@@ -97,7 +96,10 @@ export default function PurchasesHistory() {
       if (fakeFinanceDisplay) {
         return sum + fakePurchaseNetTotal(p.items ?? [], Object.fromEntries(products.map((x: any) => [String(x.id), x])), String(p.id), refundByPurchase[p.id] ?? 0);
       }
-      return sum + Number(p.total ?? 0);
+      // Net of supplier returns, same as section headers and rows, so
+      // headline = sum of shown section totals (was gross, so a return
+      // made headline higher than every section added together).
+      return sum + Math.max(0, Number(p.total ?? 0) - (refundByPurchase[p.id] ?? 0));
     }, 0);
   }, [filtered, fakeFinanceDisplay, products, refundByPurchase]);
 
@@ -118,7 +120,11 @@ export default function PurchasesHistory() {
             ), 0)
           : data.reduce((s, p) => s + Number(p.total ?? 0), 0);
         const refunded = data.reduce((s, p) => s + (refundByPurchase[p.id] ?? 0), 0);
-        return { title, data, count: data.length, gross, refunded, net: Math.max(0, gross - refunded) };
+        // Fake gross is already net of refund; subtracting again double-cut.
+        // Real net sums per-purchase nets, matching headline and rows.
+        const net = fakeFinanceDisplay ? gross
+          : data.reduce((s, p) => s + Math.max(0, Number(p.total ?? 0) - (refundByPurchase[p.id] ?? 0)), 0);
+        return { title, data, count: data.length, gross, refunded, net };
       })
       .sort((a, b) => a.title.localeCompare(b.title));
   }, [filtered, refundByPurchase, fakeFinanceDisplay, products]);
@@ -134,7 +140,7 @@ export default function PurchasesHistory() {
     })),
     [sections, collapsedSuppliers],
   );
-  const filterActive = !!search.trim() || !!date.trim() || !!supplierFilterId;
+  const filterActive = !!search.trim() || dateRangeActive(fromDate, toDate) || !!supplierFilterId;
 
   const doDelete = async () => {
     if (!toDelete) return;
@@ -182,12 +188,10 @@ export default function PurchasesHistory() {
           </Pressable>
         )}
       </View>
-      <Pressable style={styles.dateWrap} onPress={() => setCalendarOpen(true)}>
-        <MaterialDesignIcons name="calendar" size={20} color={colors.brandPrimary} />
-        <Text style={styles.searchInput}>{date ? new Date(date+"T12:00:00").toLocaleDateString() : "Select exact date"}</Text>
-        {!!date && <Pressable onPress={(e) => { e.stopPropagation(); setDate(""); }}><Text style={styles.clearDate}>Clear</Text></Pressable>}
-      </Pressable>
-      <DateCalendar visible={calendarOpen} initialIso={date} onSelect={setDate} onClose={() => setCalendarOpen(false)} />
+      <View style={{ marginHorizontal: 16, marginTop: 8 }}>
+        <DateRangeFilter testIDPrefix="purchase-date" fromDate={fromDate} toDate={toDate}
+          onChange={(f, t) => { setFromDate(f); setToDate(t); }} />
+      </View>
       <Pressable testID="purchase-supplier-dropdown" style={styles.dateWrap} onPress={() => setSupplierDropdownOpen(true)}>
         <MaterialDesignIcons name="domain" size={20} color={colors.brandPrimary} />
         <Text style={styles.searchInput}>{selectedSupplier ? `Supplier: ${selectedSupplier.name}` : "Supplier: All suppliers"}</Text>

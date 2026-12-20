@@ -595,3 +595,29 @@ class RemainingBalanceTotalSellMinusGrossTests(unittest.TestCase):
             opening_purchase_budget=178100,
         )
         self.assertEqual(shot["remaining_balance"], 285546.5 - 200000)
+
+
+class AuditDedupeTest(unittest.TestCase):
+    def test_duplicate_partner_allocation_cuts_once(self):
+        row = {"kind": "profit_allocation", "source": "net_profit",
+               "amount": 500, "client_id": "alloc-1"}
+        result = calculate_finance_totals(
+            sales=[{"subtotal": 10000, "total": 10000, "cogs": 7000, "profit": 3000}],
+            returns=[], expenses=[], payments=[], stock_adjustments=[],
+            partner_allocations=[row, dict(row)],
+        )
+        self.assertEqual(result["partner_allocation_net_profit"], 500)
+
+    def test_rb_income_in_out_gross_adjustments(self):
+        result = calculate_finance_totals(
+            sales=[], returns=[], expenses=[], payments=[],
+            stock_adjustments=[
+                {"accounting_target": "remaining_balance",
+                 "remaining_balance_adjustment": 100},
+                {"accounting_target": "remaining_balance",
+                 "remaining_balance_adjustment": -30},
+            ],
+        )
+        self.assertEqual(result["income_in"], 100)
+        self.assertEqual(result["income_out"], 30)
+        self.assertEqual(result["remaining_balance"], 70)

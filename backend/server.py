@@ -2047,18 +2047,18 @@ async def _party_balances() -> dict:
     once here, separately from the sale total.
     """
     balances: dict = {}
-    purchases = await db.purchases.find({"deleted": {"$ne": True}}).to_list(None)
+    purchases = dedupe_rows(await db.purchases.find({"deleted": {"$ne": True}}).to_list(None))
     for p in purchases:
         sid = p.get("supplier_id")
         if sid:
             balances[sid] = balances.get(sid, 0.0) + p.get("total", 0)
     # Supplier returns reduce the amount still owed to the supplier.
-    purchase_returns = await db.purchase_returns.find({"deleted": {"$ne": True}}).to_list(None)
+    purchase_returns = dedupe_rows(await db.purchase_returns.find({"deleted": {"$ne": True}}).to_list(None))
     for r in purchase_returns:
         sid = r.get("supplier_id")
         if sid:
             balances[sid] = balances.get(sid, 0.0) - r.get("refund_total", 0)
-    all_sales = await db.sales.find({"deleted": {"$ne": True}}).to_list(None)
+    all_sales = dedupe_rows(await db.sales.find({"deleted": {"$ne": True}}).to_list(None))
     for s in all_sales:
         cid = s.get("customer_id")
         if not cid:
@@ -2072,7 +2072,7 @@ async def _party_balances() -> dict:
             # Cash sales consume stored customer credit without inventing a cash receipt.
             balances[cid] = balances.get(cid, 0.0) + float(s.get("credit_applied", 0) or 0)
     # Customer returns reduce what the customer owes.
-    sales_returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
+    sales_returns = dedupe_rows(await db.returns.find({"deleted": {"$ne": True}}).to_list(None))
     for r in sales_returns:
         cid = r.get("customer_id")
         if cid:
@@ -2097,7 +2097,7 @@ async def _party_balances() -> dict:
             amt = float(pay.get("amount", 0) or 0)
             adjustment = float(pay.get("adjustment", 0) or 0)
             balances[pid] = balances.get(pid, 0.0) + amt - adjustment
-    transfers = await db.customer_balance_transfers.find({"deleted": {"$ne": True}}).to_list(None)
+    transfers = dedupe_rows(await db.customer_balance_transfers.find({"deleted": {"$ne": True}}).to_list(None))
     return apply_customer_balance_transfers(balances, transfers)
 
 
@@ -4663,7 +4663,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         "deleted": {"$ne": True},
         **transaction_date_query(start, end, tz_offset_minutes),
     }).to_list(None)
-    all_sales = await db.sales.find({"deleted": {"$ne": True}}).to_list(None)
+    all_sales = dedupe_rows(await db.sales.find({"deleted": {"$ne": True}}).to_list(None))
     # Expenses are allocated to the month/day selected by the user.
     # Legacy expenses without transaction_date continue using created_at.
     expenses = await db.expenses.find({
@@ -5017,7 +5017,7 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         _add_day(opening_row.get("_entry_date"), inn=_num(opening_row.get("amount", 0)))
     if _opening_movement["legacy_counted"] and _opening_movement["in_period"]:
         _add_day(None, inn=_opening_movement["in_period"])
-    for r in adjustments_in_period:
+    for r in dedupe_rows(adjustments_in_period):
         if str(r.get("accounting_target") or "none") in ("remaining_balance", "both", "split_50_50", "net_profit_to_remaining_balance"):
             adj = _num(r.get("remaining_balance_adjustment", 0))
             _add_day(_row_date(r, "date"), inn=max(0.0, adj), out=max(0.0, -adj))
@@ -5035,8 +5035,8 @@ async def report_summary(_: Staff, range: str = "today", tz_offset_minutes: int 
         m["income_in"] += row["income_in"]; m["income_out"] += row["income_out"]; m["net"] += row["net"]; m["closing_balance"] = row["closing_balance"]
     rb_monthly = [{"month": m["month"], "income_in": money_round(m["income_in"]), "income_out": money_round(m["income_out"]), "net": money_round(m["net"]), "closing_balance": m["closing_balance"]} for m in (_monthly[k] for k in sorted(_monthly, key=lambda k: (k != "No date", k)))]
 
-    purchase_total = money_round(sum(_num(p.get("total", 0)) for p in purchases))
-    purchase_returns_total = money_round(sum(_num(r.get("refund_total", 0)) for r in purchase_returns))
+    purchase_total = money_round(sum(_num(p.get("total", 0)) for p in dedupe_rows(purchases)))
+    purchase_returns_total = money_round(sum(_num(r.get("refund_total", 0)) for r in dedupe_rows(purchase_returns)))
     purchase_net = money_round(purchase_total - purchase_returns_total)
 
     # Values returned by the report must always be explicitly derived here.

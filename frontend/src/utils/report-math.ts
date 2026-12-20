@@ -67,7 +67,10 @@ export function partnerAllocationSource(row: PartnerAllocationRow): "gross" | "n
 
 export function partnerAllocationTotals(rows: PartnerAllocationRow[] = []) {
   const totals = { gross: 0, net: 0, other: 0 };
+  const seen = new Set<string>();
   for (const row of rows ?? []) {
+    const cid = String((row as any).client_id ?? "").trim();
+    if (cid) { if (seen.has(cid)) continue; seen.add(cid); }
     const source = partnerAllocationSource(row);
     if (source) totals[source] += Number(row.amount ?? 0) || 0;
   }
