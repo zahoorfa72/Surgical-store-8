@@ -3112,15 +3112,10 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
         for pid in set(requested) | set(old_qty)
     )
     if same_inventory:
-        old_cost_by_product: dict[str, float] = {}
         old_layers_by_product: dict[str, list] = {}
         for old in sale.get("items", []):
             pid = old["product_id"]
-            old_qty_line = float(old.get("quantity", 0) or 0)
-            line_cost = float(old.get("line_cogs", old_qty_line * float(old.get("purchase_price", 0) or 0)) or 0)
-            old_cost_by_product[pid] = old_cost_by_product.get(pid, 0.0) + line_cost
-            original_layers = _sale_item_cost_layers(old)
-            old_layers_by_product.setdefault(pid, []).extend(original_layers)
+            old_layers_by_product.setdefault(pid, []).extend(_sale_item_cost_layers(old))
         used_quantity_by_product: dict[str, float] = {}
         items = []
         subtotal = 0.0
@@ -3129,9 +3124,16 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             if not p:
                 raise HTTPException(status_code=400, detail="Product not found in cart")
             line_total = money_round(float(it.quantity) * float(it.unit_price))
-            product_qty = old_qty.get(it.product_id, 0.0)
-            unit_cost = old_cost_by_product.get(it.product_id, 0.0) / product_qty if product_qty > 0 else 0.0
-            line_cogs = money_round(float(it.quantity) * unit_cost)
+            cost_layers_used = _cost_layer_slice(
+                old_layers_by_product.get(it.product_id, []),
+                used_quantity_by_product.get(it.product_id, 0.0),
+                float(it.quantity),
+            )
+            line_cogs = money_round(sum(
+                float(layer.get("quantity", 0) or 0) * float(layer.get("unit_cost", 0) or 0)
+                for layer in cost_layers_used
+            ))
+            unit_cost = line_cogs / float(it.quantity) if float(it.quantity) > 0 else 0.0
             subtotal += line_total
             items.append({
                 "product_id": it.product_id,
@@ -3140,11 +3142,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 "unit_price": it.unit_price,
                 "purchase_price": round(unit_cost, 8),
                 "line_cogs": line_cogs,
-                "cost_layers_used": _cost_layer_slice(
-                    old_layers_by_product.get(it.product_id, []),
-                    used_quantity_by_product.get(it.product_id, 0.0),
-                    float(it.quantity),
-                ),
+                "cost_layers_used": cost_layers_used,
                 "line_total": line_total,
             })
             used_quantity_by_product[it.product_id] = used_quantity_by_product.get(it.product_id, 0.0) + float(it.quantity)
