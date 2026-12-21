@@ -3183,6 +3183,8 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                     lot.get("batch_number", ""),
                     lot.get("expiry_date"),
                     lot.get("non_expiring", False),
+                    lot.get("cost_unverified", False),
+                    lot.get("cost_issue"),
                 )
         product_states[product_id] = {
             "product": product,
