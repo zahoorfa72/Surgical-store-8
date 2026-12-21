@@ -743,6 +743,7 @@ def _sale_item_cost_layers(item: dict) -> list:
     if quantity <= 1e-9:
         return []
     raw_layers = item.get("cost_layers_used") or []
+    raw_quantity = sum(max(0.0, float(x.get("quantity", 0) or 0)) for x in raw_layers)
     layers = []
     remaining = quantity
     for raw in raw_layers:
@@ -753,6 +754,12 @@ def _sale_item_cost_layers(item: dict) -> list:
             remaining -= take
         if remaining <= 1e-9:
             break
+    if raw_quantity > quantity + 1e-9:
+        # The stored snapshot claims more units than the invoice sold. We
+        # cannot know which costs belong to this line, so retain the cost
+        # amounts for historical refunds but do not certify the restored lot.
+        layers = [{**layer, "cost_unverified": True,
+                   "cost_issue": "legacy_sale_cost_snapshot_quantity_mismatch"} for layer in layers]
     if remaining > 1e-9:
         recorded_cogs = item.get("line_cogs")
         if recorded_cogs is None:
@@ -837,6 +844,8 @@ def _remove_cost_layer_composition(layers: list, used_layers: list) -> list:
             if str(layer.get("expiry_date") or "") != str(used.get("expiry_date") or ""):
                 continue
             if bool(layer.get("non_expiring", False)) != bool(used.get("non_expiring", False)):
+                continue
+            if bool(layer.get("cost_unverified", False)) != bool(used.get("cost_unverified", False)):
                 continue
             available = max(0.0, float(layer.get("quantity", 0) or 0))
             take = min(available, remaining)
