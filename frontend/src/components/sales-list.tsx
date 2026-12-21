@@ -7,7 +7,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 
 import { apiRequest } from "@/src/api";
 import { storage } from "@/src/utils/storage";
-import { useSales, useReturns, qk } from "@/src/data";
+import { useSales, useReturns, useParties, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { Sale } from "@/src/models";
 import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTime, money, transactionDateIso, useToast } from "@/src/ui";
@@ -16,6 +16,7 @@ import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportProfit } from "@/sr
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 import { activeUniqueRows, effectiveSaleDiscount, returnProfit, saleProfit } from "@/src/utils/report-math";
+import { partyNameMap, resolvePartyName, sortNewestFirst } from "@/src/utils/ledger-groups";
 
 // Shared sales/receipt list used by the Receipts tab (cashier) and the
 // Sales history modal (staff). Admins get inline edit/delete.
@@ -34,6 +35,12 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
 
   const { data: rawSales, isLoading } = useSales(); const sales = activeUniqueRows(rawSales ?? []);
   const { data: rawReturns } = useReturns(); const returns = activeUniqueRows(rawReturns ?? []);
+  const { data: customerParties } = useParties("customer");
+  const customerNamesById = useMemo(() => partyNameMap(customerParties ?? []), [customerParties]);
+  const customerDisplayName = (sale: Sale) => resolvePartyName({
+    id: (sale as any).customer_id, partiesById: customerNamesById,
+    snapshots: [sale.customer_name], fallback: "Walk-in customer",
+  });
   const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
   useFocusEffect(useCallback(() => {
     let active = true;
@@ -75,13 +82,14 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
     const searchFiltered = nameSearchFilter(
       sales ?? [],
       q,
-      [(s) => s.invoice_no, (s) => s.customer_name],
+      [(s) => s.invoice_no, (s) => customerDisplayName(s), (s) => s.customer_name],
     );
-    return searchFiltered.filter((s) => {
+    // Newest sale on top, old below, search/date filters keep that order.
+    return sortNewestFirst(searchFiltered.filter((s) => {
       const matchesDate = !validDate || transactionDateIso(s.transaction_date, s.created_at) === d;
       return matchesDate;
-    });
-  }, [sales, search, date]);
+    }));
+  }, [sales, search, date, customerNamesById]);
 
   const doDelete = async () => {
     if (!toDelete) return;
@@ -198,7 +206,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                     )}
                   </View>
                   <Text style={styles.meta}>
-                    {item.customer_name} · {formatTransactionDateTime(item.transaction_date, item.created_at)}
+                    {customerDisplayName(item)} · {formatTransactionDateTime(item.transaction_date, item.created_at)}
                   </Text>
                   <Text style={styles.sub}>
                     {item.items.length} item(s) · by {item.cashier_name}

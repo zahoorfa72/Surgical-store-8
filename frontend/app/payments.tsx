@@ -22,7 +22,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { getHiddenSupplierIds, useFakeFinanceDisplay, fakePurchaseNetTotal, fakePaymentAmount, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { addAppNotification } from "@/src/notification-center";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
-import { groupLedgerByParty } from "@/src/utils/ledger-groups";
+import { compareNewestFirst, groupLedgerByParty, partyNameMap, resolvePartyName } from "@/src/utils/ledger-groups";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
 
 function sanitizeNonNegativeAmount(value: string): string {
@@ -165,7 +165,34 @@ export default function Payments() {
   const pickReceiptPhoto = async () => { const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], allowsEditing: true, quality: 0.55, base64: true, exif: false }); if (result.canceled) return; const asset = result.assets[0]; if (!asset?.base64) { toast("Could not read the receipt photo", "error"); return; } if (asset.base64.length > 4_000_000) { toast("Photo is too large. Please choose a smaller receipt photo.", "error"); return; } setReceiptPhoto("data:image/jpeg;base64," + asset.base64); };
   const removeReceiptPhoto = () => setReceiptPhoto(null);
 
-  const allVisibleParties = useMemo(() => isSupplier ? safeParties.filter((p) => !hiddenSupplierIds.includes(p.id)) : safeParties, [parties, isSupplier, hiddenSupplierIds]);
+  // Party display names: party record first, then name snapshots on
+  // purchases/payments/sales rows — never a raw local-parties-* id.
+  const snapshotNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (id: any, name: any) => {
+      const key = String(id ?? "").trim();
+      if (key && !map.has(key)) {
+        const resolved = resolvePartyName({ id: key, snapshots: [name], fallback: "" });
+        if (resolved) map.set(key, resolved);
+      }
+    };
+    for (const row of safePurchases as any[]) add(row.supplier_id, row.supplier_name);
+    for (const row of safePayments as any[]) add(row.party_id, row.party_name);
+    for (const row of safeSales as any[]) add(row.customer_id, row.customer_name);
+    return map;
+  }, [safePurchases, safePayments, safeSales]);
+  const partiesById = useMemo(() => {
+    const map = partyNameMap(safeParties);
+    for (const [id, name] of snapshotNamesById) if (!map.has(id)) map.set(id, name);
+    return map;
+  }, [safeParties, snapshotNamesById]);
+  const partyDisplayName = (party: Party) => resolvePartyName({
+    id: party.id, partiesById, snapshots: [party.name],
+    fallback: isSupplier ? "Unknown supplier" : "Unknown customer",
+  });
+  const allVisibleParties = useMemo(() => (isSupplier ? safeParties.filter((p) => !hiddenSupplierIds.includes(p.id)) : safeParties)
+    .map((party) => ({ ...party, name: partyDisplayName(party) })),
+  [parties, isSupplier, hiddenSupplierIds, partiesById]);
   const visibleParties = useMemo(
     () => selectedPartyId ? allVisibleParties.filter((p) => p.id === selectedPartyId) : allVisibleParties,
     [allVisibleParties, selectedPartyId],
@@ -403,6 +430,7 @@ export default function Payments() {
       const adj = fakeFinanceDisplay ? fakePaymentAmount(p.adjustment ?? 0, String(p.id) + ":adjustment") : Number(p.adjustment ?? 0);
       return -paymentBalanceEffect(p.kind, amt, adj);
     },
+    { partiesById, fallbackName: isSupplier ? "Unknown supplier" : "Unknown customer" },
   );
   // Supplier purchases are payable ledger entries. They create the supplier
   // balance when purchased; only a recorded Pay entry settles/cuts cash.
@@ -422,6 +450,7 @@ export default function Payments() {
         : Number(p.total ?? 0) - refunded;
       return fakeFinanceDisplay ? fakeDisplayAmount(net) : net;
     },
+    { partiesById, fallbackName: "Unknown supplier" },
   ).map((group) => {
     const party = visibleParties.find((x) => x.id === group.id);
     return {
@@ -667,7 +696,7 @@ export default function Payments() {
                           return (
                             <View key={`purchase-payable-${p.id}`} style={styles.ledgerRow}>
                               <View style={{ flex: 1 }}>
-                                <Text style={styles.ledgerName}>{p.supplier_name}</Text>
+                                <Text style={styles.ledgerName}>{group.name}</Text>
                                 <Text style={styles.ledgerMeta}>
                                   {p.ref_no} · {formatDate(transactionDateIso(p.transaction_date, p.created_at) + "T12:00:00")}
                                   {refunded > 0 ? ` · returned ${money(fakeFinanceDisplay ? fakeDisplayAmount(refunded) : refunded)}` : " · Purchase added to supplier balance"}
@@ -753,11 +782,11 @@ export default function Payments() {
               {!isSupplier && rangeTransfers.length > 0 && (
                 <>
                   <Text style={styles.sectionTitle}>Customer balance transfer history</Text>
-                  {rangeTransfers.map((transfer) => (
+                  {[...rangeTransfers].sort(compareNewestFirst).map((transfer) => (
                     <View key={transfer.id} style={styles.ledgerRow} testID={`customer-transfer-${transfer.id}`}>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.ledgerName}>
-                          {transfer.from_party_name} → {transfer.to_party_name}
+                          {resolvePartyName({ id: (transfer as any).from_party_id, partiesById, snapshots: [transfer.from_party_name], fallback: "Unknown customer" })} → {resolvePartyName({ id: (transfer as any).to_party_id, partiesById, snapshots: [transfer.to_party_name], fallback: "Unknown customer" })}
                         </Text>
                         <Text style={styles.ledgerMeta}>
                           {transfer.balance_type === "customer_credit" ? "Customer credit moved" : "Outstanding balance moved"}
@@ -806,7 +835,7 @@ export default function Payments() {
                 if (historyFromDate && date < historyFromDate) return false;
                 if (historyToDate && date > historyToDate) return false;
                 return isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund";
-              }).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map((p) => {
+              }).sort(compareNewestFirst).map((p) => {
                 const refund = isRefundKind(p.kind);
                 return <View key={p.id} style={styles.ledgerRow} testID={`history-payment-${p.id}`}>
                   <View style={{ flex: 1 }}>

@@ -6,7 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { apiRequest } from "@/src/api";
-import { usePurchases, usePurchaseReturns, useProducts, qk } from "@/src/data";
+import { usePurchases, usePurchaseReturns, useProducts, useParties, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { Purchase } from "@/src/models";
 import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTime, money, transactionDateIso, useToast } from "@/src/ui";
@@ -17,6 +17,7 @@ import { getHiddenSupplierIds } from "@/src/utils/finance-display";
 import { useFakeFinanceDisplay, fakePurchaseTotal, fakePurchaseNetTotal } from "@/src/utils/finance-display";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 import { activeUniqueRows } from "@/src/utils/report-math";
+import { partyNameMap, resolvePartyName, sortNewestFirst } from "@/src/utils/ledger-groups";
 
 export default function PurchasesHistory() {
   const styles = useStyles();
@@ -33,6 +34,14 @@ export default function PurchasesHistory() {
   const { data: rawProducts = [] } = useProducts(); const products = activeUniqueRows(rawProducts);
   const productsById = new Map(products.map((p: any) => [String(p.id), p]));
   const { data: rawPurchaseReturns } = usePurchaseReturns(); const purchaseReturns = activeUniqueRows(rawPurchaseReturns ?? []);
+  const { data: supplierParties } = useParties("supplier");
+  const supplierNamesById = useMemo(() => partyNameMap(supplierParties ?? []), [supplierParties]);
+  // Header/dropdown/row name: party record, then purchase snapshot, never
+  // the raw local-parties-* id the screenshot showed as group title.
+  const supplierDisplayName = (purchase: Purchase) => resolvePartyName({
+    id: purchase.supplier_id, partiesById: supplierNamesById,
+    snapshots: [purchase.supplier_name], fallback: "Unknown supplier",
+  });
   const [search, setSearch] = useState("");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
@@ -62,12 +71,13 @@ export default function PurchasesHistory() {
     const byId = new Map<string, { id: string; name: string; count: number }>();
     for (const p of purchases ?? []) {
       if (!p.supplier_id || hiddenSupplierIds.includes(p.supplier_id)) continue;
-      const row = byId.get(p.supplier_id) ?? { id: p.supplier_id, name: p.supplier_name || "—", count: 0 };
+      const row = byId.get(p.supplier_id) ?? { id: p.supplier_id, name: supplierDisplayName(p), count: 0 };
+      if (row.name === "Unknown supplier") row.name = supplierDisplayName(p);
       row.count += 1;
       byId.set(p.supplier_id, row);
     }
     return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [purchases, hiddenSupplierIds]);
+  }, [purchases, hiddenSupplierIds, supplierNamesById]);
   const selectedSupplier = supplierOptions.find((x) => x.id === supplierFilterId) ?? null;
   const dropdownSuppliers = useMemo(
     () => nameSearchFilter(supplierOptions, supplierDropdownSearch, [(x) => x.name]),
@@ -82,13 +92,14 @@ export default function PurchasesHistory() {
     const searchFiltered = nameSearchFilter(
       (purchases ?? []).filter((p) => !(p.supplier_id && hiddenSupplierIds.includes(p.supplier_id)) && (!supplierFilterId || p.supplier_id === supplierFilterId)),
       q,
-      [(p) => p.ref_no, (p) => p.supplier_name],
+      [(p) => p.ref_no, (p) => supplierDisplayName(p), (p) => p.supplier_name],
     );
     // From-To range, both dates inclusive; From = To is the old exact
     // date behaviour. Business date with created_at fallback.
-    return searchFiltered.filter((p) =>
-      inDateRange(transactionDateIso(p.transaction_date, p.created_at), fromDate, toDate));
-  }, [purchases, search, fromDate, toDate, hiddenSupplierIds, supplierFilterId]);
+    // Newest purchase on top, old below — also inside each supplier group.
+    return sortNewestFirst(searchFiltered.filter((p) =>
+      inDateRange(transactionDateIso(p.transaction_date, p.created_at), fromDate, toDate)));
+  }, [purchases, search, fromDate, toDate, hiddenSupplierIds, supplierFilterId, supplierNamesById]);
 
   // Group purchases by supplier so each supplier is shown separately, each with
   // its own net (after supplier returns) subtotal.
@@ -107,11 +118,13 @@ export default function PurchasesHistory() {
   const sections = useMemo(() => {
     const bySupplier: Record<string, Purchase[]> = {};
     for (const p of filtered) {
-      const key = p.supplier_id || p.supplier_name || "—";
+      const key = p.supplier_id || supplierDisplayName(p);
       (bySupplier[key] ||= []).push(p);
     }
     return Object.entries(bySupplier)
-      .map(([title, data]) => {
+      .map(([key, unsorted]) => {
+        const data = sortNewestFirst(unsorted);
+        const title = supplierDisplayName(data[0]);
         const gross = fakeFinanceDisplay
           ? data.reduce((s, p) => s + fakePurchaseNetTotal(
               p.items ?? [],
@@ -125,10 +138,10 @@ export default function PurchasesHistory() {
         // Real net sums per-purchase nets, matching headline and rows.
         const net = fakeFinanceDisplay ? gross
           : data.reduce((s, p) => s + Math.max(0, Number(p.total ?? 0) - (refundByPurchase[p.id] ?? 0)), 0);
-        return { title, data, count: data.length, gross, refunded, net };
+        return { key, title, data, count: data.length, gross, refunded, net };
       })
       .sort((a, b) => a.title.localeCompare(b.title));
-  }, [filtered, refundByPurchase, fakeFinanceDisplay, products]);
+  }, [filtered, refundByPurchase, fakeFinanceDisplay, products, supplierNamesById]);
 
   // A collapsed section must contribute NO rows to the SectionList.
   // Returning null from renderItem still creates a list cell per hidden
@@ -137,7 +150,7 @@ export default function PurchasesHistory() {
   const visibleSections = useMemo(
     () => sections.map((section) => ({
       ...section,
-      data: collapsedSuppliers.has(section.title) ? [] : section.data,
+      data: collapsedSuppliers.has(section.key) ? [] : section.data,
     })),
     [sections, collapsedSuppliers],
   );
@@ -258,7 +271,7 @@ export default function PurchasesHistory() {
               testID={`supplier-group-${section.title}`}
               onPress={() => setCollapsedSuppliers((prev) => {
                 const next = new Set(prev);
-                if (next.has(section.title)) next.delete(section.title); else next.add(section.title);
+                if (next.has(section.key)) next.delete(section.key); else next.add(section.key);
                 return next;
               })}
             >
@@ -272,7 +285,7 @@ export default function PurchasesHistory() {
                   <Text style={styles.supplierRefund}>refund -{money(section.refunded)}</Text>
                 )}
               </View>
-              <MaterialDesignIcons name={collapsedSuppliers.has(section.title) ? "chevron-down" : "chevron-up"} size={22} color={colors.muted} />
+              <MaterialDesignIcons name={collapsedSuppliers.has(section.key) ? "chevron-down" : "chevron-up"} size={22} color={colors.muted} />
             </Pressable>
           )}
           renderItem={({ item }) => {
@@ -304,7 +317,7 @@ export default function PurchasesHistory() {
                     )}
                   </View>
                   <Text style={styles.meta}>
-                    {item.supplier_name} · {formatTransactionDateTime(item.transaction_date, item.created_at)}
+                    {supplierDisplayName(item)} · {formatTransactionDateTime(item.transaction_date, item.created_at)}
                   </Text>
                   <Text style={styles.sub}>{item.items.length} item(s) · by {item.user_name}</Text>
                 </View>
