@@ -229,11 +229,29 @@ export function num(value: unknown): number {
 /** Sale profit = total after discount - COGS. Recompute when COGS is
  * present; a stored profit left stale by edit/restore (800 total, 600
  * cogs, stored 400) overstated Gross by 200. Stored is legacy fallback. */
-export function saleProfit(row: { profit?: number; total?: number; cogs?: number }): number {
-  return row.cogs == null && row.profit != null ? num(row.profit) : num(row.total) - num(row.cogs);
+type CostSnapshotLine = { quantity?: number; line_cogs?: number | null; purchase_price?: number | null };
+function itemCostTotal(items?: CostSnapshotLine[]): number | null {
+  if (!Array.isArray(items) || !items.length) return null;
+  const hasCost = items.some((item) => item.line_cogs != null || item.purchase_price != null);
+  if (!hasCost) return null;
+  return roundMoneyHalfUp(items.reduce((total, item) => {
+    const quantity = Math.max(0, num(item.quantity));
+    return total + (item.line_cogs != null
+      ? num(item.line_cogs)
+      : quantity * Math.max(0, num(item.purchase_price)));
+  }, 0));
 }
-export function returnProfit(row: { refund_profit?: number; refund_total?: number; refund_cogs?: number }): number {
-  return row.refund_cogs == null && row.refund_profit != null ? num(row.refund_profit) : num(row.refund_total) - num(row.refund_cogs);
+export function saleProfit(row: { profit?: number; total?: number; cogs?: number | null; items?: CostSnapshotLine[] }): number {
+  if (row.cogs != null) return num(row.total) - num(row.cogs);
+  const itemCost = itemCostTotal(row.items);
+  if (itemCost != null) return num(row.total) - itemCost;
+  return row.profit != null ? num(row.profit) : num(row.total);
+}
+export function returnProfit(row: { refund_profit?: number; refund_total?: number; refund_cogs?: number | null; items?: CostSnapshotLine[] }): number {
+  if (row.refund_cogs != null) return num(row.refund_total) - num(row.refund_cogs);
+  const itemCost = itemCostTotal(row.items);
+  if (itemCost != null) return num(row.refund_total) - itemCost;
+  return row.refund_profit != null ? num(row.refund_profit) : num(row.refund_total);
 }
 /** Missing/unknown legacy expense bucket displays as operating, so it
  * must also cut Net Profit as operating (was excluded, Net too high). */
