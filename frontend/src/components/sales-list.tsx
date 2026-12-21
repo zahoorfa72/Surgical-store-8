@@ -158,20 +158,12 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
             const refunded = refundBySale[item.id] ?? 0;
             const refundedProfit = refundProfitBySale[item.id] ?? 0;
             const net = Math.max(0, Number(item.total ?? 0) - refunded);
-            const storedProfit = Number(item.profit);
-            const itemCost = (item.items ?? []).reduce((sum: number, line: any) => {
-              const quantity = Math.max(0, Number(line.quantity ?? 0));
-              const unitCost = Math.max(0, Number(line.purchase_price ?? 0));
-              const lineCost = Number.isFinite(Number(line.line_cogs))
-                ? Math.max(0, Number(line.line_cogs))
-                : quantity * unitCost;
-              return sum + lineCost;
-            }, 0);
-            const originalProfit = item.profit !== null && item.profit !== undefined && Number.isFinite(storedProfit)
-              ? storedProfit
-              : Number(item.total ?? 0) - Number(item.cogs ?? itemCost);
-            const saleProfit = originalProfit - refundedProfit;
-            const displayedSaleProfit = fakeFinanceDisplay ? fakeReportProfit({ revenue: net }) : saleProfit;
+            // Use the shared accounting helper so discounted net sales and
+            // recorded COGS take precedence over any stale stored profit.
+            // The helper retains stored profit only for legacy rows without COGS.
+            const originalProfit = saleProfit(item as any);
+            const netSaleProfit = originalProfit - refundedProfit;
+            const displayedSaleProfit = fakeFinanceDisplay ? fakeReportProfit({ revenue: net }) : netSaleProfit;
             return (
               <Pressable
                 testID={`receipt-row-${item.id}`}
