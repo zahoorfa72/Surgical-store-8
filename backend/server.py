@@ -607,7 +607,9 @@ async def _ensure_cost_layers(product: dict) -> list:
                       and abs(float(x.get("unit_cost", 0) or 0) - float(layer.get("unit_cost", 0) or 0)) <= 1e-8
                       and str(x.get("batch_number") or "") == str(layer.get("batch_number") or "")
                       and str(x.get("expiry_date") or "") == str(layer.get("expiry_date") or "")
-                      and bool(x.get("non_expiring", False)) == bool(layer.get("non_expiring", False))), None)
+                      and bool(x.get("non_expiring", False)) == bool(layer.get("non_expiring", False))
+                       and bool(x.get("cost_unverified", False)) == bool(layer.get("cost_unverified", False))
+                       and str(x.get("cost_issue") or "") == str(layer.get("cost_issue") or "")), None)
         if match is None:
             layers.append(layer)
         else:
@@ -808,7 +810,8 @@ def _remove_cost_layer_composition(layers: list, used_layers: list) -> list:
 
 async def _save_cost_layers(product_id: str, layers: list):
     clean = [
-        {"quantity": round(float(x.get("quantity", 0)), 8), "unit_cost": round(float(x.get("unit_cost", 0)), 8), "purchase_id": x.get("purchase_id"), "batch_number": x.get("batch_number", ""), "expiry_date": x.get("expiry_date"), "non_expiring": bool(x.get("non_expiring", False)), "non_expiring": bool(x.get("non_expiring", False))}
+        {"quantity": round(float(x.get("quantity", 0)), 8), "unit_cost": round(float(x.get("unit_cost", 0)), 8), "purchase_id": x.get("purchase_id"), "batch_number": x.get("batch_number", ""), "expiry_date": x.get("expiry_date"), "non_expiring": bool(x.get("non_expiring", False)),
+         **({"cost_unverified": True, "cost_issue": x.get("cost_issue") or "unverified_cost"} if x.get("cost_unverified") else {})}
         for x in layers if float(x.get("quantity", 0) or 0) > 1e-9
     ]
     await db.products.update_one(
@@ -1491,7 +1494,8 @@ def product_public(d: dict) -> ProductOut:
         low_stock_threshold=max(0.0, float(d.get("low_stock_threshold", 5) or 0)),
         expiry_date=d.get("expiry_date"),
         cost_layers=[
-            {"quantity": round(float(x.get("quantity", 0) or 0), 8), "unit_cost": round(float(x.get("unit_cost", 0) or 0), 8), "purchase_id": x.get("purchase_id"), "batch_number": x.get("batch_number", ""), "expiry_date": x.get("expiry_date"), "non_expiring": bool(x.get("non_expiring", False))}
+            {"quantity": round(float(x.get("quantity", 0) or 0), 8), "unit_cost": round(float(x.get("unit_cost", 0) or 0), 8), "purchase_id": x.get("purchase_id"), "batch_number": x.get("batch_number", ""), "expiry_date": x.get("expiry_date"), "non_expiring": bool(x.get("non_expiring", False)),
+              **({"cost_unverified": True, "cost_issue": x.get("cost_issue") or "unverified_cost"} if x.get("cost_unverified") else {})}
             for x in (d.get("cost_layers") or []) if float(x.get("quantity", 0) or 0) > 1e-9
         ],
         # Negative quantity is valid only for an explicit forced sale; keep it visible so inventory shows the real deficit.
@@ -1655,14 +1659,14 @@ async def list_stock_movements(_: Staff, product_id: Optional[str] = None):
         for item in sale.get("items", []):
             lots = item.get("cost_layers_used") or [{"quantity": item.get("quantity", 0)}]
             for lot in lots:
-                add(item.get("product_id"), -float(lot.get("quantity", 0) or 0), "sale", sale.get("invoice_no"), sale.get("created_at"), sale.get("cashier_name"), "Stock sold", lot.get("batch_number"), lot.get("expiry_date"), lot.get("non_expiring", False))
+                add(item.get("product_id"), -float(lot.get("quantity", 0) or 0), "sale", sale.get("invoice_no"), sale.get("created_at"), sale.get("cashier_name"), "Stock sold", lot.get("batch_number"), lot.get("expiry_date"), lot.get("non_expiring", False), lot.get("cost_unverified", False), lot.get("cost_issue"))
 
     returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
     for row in returns:
         for item in row.get("items", []):
             lots = item.get("cost_layers_used") or [{"quantity": item.get("quantity", 0)}]
             for lot in lots:
-                add(item.get("product_id"), lot.get("quantity", 0), "customer_return", row.get("ref_no") or row.get("sale_id"), row.get("created_at"), row.get("user_name"), row.get("reason", "Customer return"), lot.get("batch_number"), lot.get("expiry_date"), lot.get("non_expiring", False))
+                add(item.get("product_id"), lot.get("quantity", 0), "customer_return", row.get("ref_no") or row.get("sale_id"), row.get("created_at"), row.get("user_name"), row.get("reason", "Customer return"), lot.get("batch_number"), lot.get("expiry_date"), lot.get("non_expiring", False), lot.get("cost_unverified", False), lot.get("cost_issue"))
 
     purchase_returns = await db.purchase_returns.find({"deleted": {"$ne": True}}).to_list(None)
     for row in purchase_returns:
@@ -1942,7 +1946,8 @@ async def edit_inventory_adjustment(adjustment_id: str, body: InventoryAdjustmen
          "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
          "purchase_id": layer.get("purchase_id"),
          "batch_number": layer.get("batch_number", ""),
-         "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)), "non_expiring": bool(layer.get("non_expiring", False))}
+         "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)),
+          **({"cost_unverified": True, "cost_issue": layer.get("cost_issue") or "unverified_cost"} if layer.get("cost_unverified") else {})}
         for layer in next_layers if float(layer.get("quantity", 0) or 0) > 1e-9
     ]
 
@@ -3970,7 +3975,7 @@ async def create_return(body: ReturnIn, user: Staff):
         layers = await _ensure_cost_layers(prod or {})
         original_layers = it.get("cost_layers_used") or [{"quantity": it["quantity"], "unit_cost": it.get("purchase_price", 0), "purchase_id": None}]
         for lot in original_layers:
-            layers = _append_cost_layer(layers, float(lot.get("quantity", 0) or 0), float(lot.get("unit_cost", 0) or 0), lot.get("purchase_id"), lot.get("batch_number", ""), lot.get("expiry_date"), lot.get("non_expiring", False))
+            layers = _append_cost_layer(layers, float(lot.get("quantity", 0) or 0), float(lot.get("unit_cost", 0) or 0), lot.get("purchase_id"), lot.get("batch_number", ""), lot.get("expiry_date"), lot.get("non_expiring", False), lot.get("cost_unverified", False), lot.get("cost_issue"))
         await db.products.update_one(
             {"_id": ObjectId(it["product_id"])},
             {"$inc": {"quantity": it["quantity"]}, "$set": {"cost_layers": layers, "updated_at": now_iso()}},
@@ -4257,6 +4262,8 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
                     lot.get("batch_number", ""),
                     lot.get("expiry_date"),
                     lot.get("non_expiring", False),
+                    lot.get("cost_unverified", False),
+                    lot.get("cost_issue"),
                 )
             pending_items.append({
                 "product_id": product_id,
@@ -4311,7 +4318,8 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
              "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
              "purchase_id": layer.get("purchase_id"),
              "batch_number": layer.get("batch_number", ""),
-             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False))}
+             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)),
+              **({"cost_unverified": True, "cost_issue": layer.get("cost_issue") or "unverified_cost"} if layer.get("cost_unverified") else {})}
             for layer in state["layers"] if float(layer.get("quantity", 0) or 0) > 1e-9
         ]
         await db.products.update_one(
@@ -4367,7 +4375,8 @@ async def delete_return(return_id: str, _: AdminOnly):
              "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
              "purchase_id": layer.get("purchase_id"),
              "batch_number": layer.get("batch_number", ""),
-             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False))}
+             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)),
+              **({"cost_unverified": True, "cost_issue": layer.get("cost_issue") or "unverified_cost"} if layer.get("cost_unverified") else {})}
             for layer in state["layers"] if float(layer.get("quantity", 0) or 0) > 1e-9
         ]
         await db.products.update_one(
@@ -4447,6 +4456,8 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
                     lot.get("batch_number", ""),
                     lot.get("expiry_date"),
                     lot.get("non_expiring", False),
+                    lot.get("cost_unverified", False),
+                    lot.get("cost_issue"),
                 )
             restored_qty += old_qty
         product_states[product_id] = {
@@ -4529,7 +4540,8 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
              "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
              "purchase_id": layer.get("purchase_id"),
              "batch_number": layer.get("batch_number", ""),
-             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False))}
+             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)),
+              **({"cost_unverified": True, "cost_issue": layer.get("cost_issue") or "unverified_cost"} if layer.get("cost_unverified") else {})}
             for layer in state["layers"] if float(layer.get("quantity", 0) or 0) > 1e-9
         ]
         await db.products.update_one(
@@ -4594,7 +4606,8 @@ async def delete_purchase_return(return_id: str, _: AdminOnly):
              "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
              "purchase_id": layer.get("purchase_id"),
              "batch_number": layer.get("batch_number", ""),
-             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False))}
+             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)),
+              **({"cost_unverified": True, "cost_issue": layer.get("cost_issue") or "unverified_cost"} if layer.get("cost_unverified") else {})}
             for layer in state["layers"] if float(layer.get("quantity", 0) or 0) > 1e-9
         ]
         await db.products.update_one(
