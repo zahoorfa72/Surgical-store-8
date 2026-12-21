@@ -731,6 +731,47 @@ def _cost_layer_slice(layers: list, skip_quantity: float, quantity: float) -> li
     return result
 
 
+def _sale_item_cost_layers(item: dict) -> list:
+    """Return a complete cost snapshot for a historical sale line.
+
+    Older invoices may have no lot snapshot or a partial one. Preserve their
+    recorded line COGS by representing the missing portion as an explicitly
+    unverified synthetic lot; never silently promote an estimated average
+    cost into a verified purchase lot.
+    """
+    quantity = max(0.0, float(item.get("quantity", 0) or 0))
+    if quantity <= 1e-9:
+        return []
+    raw_layers = item.get("cost_layers_used") or []
+    layers = []
+    remaining = quantity
+    for raw in raw_layers:
+        layer_qty = max(0.0, float(raw.get("quantity", 0) or 0))
+        take = min(layer_qty, remaining)
+        if take > 1e-9:
+            layers.append({**raw, "quantity": take, "unit_cost": max(0.0, float(raw.get("unit_cost", 0) or 0))})
+            remaining -= take
+        if remaining <= 1e-9:
+            break
+    if remaining > 1e-9:
+        recorded_cogs = item.get("line_cogs")
+        if recorded_cogs is None:
+            recorded_cogs = quantity * float(item.get("purchase_price", 0) or 0)
+        known_cost = sum(float(x.get("quantity", 0) or 0) * float(x.get("unit_cost", 0) or 0) for x in layers)
+        residual_cost = max(0.0, float(recorded_cogs or 0) - known_cost)
+        layers.append({
+            "quantity": remaining,
+            "unit_cost": residual_cost / remaining,
+            "purchase_id": None,
+            "batch_number": "",
+            "expiry_date": None,
+            "non_expiring": False,
+            "cost_unverified": True,
+            "cost_issue": "legacy_sale_cost_snapshot_incomplete",
+        })
+    return layers
+
+
 def _append_cost_layer(
     layers: list,
     quantity: float,
@@ -2972,11 +3013,7 @@ async def delete_sale(sale_id: str, _: AdminOnly):
         if restore > 1e-9:
             prod = await db.products.find_one({"_id": ObjectId(product_id)})
             layers = await _ensure_cost_layers(prod or {})
-            original_layers = it.get("cost_layers_used") or [{
-                "quantity": item_qty,
-                "unit_cost": float(it.get("purchase_price", 0) or 0),
-                "purchase_id": None,
-            }]
+            original_layers = _sale_item_cost_layers(it)
             restore_layers = _cost_layer_slice(original_layers, skip_returned, restore)
             for lot in restore_layers:
                 layers = _append_cost_layer(
@@ -3073,11 +3110,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             old_qty_line = float(old.get("quantity", 0) or 0)
             line_cost = float(old.get("line_cogs", old_qty_line * float(old.get("purchase_price", 0) or 0)) or 0)
             old_cost_by_product[pid] = old_cost_by_product.get(pid, 0.0) + line_cost
-            original_layers = old.get("cost_layers_used") or [{
-                "quantity": old_qty_line,
-                "unit_cost": float(old.get("purchase_price", 0) or 0),
-                "purchase_id": None,
-            }]
+            original_layers = _sale_item_cost_layers(old)
             old_layers_by_product.setdefault(pid, []).extend(original_layers)
         used_quantity_by_product: dict[str, float] = {}
         items = []
@@ -3176,11 +3209,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 continue
             old_item_qty = float(old_item.get("quantity", 0) or 0)
             restore_qty += old_item_qty
-            original_layers = old_item.get("cost_layers_used") or [{
-                "quantity": old_item_qty,
-                "unit_cost": float(old_item.get("purchase_price", 0) or 0),
-                "purchase_id": None,
-            }]
+            original_layers = _sale_item_cost_layers(old_item)
             for lot in original_layers:
                 layers = _append_cost_layer(
                     layers,
@@ -3904,11 +3933,7 @@ async def create_return(body: ReturnIn, user: Staff):
             raise HTTPException(status_code=400, detail=f"Only {remaining} of {lines[0].get('name', 'Item')} can be returned")
         original_layers = []
         for line in lines:
-            original_layers.extend(line.get("cost_layers_used") or [{
-                "quantity": float(line.get("quantity", 0) or 0),
-                "unit_cost": float(line.get("purchase_price", 0) or 0),
-                "purchase_id": None,
-            }])
+            original_layers.extend(_sale_item_cost_layers(line))
         segment_offset = running.get(pid, 0.0)
         for segment in segments:
             segment_qty = float(segment["quantity"])
@@ -3975,7 +4000,7 @@ async def create_return(body: ReturnIn, user: Staff):
     for it in items:
         prod = await db.products.find_one({"_id": ObjectId(it["product_id"])})
         layers = await _ensure_cost_layers(prod or {})
-        original_layers = it.get("cost_layers_used") or [{"quantity": it["quantity"], "unit_cost": it.get("purchase_price", 0), "purchase_id": None}]
+        original_layers = _sale_item_cost_layers(it)
         for lot in original_layers:
             layers = _append_cost_layer(layers, float(lot.get("quantity", 0) or 0), float(lot.get("unit_cost", 0) or 0), lot.get("purchase_id"), lot.get("batch_number", ""), lot.get("expiry_date"), lot.get("non_expiring", False), lot.get("cost_unverified", False), lot.get("cost_issue"))
         await db.products.update_one(
@@ -4238,11 +4263,7 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
             raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         original_layers = []
         for line in lines:
-            original_layers.extend(line.get("cost_layers_used") or [{
-                "quantity": float(line.get("quantity", 0) or 0),
-                "unit_cost": float(line.get("purchase_price", 0) or 0),
-                "purchase_id": None,
-            }])
+            original_layers.extend(_sale_item_cost_layers(line))
         state = product_states[product_id]
         segment_offset = already_qty
         for segment in segments:
