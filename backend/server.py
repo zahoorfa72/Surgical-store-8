@@ -1629,7 +1629,7 @@ async def list_stock_movements(_: Staff, product_id: Optional[str] = None):
     product_names = {str(row["_id"]): str(row.get("name", "")) for row in products}
     movements = []
 
-    def add(pid, delta, movement_type, reference="", created_at="", user_name="", note="", batch_number="", expiry_date="", non_expiring=False):
+    def add(pid, delta, movement_type, reference="", created_at="", user_name="", note="", batch_number="", expiry_date="", non_expiring=False, cost_unverified=False, cost_issue=""):
         pid = str(pid or "")
         if not pid or (product_id and pid != product_id) or abs(float(delta or 0)) < 1e-9:
             return
@@ -1646,6 +1646,8 @@ async def list_stock_movements(_: Staff, product_id: Optional[str] = None):
             "batch_number": str(batch_number or ""),
             "expiry_date": str(expiry_date or ""),
             "non_expiring": bool(non_expiring),
+            "cost_unverified": bool(cost_unverified),
+            "cost_issue": str(cost_issue or ""),
         })
 
     purchases = await db.purchases.find({"deleted": {"$ne": True}}).to_list(None)
