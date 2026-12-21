@@ -223,24 +223,59 @@ def opening_budget_movement(rows, legacy_amount=0.0, period_start=None, period_e
     }
 
 
-def sale_profit(row) -> float:
-    """Sale profit is total after discount minus COGS, by definition.
+def _line_cost_total(row: Mapping[str, Any], cost_key: str, fallback_price_key: str) -> float | None:
+    """Return item-level recorded cost when any line has a cost snapshot."""
+    items = row.get("items") or []
+    if not items:
+        return None
+    has_cost = any(item.get(cost_key) is not None or item.get(fallback_price_key) is not None for item in items)
+    if not has_cost:
+        return None
+    total = 0.0
+    for item in items:
+        quantity = max(0.0, _amount(item, "quantity"))
+        if item.get(cost_key) is not None:
+            total += _amount(item, cost_key)
+        else:
+            total += quantity * max(0.0, _amount(item, fallback_price_key))
+    return money_round(total)
 
-    Recompute whenever COGS is present instead of trusting a stored
-    profit that an edit/restore may have left stale (total 800, cogs
-    600, stored profit 400 from before a Rs200 discount showed Gross
-    Rs200 too high and made Total Sell - Gross != COGS). Stored profit
-    is only the fallback for legacy rows with no COGS field at all.
-    """
+
+def sale_cogs(row) -> float:
+    """Use header COGS, then item snapshots, then legacy total-minus-profit."""
+    if row.get("cogs") is not None:
+        return _amount(row, "cogs")
+    item_cost = _line_cost_total(row, "line_cogs", "purchase_price")
+    if item_cost is not None:
+        return item_cost
+    if row.get("profit") is not None:
+        return _amount(row, "total") - _amount(row, "profit")
+    return 0.0
+
+
+def return_cogs(row) -> float:
+    """Use return header COGS, then item snapshots, then legacy refund-profit."""
+    if row.get("refund_cogs") is not None:
+        return _amount(row, "refund_cogs")
+    item_cost = _line_cost_total(row, "line_cogs", "purchase_price")
+    if item_cost is not None:
+        return item_cost
+    if row.get("refund_profit") is not None:
+        return _amount(row, "refund_total") - _amount(row, "refund_profit")
+    return 0.0
+
+
+def sale_profit(row) -> float:
+    """Sale profit is net invoice total minus the best recorded COGS source."""
     if row.get("cogs") is None and row.get("profit") is not None:
         return _amount(row, "profit")
-    return _amount(row, "total") - _amount(row, "cogs")
+    return _amount(row, "total") - sale_cogs(row)
 
 
 def return_profit(row) -> float:
     if row.get("refund_cogs") is None and row.get("refund_profit") is not None:
         return _amount(row, "refund_profit")
-    return _amount(row, "refund_total") - _amount(row, "refund_cogs")
+    return _amount(row, "refund_total") - return_cogs(row)
 
 
 def expense_bucket(row) -> str:
@@ -358,7 +393,7 @@ def calculate_finance_totals(
         for row in sales))
     sales_revenue = money_round(sum(_amount(row, "total") for row in sales))
     returns_total = money_round(sum(_amount(row, "refund_total") for row in returns))
-    returns_cogs = money_round(sum(_amount(row, "refund_cogs") for row in returns))
+    returns_cogs = money_round(sum(return_cogs(row) for row in returns))
     revenue = money_round(sales_revenue - returns_total)
     # Effective discount given (stored discount above subtotal floors total
     # at 0, so gross - billed is the discount actually given).
@@ -375,7 +410,7 @@ def calculate_finance_totals(
         gross_profit_before_partner_allocation - allocation["gross"]
     )
     cogs_goods = money_round(
-        sum(_amount(row, "cogs") for row in sales) - returns_cogs
+        sum(sale_cogs(row) for row in sales) - returns_cogs
     )
     cogs_expenses = money_round(sum(_amount(row, "amount") for row in expenses if expense_bucket(row) == "cogs"))
     operating_expenses = money_round(sum(_amount(row, "amount") for row in expenses if expense_bucket(row) == "operating"))
