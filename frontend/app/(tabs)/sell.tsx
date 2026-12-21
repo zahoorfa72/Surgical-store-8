@@ -165,6 +165,7 @@ export default function Sell() {
             if (typeof draft.discount === "string") setDiscount(draft.discount);
             if (typeof draft.saleDescription === "string") setSaleDescription(draft.saleDescription);
             if (typeof draft.credit === "boolean") setCredit(draft.credit);
+            else if (typeof draft.customerId === "string" && draft.customerId) setCredit(true);
             if (typeof draft.allowNegativeStock === "boolean") setAllowNegativeStock(draft.allowNegativeStock);
             if (typeof draft.includePreviousBalance === "boolean") setIncludePreviousBalance(draft.includePreviousBalance);
             if (typeof draft.applyCustomerCredit === "boolean") setApplyCustomerCredit(draft.applyCustomerCredit);
@@ -364,6 +365,7 @@ export default function Sell() {
     });
     if (possible) {
       setCustomerId(possible.id);
+      setCredit(true);
       setNewCustomerName("");
       setNewCustomerPhone("");
       setNewCustomerAddress("");
@@ -378,6 +380,7 @@ export default function Sell() {
         body: { name, type: "customer", phone, address: newCustomerAddress.trim() },
       });
       setCustomerId(created.id);
+      setCredit(true);
       await queryClient.invalidateQueries({ queryKey: qk.parties("customer") });
       await queryClient.invalidateQueries({ queryKey: qk.parties() });
       setNewCustomerName("");
@@ -1704,6 +1707,7 @@ export default function Sell() {
               style={styles.custOption}
               onPress={() => {
                 setCustomerId(null);
+                setCredit(false);
                 setCustPickerOpen(false);
               }}
             >
@@ -1717,6 +1721,7 @@ export default function Sell() {
                 style={styles.custOption}
                 onPress={() => {
                   setCustomerId(c.id);
+                  setCredit(true);
                   setIncludePreviousBalance(false);
                   setPendingBalanceAdjustment(0);
                   setApplyCustomerCredit(false);
