@@ -208,7 +208,6 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
       throw new Error(`Cannot complete this offline sale for ${p.name}: purchase-lot costs do not reconcile with stock. Reconnect and refresh/reconcile the purchase lots first.`);
     }
     let left = Math.max(0, Number(it.quantity) || 0), cogs = 0;
-    const requestedQty = left;
     const cachedQty = layers.reduce((sum: number, layer: any) => sum + Math.max(0, Number(layer.quantity) || 0), 0);
     if (left > cachedQty + 1e-9) {
       throw new Error(`Cannot complete this offline sale for ${p.name}: requested quantity exceeds verified cached stock.`);
