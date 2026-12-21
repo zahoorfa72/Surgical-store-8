@@ -698,3 +698,32 @@ class AuditDedupeTest(unittest.TestCase):
             [{"subtotal": 50, "discount": 80, "total": 0, "cogs": 30, "profit": -30}],
             [], [], [], [])
         self.assertEqual(capped["discount_total"], 50)
+
+
+class LegacyItemCostFallbackTests(unittest.TestCase):
+    def test_item_cost_snapshots_reconcile_missing_header_cogs_and_ignore_expenses_for_gross(self):
+        sale = {
+            "subtotal": 120, "total": 100, "profit": 999,
+            "items": [{"quantity": 2, "line_cogs": 60, "purchase_price": 30}],
+        }
+        returned = {
+            "refund_total": 20, "refund_profit": 999,
+            "items": [{"quantity": 1, "purchase_price": 30}],
+        }
+        totals = calculate_finance_totals(
+            sales=[sale], returns=[returned],
+            expenses=[{"bucket": "operating", "amount": 5000},
+                      {"bucket": "cogs", "amount": 700}],
+            payments=[], stock_adjustments=[],
+        )
+        # Gross = (100 - 60) - (20 - 30) = 50. Expenses do not
+        # reduce gross profit, and stale stored legacy profit is ignored
+        # when item-level historical costs are available.
+        self.assertEqual(totals["gross_profit_before_partner_allocation"], 50)
+        self.assertEqual(totals["cogs_goods"], 30)
+        self.assertEqual(sale_profit(sale), 40)
+        self.assertEqual(return_profit(returned), -10)
+
+    def test_legacy_profit_is_used_only_when_no_cost_snapshot_exists(self):
+        self.assertEqual(sale_profit({"total": 100, "profit": 35}), 35)
+        self.assertEqual(return_profit({"refund_total": 40, "refund_profit": 12}), 12)
