@@ -616,7 +616,17 @@ async def _ensure_cost_layers(product: dict) -> list:
     if abs(total - qty) <= 1e-9:
         return layers
     if total < qty:
-        return _append_cost_layer(layers, qty - total, float(product.get("purchase_price", 0) or 0), None)
+        # Do not silently treat the latest product.purchase_price as the cost
+        # of missing historical stock. That value may belong to a newer lot
+        # and can materially overstate or understate gross profit. Keep the
+        # fallback visible so sales can be stopped until the lot is reconciled.
+        return [*layers, {
+            "quantity": qty - total,
+            "unit_cost": max(0.0, float(product.get("purchase_price", 0) or 0)),
+            "purchase_id": None,
+            "cost_unverified": True,
+            "cost_issue": "missing_cost_layer",
+        }]
     # Layers exceed authoritative stock: the missing consumption came
     # from the OLDEST FIFO lots, so keep the newest tail. Keeping the
     # oldest head valued remaining stock (and next sale COGS) at old
@@ -689,7 +699,13 @@ def _consume_cost_layers_with_breakdown(layers: list, quantity: float, fallback_
             break
     if remaining > 1e-9:
         repair_cost = max(0.0, float(fallback_unit_cost or 0.0))
-        used_layers.append({"quantity": remaining, "unit_cost": repair_cost, "purchase_id": None})
+        used_layers.append({
+            "quantity": remaining,
+            "unit_cost": repair_cost,
+            "purchase_id": None,
+            "cost_unverified": True,
+            "cost_issue": "stock_exceeds_known_cost_layers",
+        })
         total_cost += remaining * repair_cost
     return next_layers, total_cost, used_layers
 
@@ -934,7 +950,16 @@ async def _migrate_legacy_cost_layers() -> dict:
         current = sum(float(x.get("quantity", 0) or 0) for x in layers)
         diff = target - current
         if diff > 1e-9:
-            layers = _append_cost_layer(layers, diff, float(product.get("purchase_price", 0) or 0), None)
+            # The remaining quantity cannot be assigned to a purchase bill
+            # from the available history. Never present a guessed cost as
+            # verified FIFO cost.
+            layers = [*layers, {
+                "quantity": diff,
+                "unit_cost": max(0.0, float(product.get("purchase_price", 0) or 0)),
+                "purchase_id": None,
+                "cost_unverified": True,
+                "cost_issue": "legacy_stock_without_purchase_record",
+            }]
             reconciled += 1
         elif diff < -1e-9:
             layers, _ = _consume_cost_layers(layers, -diff, float(product.get("purchase_price", 0) or 0))
@@ -2810,6 +2835,15 @@ async def create_sale(body: SaleIn, user: AnyUser):
         next_layers, line_cogs, cost_layers_used = _consume_cost_layers_with_breakdown(
             layers, float(it.quantity), float(p.get("purchase_price", 0) or 0)
         )
+        if any(layer.get("cost_unverified") for layer in cost_layers_used):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot complete sale for {p['name']}: some stock has no verified "
+                    "purchase-lot cost. Reconcile this product's purchase lots first; "
+                    "the app will not guess a cost and report an unreliable gross profit."
+                ),
+            )
         working_cost_layers[it.product_id] = next_layers
         unit_cost = round(line_cogs / it.quantity, 8) if it.quantity > 0 else 0.0
         subtotal += line_total
