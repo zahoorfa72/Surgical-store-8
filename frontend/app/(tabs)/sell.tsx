@@ -42,6 +42,31 @@ function estimateProductUnitCost(product: Product): number {
   return quantity > 0 ? cost / quantity : Math.max(0, Number(product.purchase_price ?? 0));
 }
 
+// Preview the same FIFO cost lots that checkout consumes. A weighted average
+// across all remaining stock can differ from the actual cost of the units sold.
+function estimateProductFifoCost(product: Product | undefined, quantity: number, fallbackUnitCost = 0): number {
+  const requested = Math.max(0, Number(quantity) || 0);
+  if (!requested) return 0;
+  const layers = Array.isArray(product?.cost_layers) ? product.cost_layers : [];
+  let remaining = requested;
+  let cost = 0;
+  for (const layer of layers) {
+    if (remaining <= 1e-9) break;
+    const available = Math.max(0, Number(layer.quantity ?? 0));
+    const take = Math.min(remaining, available);
+    cost += take * Math.max(0, Number(layer.unit_cost ?? 0));
+    remaining -= take;
+  }
+  // Keep the preview useful for legacy/negative-stock items where the product
+  // has no complete layer snapshot. Checkout remains authoritative and may
+  // reject unverified or insufficient lots.
+  if (remaining > 1e-9) {
+    const fallback = Math.max(0, Number(product?.purchase_price ?? fallbackUnitCost ?? 0));
+    cost += remaining * fallback;
+  }
+  return cost;
+}
+
 type VoiceDraftItem = {
   id: string;
   transcript: string;
@@ -233,7 +258,10 @@ export default function Sell() {
   const subtotal = cart.reduce((s, c) => s + c.quantity * c.unit_price, 0);
   const discountNum = cappedDiscount(subtotal, parseFloat(discount) || 0);
   const total = roundMoneyHalfUp(Math.max(0, subtotal - discountNum));
-  const estimatedCost = cart.reduce((sum, line) => sum + Math.max(0, Number(line.quantity) || 0) * Math.max(0, Number(line.unit_cost ?? 0) || 0), 0);
+  const estimatedCost = cart.reduce((sum, line) => {
+    const product = (products ?? []).find((item) => item.id === line.id);
+    return sum + estimateProductFifoCost(product, line.quantity, line.unit_cost);
+  }, 0);
   const estimatedProfit = roundMoneyHalfUp(total - estimatedCost);
   const cartCount = cart.reduce((s, c) => s + c.quantity, 0);
 
