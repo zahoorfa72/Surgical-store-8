@@ -167,7 +167,9 @@ function reconcileCostLayers(product: any): any[] {
       Math.abs(Number(x?.unit_cost ?? 0) - Number(layer?.unit_cost ?? 0)) <= 1e-8 &&
       String(x?.batch_number ?? "") === String(layer?.batch_number ?? "") &&
       String(x?.expiry_date ?? "") === String(layer?.expiry_date ?? "") &&
-      !!x?.non_expiring === !!layer?.non_expiring);
+      !!x?.non_expiring === !!layer?.non_expiring &&
+      !!x?.cost_unverified === !!layer?.cost_unverified &&
+      String(x?.cost_issue ?? "") === String(layer?.cost_issue ?? ""));
     if (match) match.quantity = Number(match.quantity ?? 0) + quantity;
     else layers.push(layer);
   }
@@ -204,9 +206,6 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
     const p = prods.find((x) => x.id === it.product_id);
     if (!p) throw new Error("Cannot complete this offline sale: an item is missing from the cached product list. Reconnect and refresh products.");
     const layers = workingLayers.get(it.product_id) ?? reconcileCostLayers(p);
-    if (layers.some((layer: any) => layer.cost_unverified === true)) {
-      throw new Error(`Cannot complete this offline sale for ${p.name}: purchase-lot costs do not reconcile with stock. Reconnect and refresh/reconcile the purchase lots first.`);
-    }
     let left = Math.max(0, Number(it.quantity) || 0), cogs = 0;
     const cachedQty = layers.reduce((sum: number, layer: any) => sum + Math.max(0, Number(layer.quantity) || 0), 0);
     if (left > cachedQty + 1e-9) {
@@ -218,6 +217,9 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
       const take = Math.min(left, Math.max(0, Number(layer.quantity) || 0));
       if (take > 1e-9) {
         const unitCost = Math.max(0, Number(layer.unit_cost) || 0);
+        if (layer.cost_unverified === true) {
+          throw new Error(`Cannot complete this offline sale for ${p.name}: the FIFO purchase cost is unverified. Reconnect and reconcile its purchase lots first.`);
+        }
         costLayersUsed.push({ ...layer, quantity: take, unit_cost: unitCost });
         cogs += take * unitCost;
       }
