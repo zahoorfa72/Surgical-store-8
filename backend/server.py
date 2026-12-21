@@ -63,6 +63,7 @@ try:
         dedupe_rows,
         dedupe_adjustments,
         sale_profit,
+        sale_cogs,
         return_profit,
         opening_budget_movement,
         zero_cost_audit,
@@ -87,6 +88,7 @@ except ImportError:
         dedupe_rows,
         dedupe_adjustments,
         sale_profit,
+        sale_cogs,
         return_profit,
         opening_budget_movement,
         zero_cost_audit,
@@ -3168,7 +3170,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
                 raise HTTPException(status_code=400, detail=f"Cannot change the customer on a sale with linked payments (Rs {paid_total:.2f} received) or make it a cash sale. Delete/reverse those payments first.")
             if paid_total > amount_due + 0.004:
                 raise HTTPException(status_code=400, detail=f"Sale amount due cannot be reduced below the Rs {paid_total:.2f} already received on this bill. Delete/reverse the payment first.")
-        old_cogs = float(sale.get("cogs", 0) or 0)
+        old_cogs = sale_cogs(sale)
         customer_name = "Walk-in"
         if body.customer_id and ObjectId.is_valid(body.customer_id):
             customer = await db.parties.find_one({"_id": ObjectId(body.customer_id), "deleted": {"$ne": True}})
