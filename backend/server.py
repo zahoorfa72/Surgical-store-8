@@ -737,8 +737,10 @@ def _append_cost_layer(
     batch_number: str = "",
     expiry_date: Optional[str] = None,
     non_expiring: bool = False,
+    cost_unverified: bool = False,
+    cost_issue: Optional[str] = None,
 ) -> list:
-    """Add stock to a matching FIFO lot while keeping batch identity intact."""
+    """Add stock to a matching FIFO lot while keeping batch identity and cost verification intact."""
     quantity = float(quantity)
     unit_cost = float(unit_cost)
     batch_number = str(batch_number or "").strip()
@@ -752,7 +754,8 @@ def _append_cost_layer(
         same_batch = str(layer.get("batch_number") or "") == batch_number
         same_expiry = str(layer.get("expiry_date") or "") == str(expiry_date or "")
         same_expiry_type = bool(layer.get("non_expiring", False)) == non_expiring
-        if same_purchase and same_cost and same_batch and same_expiry and same_expiry_type:
+        same_verification = bool(layer.get("cost_unverified", False)) == bool(cost_unverified)
+        if same_purchase and same_cost and same_batch and same_expiry and same_expiry_type and same_verification:
             updated = list(layers)
             updated[index] = {
                 **layer,
@@ -762,11 +765,13 @@ def _append_cost_layer(
                 "batch_number": batch_number,
                 "expiry_date": expiry_date,
                 "non_expiring": non_expiring,
+                **({"cost_unverified": True, "cost_issue": cost_issue or layer.get("cost_issue") or "unverified_cost"} if cost_unverified else {}),
             }
             return updated
     return [*layers, {
         "quantity": quantity, "unit_cost": unit_cost, "purchase_id": purchase_id,
         "batch_number": batch_number, "expiry_date": expiry_date, "non_expiring": non_expiring,
+        **({"cost_unverified": True, "cost_issue": cost_issue or "unverified_cost"} if cost_unverified else {}),
     }]
 
 
@@ -2975,6 +2980,8 @@ async def delete_sale(sale_id: str, _: AdminOnly):
                     lot.get("batch_number", ""),
                     lot.get("expiry_date"),
                     lot.get("non_expiring", False),
+                    lot.get("cost_unverified", False),
+                    lot.get("cost_issue"),
                 )
             await db.products.update_one(
                 {"_id": ObjectId(product_id)},
@@ -3200,6 +3207,13 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             float(it.quantity),
             float(product.get("purchase_price", 0) or 0),
         )
+        # Never commit an edited invoice using a guessed or otherwise
+        # unverified purchase cost. This also catches negative-stock fallback.
+        if any(bool(layer.get("cost_unverified", False)) for layer in cost_layers_used):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Cannot edit this sale: the purchase cost for some {product['name']} stock is unverified. Reconcile its purchase lots before editing the invoice.",
+            )
         state["layers"] = next_layers
         state["quantity"] = available - float(it.quantity)
         unit_cost = round(line_cogs / float(it.quantity), 8) if float(it.quantity) > 0 else 0.0
