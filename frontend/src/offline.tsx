@@ -152,10 +152,9 @@ function partyName(id: string | null | undefined, type: "customer" | "supplier")
 }
 
 function reconcileCostLayers(product: any): any[] {
-  // Mirror backend _ensure_cost_layers: stock is authoritative, missing
-  // units at purchase_price, excess layers keep newest tail (missing
-  // consumption was oldest FIFO). Raw layers overstated/understated
-  // offline COGS when they drifted from stock.
+  // Mirror backend _ensure_cost_layers without guessing missing costs.
+  // A quantity mismatch is represented as an unverified layer; offline sales
+  // must stop rather than use the latest product.purchase_price for old stock.
   const qty = Number(product?.quantity ?? 0);
   if (qty <= 0) return [];
   const layers: any[] = [];
@@ -175,7 +174,16 @@ function reconcileCostLayers(product: any): any[] {
   const total = layers.reduce((n: number, x: any) => n + Number(x.quantity ?? 0), 0);
   if (Math.abs(total - qty) <= 1e-9) return layers;
   if (total < qty) {
-    layers.push({ quantity: qty - total, unit_cost: Number(product?.purchase_price ?? 0), purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false });
+    layers.push({
+      quantity: qty - total,
+      unit_cost: Number(product?.purchase_price ?? 0),
+      purchase_id: null,
+      batch_number: "",
+      expiry_date: null,
+      non_expiring: false,
+      cost_unverified: true,
+      cost_issue: "missing_cost_layer",
+    });
     return layers;
   }
   const result: any[] = [];
@@ -194,8 +202,17 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
   const workingLayers = new Map<string, any[]>();
   const items = (body.items ?? []).map((it: any) => {
     const p = prods.find((x) => x.id === it.product_id);
+    if (!p) throw new Error("Cannot complete this offline sale: an item is missing from the cached product list. Reconnect and refresh products.");
     const layers = workingLayers.get(it.product_id) ?? reconcileCostLayers(p);
+    if (layers.some((layer: any) => layer.cost_unverified === true)) {
+      throw new Error(`Cannot complete this offline sale for ${p.name}: purchase-lot costs do not reconcile with stock. Reconnect and refresh/reconcile the purchase lots first.`);
+    }
     let left = Math.max(0, Number(it.quantity) || 0), cogs = 0;
+    const requestedQty = left;
+    const cachedQty = layers.reduce((sum: number, layer: any) => sum + Math.max(0, Number(layer.quantity) || 0), 0);
+    if (left > cachedQty + 1e-9) {
+      throw new Error(`Cannot complete this offline sale for ${p.name}: requested quantity exceeds verified cached stock.`);
+    }
     const costLayersUsed: any[] = [];
     for (const layer of layers) {
       if (left <= 1e-9) break;
@@ -209,9 +226,7 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
       left -= take;
     }
     if (left > 1e-9) {
-      const fallbackCost = Math.max(0, Number(p?.purchase_price) || 0);
-      costLayersUsed.push({ quantity: left, unit_cost: fallbackCost, purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false });
-      cogs += left * fallbackCost;
+      throw new Error(`Cannot complete this offline sale for ${p.name}: purchase-lot quantities are insufficient. Reconnect and refresh stock.`);
     }
     workingLayers.set(it.product_id, layers);
     return { product_id: it.product_id, name: p?.name ?? "Item", quantity: it.quantity, unit_price: it.unit_price, purchase_price: Number(it.quantity) > 0 ? cogs / Number(it.quantity) : 0, line_cogs: roundMoneyHalfUp(cogs), line_total: roundMoneyHalfUp(it.quantity * it.unit_price), cost_layers_used: costLayersUsed };
