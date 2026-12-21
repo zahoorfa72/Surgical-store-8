@@ -3266,7 +3266,8 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
              "unit_cost": round(float(layer.get("unit_cost", 0) or 0), 8),
              "purchase_id": layer.get("purchase_id"),
              "batch_number": layer.get("batch_number", ""),
-             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False))}
+             "expiry_date": layer.get("expiry_date"), "non_expiring": bool(layer.get("non_expiring", False)),
+              **({"cost_unverified": True, "cost_issue": layer.get("cost_issue") or "unverified_cost"} if layer.get("cost_unverified") else {})}
             for layer in state["layers"] if float(layer.get("quantity", 0) or 0) > 1e-9
         ]
         await db.products.update_one(
