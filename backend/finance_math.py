@@ -267,15 +267,25 @@ def return_cogs(row) -> float:
 
 def sale_profit(row) -> float:
     """Sale profit is net invoice total minus the best recorded COGS source."""
-    if row.get("cogs") is None and row.get("profit") is not None:
+    if row.get("cogs") is not None:
+        return _amount(row, "total") - sale_cogs(row)
+    item_cost = _line_cost_total(row, "line_cogs", "purchase_price")
+    if item_cost is not None:
+        return _amount(row, "total") - item_cost
+    if row.get("profit") is not None:
         return _amount(row, "profit")
-    return _amount(row, "total") - sale_cogs(row)
+    return _amount(row, "total")
 
 
 def return_profit(row) -> float:
-    if row.get("refund_cogs") is None and row.get("refund_profit") is not None:
+    if row.get("refund_cogs") is not None:
+        return _amount(row, "refund_total") - return_cogs(row)
+    item_cost = _line_cost_total(row, "line_cogs", "purchase_price")
+    if item_cost is not None:
+        return _amount(row, "refund_total") - item_cost
+    if row.get("refund_profit") is not None:
         return _amount(row, "refund_profit")
-    return _amount(row, "refund_total") - return_cogs(row)
+    return _amount(row, "refund_total")
 
 
 def expense_bucket(row) -> str:
