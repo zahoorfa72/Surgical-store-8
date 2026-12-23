@@ -33,6 +33,7 @@ import { money, todayIsoDate } from "@/src/format";
 import { makeStyles, useTheme } from "@/src/theme";
 import { scheduleAutomaticGoogleDriveBackup, retryAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, AutoBackupStatus } from "@/src/auto-backup";
 import { cappedDiscount, roundMoneyHalfUp } from "./utils/report-math";
+import { allocatePurchaseToPending, markNegativePending } from "./utils/negative-stock";
 
 const LOCAL_SEQ_KEY = "ssm.localseq.v1";
 
@@ -202,13 +203,15 @@ function reconcileCostLayers(product: any): any[] {
 async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
   const prods = products();
   const workingLayers = new Map<string, any[]>();
+  const workingStock = new Map<string, number>();
   const items = (body.items ?? []).map((it: any) => {
     const p = prods.find((x) => x.id === it.product_id);
     if (!p) throw new Error("Cannot complete this offline sale: an item is missing from the cached product list. Reconnect and refresh products.");
     const layers = workingLayers.get(it.product_id) ?? reconcileCostLayers(p);
     let left = Math.max(0, Number(it.quantity) || 0), cogs = 0;
+    const stockBefore = workingStock.get(it.product_id) ?? Number(p.quantity ?? 0);
     const cachedQty = layers.reduce((sum: number, layer: any) => sum + Math.max(0, Number(layer.quantity) || 0), 0);
-    if (left > cachedQty + 1e-9) {
+    if (left > cachedQty + 1e-9 && !body.allow_negative_stock) {
       throw new Error(`Cannot complete this offline sale for ${p.name}: requested quantity exceeds verified cached stock.`);
     }
     const costLayersUsed: any[] = [];
@@ -227,10 +230,17 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
       left -= take;
     }
     if (left > 1e-9) {
-      throw new Error(`Cannot complete this offline sale for ${p.name}: purchase-lot quantities are insufficient. Reconnect and refresh stock.`);
+      // Below-zero portion: pending at provisional old price, repriced
+      // by the completing purchase (cotton +300 -> -300).
+      const provisional = Math.max(0, Number(p.purchase_price ?? 0) || 0);
+      costLayersUsed.push({ quantity: left, unit_cost: provisional, purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false, cost_unverified: true, cost_issue: "stock_exceeds_known_cost_layers" });
+      cogs += left * provisional;
+      left = 0;
     }
+    workingStock.set(it.product_id, stockBefore - Number(it.quantity || 0));
     workingLayers.set(it.product_id, layers);
-    return { product_id: it.product_id, name: p?.name ?? "Item", quantity: it.quantity, unit_price: it.unit_price, purchase_price: Number(it.quantity) > 0 ? cogs / Number(it.quantity) : 0, line_cogs: roundMoneyHalfUp(cogs), line_total: roundMoneyHalfUp(it.quantity * it.unit_price), cost_layers_used: costLayersUsed };
+    const markedLayers = markNegativePending(costLayersUsed, stockBefore, Number(it.quantity || 0));
+    return { product_id: it.product_id, name: p?.name ?? "Item", quantity: it.quantity, unit_price: it.unit_price, purchase_price: Number(it.quantity) > 0 ? cogs / Number(it.quantity) : 0, line_cogs: roundMoneyHalfUp(cogs), line_total: roundMoneyHalfUp(it.quantity * it.unit_price), cost_layers_used: markedLayers };
   });
   const subtotal = items.reduce((s: number, i: any) => s + i.line_total, 0);
   const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
@@ -301,7 +311,7 @@ async function buildLocalPurchase(body: any, userName: string): Promise<Purchase
   } as Purchase;
 }
 
-function applyStockDelta(items: any[], sign: 1 | -1) {
+function applyStockDelta(items: any[], sign: 1 | -1, purchaseId: any = null) {
   queryClient.setQueryData<Product[]>(qk.products, (old) =>
     (old ?? []).map((p) => {
       // Aggregate duplicate lines for the same product: deducting/adding
@@ -317,7 +327,21 @@ function applyStockDelta(items: any[], sign: 1 | -1) {
         .map((x: any) => ({ ...x, quantity: Number(x.quantity ?? 0) }));
       if (sign > 0) {
         for (const entry of lines) {
-          layers.push({ quantity: Number(entry.quantity ?? 0), unit_cost: Number(entry.unit_cost ?? p.purchase_price ?? 0), purchase_id: null, batch_number: entry.batch_number ?? "", expiry_date: entry.expiry_date ?? null, non_expiring: !!entry.non_expiring });
+          const sales = JSON.parse(JSON.stringify(queryClient.getQueryData<any[]>(qk.sales) ?? []));
+          const returns = JSON.parse(JSON.stringify(queryClient.getQueryData<any[]>(["returns"]) ?? []));
+          const allocated = allocatePurchaseToPending(sales, returns, {
+            productId: String(p.id), quantity: Number(entry.quantity ?? 0),
+            unitCost: Number(entry.unit_cost ?? p.purchase_price ?? 0), purchaseId,
+            batchNumber: entry.batch_number ?? "", expiryDate: entry.expiry_date ?? null, nonExpiring: !!entry.non_expiring,
+          });
+          if (allocated > 1e-9) {
+            for (const sale of sales) delete sale._pending_reallocated;
+            queryClient.setQueryData<any[]>(qk.sales, sales);
+          }
+          const residual = Math.max(0, Number(entry.quantity ?? 0) - allocated);
+          if (residual > 1e-9) {
+            layers.push({ quantity: residual, unit_cost: Number(entry.unit_cost ?? p.purchase_price ?? 0), purchase_id: purchaseId, batch_number: entry.batch_number ?? "", expiry_date: entry.expiry_date ?? null, non_expiring: !!entry.non_expiring });
+          }
         }
       } else {
         let remaining = Math.min(qty, Math.max(0, currentQty));
@@ -655,7 +679,7 @@ export function OfflineProvider({ children }: { children: React.ReactNode }) {
     }
     return withWriteQueueLock(() => withCacheRollback(async () => {
       const local = await buildLocalPurchase(body, userName);
-      applyStockDelta(local.items, 1);
+      applyStockDelta(local.items, 1, local.id);
       recordLocalStockMovements(local.items, "purchase", local.ref_no, userName);
       queryClient.setQueryData<Purchase[]>(qk.purchases, (old) => [local, ...(old ?? [])]);
       queryClient.setQueryData(qk.purchase(local.id), local);
