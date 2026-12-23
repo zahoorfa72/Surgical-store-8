@@ -14,6 +14,7 @@ import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTi
 import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportProfit } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
+import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
 import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 import { activeUniqueRows, effectiveSaleDiscount, returnProfit, saleProfit } from "@/src/utils/report-math";
 import { partyNameMap, resolvePartyName, sortNewestFirst } from "@/src/utils/ledger-groups";
@@ -42,10 +43,17 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
     snapshots: [sale.customer_name], fallback: "Walk-in customer",
   });
   const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
+  const [showSaleProfit, setShowSaleProfit] = useState(true);
   useFocusEffect(useCallback(() => {
     let active = true;
-    void storage.getItem<boolean>("ssm.showSellProfitDiscount", true).then((value) => {
-      if (active) setShowSellProfitDiscount(value !== false);
+    void Promise.all([
+      storage.getItem<boolean>("ssm.showSellProfitDiscount", true),
+      storage.getItem<boolean>("ssm.showSaleProfit", true),
+    ]).then(([discountValue, profitValue]) => {
+      if (active) {
+        setShowSellProfitDiscount(discountValue !== false);
+        setShowSaleProfit(profitValue !== false);
+      }
     });
     return () => { active = false; };
   }, []));
@@ -146,6 +154,12 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
         />
         {!!date && <Pressable onPress={() => setDate("")}><Text style={styles.clearDate}>Clear</Text></Pressable>}
       </View>
+      <View style={styles.profitVisibilityRow} testID="receipt-profit-visibility">
+        <Text style={styles.profitVisibilityLabel}>
+          {grossHidden ? "Sale profit is hidden" : "Sale profit is visible"}
+        </Text>
+        <ProfitVisibilityToggle kind="gross" />
+      </View>
       {isLoading ? (
         <Loader />
       ) : (
@@ -203,14 +217,14 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                   <Text style={styles.sub}>
                     {item.items.length} item(s) · by {item.cashier_name}
                   </Text>
-                  {(showSellProfitDiscount || !grossHidden) && (
+                  {(showSellProfitDiscount || (showSaleProfit && !grossHidden)) && (
                     <View style={styles.financeDetails} testID={`sale-profit-discount-${item.id}`}>
                       {showSellProfitDiscount && (
                         <Text style={styles.finance}>
                           Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(effectiveSaleDiscount(item as any)) : effectiveSaleDiscount(item as any))}
                         </Text>
                       )}
-                      {!grossHidden && (
+                      {showSaleProfit && !grossHidden && (
                         <Text style={styles.saleProfit} testID={`sale-profit-${item.id}`}>
                           Profit {money(displayedSaleProfit)}
                         </Text>
@@ -277,6 +291,8 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
 
 const useStyles = makeStyles((colors) => ({
   root: { flex: 1, backgroundColor: colors.surface },
+  profitVisibilityRow: { marginHorizontal: 16, marginTop: 8, minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 },
+  profitVisibilityLabel: { fontSize: 11, fontWeight: "700", color: colors.muted },
   searchWrap: {
     flexDirection: "row",
     alignItems: "center",
