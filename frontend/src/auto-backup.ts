@@ -24,6 +24,7 @@ const LAST_DAILY_ATTEMPT_KEY = "ssm.autoBackup.lastAttemptAt";
 const DAILY_RETRY_MIN_INTERVAL_MS = 15 * 60_000;
 const AUTO_DIR_KEY = "ssm.auto-backup-dir";
 const AUTO_DIR = FileSystem.documentDirectory ? FileSystem.documentDirectory + "auto-backups/" : null;
+const RECOVERY_DIR = FileSystem.documentDirectory ? FileSystem.documentDirectory + "recovery-backups/" : null;
 const SESSION_KEYS = new Set(["ssm.token", "ssm.user", "ssm.vault", "ssm.connectionmode.v2"]);
 const AUTO_STATUS_KEY = "ssm.auto-drive-backup-status.v1";
 const LAST_SUCCESS_KEY = "ssm.last-drive-backup-at";
@@ -210,6 +211,29 @@ async function buildBackupJson(): Promise<string> {
     created_at: new Date().toISOString(),
     storage: saved,
   });
+}
+
+async function writeLocalRecoverySnapshot(json: string): Promise<void> {
+  if (!RECOVERY_DIR) throw new Error("Private local recovery storage is unavailable.");
+  await FileSystem.makeDirectoryAsync(RECOVERY_DIR, { intermediates: true });
+  const latest = RECOVERY_DIR + "SurgicalStore-Recovery-Latest.json";
+  const previous = RECOVERY_DIR + "SurgicalStore-Recovery-Previous.json";
+  const temp = RECOVERY_DIR + "SurgicalStore-Recovery-Writing.tmp";
+
+  const latestInfo = await FileSystem.getInfoAsync(latest);
+  if (latestInfo.exists) {
+    const previousInfo = await FileSystem.getInfoAsync(previous);
+    if (previousInfo.exists) await FileSystem.deleteAsync(previous, { idempotent: true });
+    await FileSystem.copyAsync({ from: latest, to: previous });
+  }
+
+  await FileSystem.writeAsStringAsync(temp, json, { encoding: FileSystem.EncodingType.UTF8 });
+  const verified = await FileSystem.readAsStringAsync(temp, { encoding: FileSystem.EncodingType.UTF8 });
+  if (verified !== json) {
+    throw new Error("Local recovery snapshot verification failed; the previous snapshot was retained.");
+  }
+  if (latestInfo.exists) await FileSystem.deleteAsync(latest, { idempotent: true });
+  await FileSystem.moveAsync({ from: temp, to: latest });
 }
 
 function localDateStamp(d = new Date()): string {
@@ -458,6 +482,11 @@ async function performDriveUpload(
     // main "manual works, auto mostly doesn't" difference. The real
     // upload surfaces the real error if it truly cannot proceed.
     const json = await buildJson();
+    // Verified private recovery copy before cloud upload (PR #55).
+    // Best-effort: a local snapshot failure must not block Drive backup.
+    try { await writeLocalRecoverySnapshot(json); } catch (error) {
+      console.warn("[backup] Local recovery snapshot failed; continuing Drive upload", error);
+    }
     await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
     if (driveRevision !== revisionAtStart) {
       driveDirty = true;
