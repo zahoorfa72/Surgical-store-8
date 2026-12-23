@@ -114,9 +114,9 @@ test("purchases screen wires strict search, filtered total and no-gap collapse",
   assert.match(src, /Total for shown purchases only/);
   assert.match(src, /No purchases match your search/);
   // Collapsed sections contribute no rows, so no empty cells / large gaps.
-  assert.match(src, /data: collapsedSuppliers\.has\(section\.title\) \? \[\] : section\.data/);
+  assert.match(src, /data: collapsedSuppliers\.has\(section\.key\) \? \[\] : section\.data/);
   assert.match(src, /sections=\{visibleSections\}/);
-  assert.doesNotMatch(src, /if \(collapsedSuppliers\.has\(section\.title\)\) return null;/);
+  assert.doesNotMatch(src, /if \(collapsedSuppliers\.has\(section\.key\)\) return null;/);
 });
 
 test("payments ledger has supplier and customer dropdown sections", () => {
