@@ -12,6 +12,7 @@ import { isAdmin, useAuth } from "@/src/auth";
 import { Field, Loader, PrimaryButton, ScreenHeader, money, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { customerReturnPreviewRefund } from "@/src/utils/report-math";
 
 export default function ReturnForm() {
   const styles = useStyles();
@@ -42,24 +43,42 @@ export default function ReturnForm() {
 
   const rows = useMemo(() => {
     if (!sale) return [];
-    return sale.items.map((it) => {
+    // Aggregate duplicate lines of the same product into one row. Two
+    // lines of 5 shared one quantity input keyed by product_id, so
+    // typing 3 submitted 3 + 3 = 6 and refunded double; and with 5 of
+    // 10 already returned each row showed remaining 0 instead of 5.
+    const byProduct = new Map<string, any>();
+    for (const it of sale.items) {
+      const existing = byProduct.get(it.product_id);
+      if (existing) {
+        const quantity = existing.quantity + Number(it.quantity ?? 0);
+        existing.unit_price = quantity > 0
+          ? (existing.unit_price * existing.quantity + Number(it.unit_price ?? 0) * Number(it.quantity ?? 0)) / quantity
+          : existing.unit_price;
+        existing.quantity = quantity;
+      } else {
+        byProduct.set(it.product_id, { ...it, quantity: Number(it.quantity ?? 0), unit_price: Number(it.unit_price ?? 0) });
+      }
+    }
+    return [...byProduct.values()].map((it) => {
       const already = returnedMap[it.product_id] ?? 0;
-      const own = editing ? Number(existingReturn?.items?.find((x: any) => x.product_id === it.product_id)?.quantity ?? 0) : 0;
-      const remaining = it.quantity - already + own;
+      const own = editing ? (existingReturn?.items ?? []).filter((x: any) => x.product_id === it.product_id).reduce((sum: number, x: any) => sum + Number(x.quantity ?? 0), 0) : 0;
+      const remaining = Math.max(0, it.quantity - already + own);
       return { ...it, already, remaining };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sale, returnedMap, editing, existingReturn]);
 
-  const refundTotal = rows.reduce((s, r) => {
-    const q = Math.min(parseFloat(qtys[r.product_id] || "0") || 0, r.remaining);
-    return s + q * r.unit_price;
-  }, 0);
+  const refundTotal = sale ? customerReturnPreviewRefund({
+    sale: sale as any, returns: (returnRows ?? []) as any[],
+    quantitiesByProduct: Object.fromEntries(rows.map((r) => [r.product_id, Math.min(parseFloat(qtys[r.product_id] || "0") || 0, r.remaining)])),
+    editingReturnId: editing ? return_id : null,
+  }) : 0;
 
   useEffect(() => {
     if (editing && existingReturn && draftReady && !draftRestored) {
       const initial: Record<string,string> = {};
-      for (const it of existingReturn.items ?? []) initial[it.product_id] = String(it.quantity);
+      for (const it of existingReturn.items ?? []) initial[it.product_id] = String(Number(initial[it.product_id] ?? 0) + Number(it.quantity ?? 0));
       setQtys(initial); setReason(existingReturn.reason ?? "");
     }
   }, [editing, existingReturn, draftReady, draftRestored]);

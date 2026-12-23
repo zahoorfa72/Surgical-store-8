@@ -30,6 +30,7 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { fuzzyFilter } from "@/src/utils/fuzzy-search";
 import { ExpoSpeechRecognitionModule } from "expo-speech-recognition";
 import { normalizeSellSearch, parseSellSearchEntry, parseVoiceProductCommand, rankVoiceProductMatches } from "@/src/utils/sell-voice";
+import { cappedDiscount, roundMoneyHalfUp } from "@/src/utils/report-math";
 
 type CartLine = { id: string; name: string; stock: number; quantity: number; unit_price: number; unit_cost?: number; threshold: number; kitNames?: string[] };
 type HeldSale = { id: string; createdAt: string; cart: CartLine[]; customerId: string | null; discount: string; credit: boolean; description?: string; transactionDate?: string };
@@ -39,6 +40,31 @@ function estimateProductUnitCost(product: Product): number {
   const quantity = layers.reduce((sum, layer) => sum + Math.max(0, Number(layer.quantity ?? 0)), 0);
   const cost = layers.reduce((sum, layer) => sum + Math.max(0, Number(layer.quantity ?? 0)) * Math.max(0, Number(layer.unit_cost ?? 0)), 0);
   return quantity > 0 ? cost / quantity : Math.max(0, Number(product.purchase_price ?? 0));
+}
+
+// Preview the same FIFO cost lots that checkout consumes. A weighted average
+// across all remaining stock can differ from the actual cost of the units sold.
+function estimateProductFifoCost(product: Product | undefined, quantity: number, fallbackUnitCost = 0): number {
+  const requested = Math.max(0, Number(quantity) || 0);
+  if (!requested) return 0;
+  const layers = Array.isArray(product?.cost_layers) ? product.cost_layers : [];
+  let remaining = requested;
+  let cost = 0;
+  for (const layer of layers) {
+    if (remaining <= 1e-9) break;
+    const available = Math.max(0, Number(layer.quantity ?? 0));
+    const take = Math.min(remaining, available);
+    cost += take * Math.max(0, Number(layer.unit_cost ?? 0));
+    remaining -= take;
+  }
+  // Keep the preview useful for legacy/negative-stock items where the product
+  // has no complete layer snapshot. Checkout remains authoritative and may
+  // reject unverified or insufficient lots.
+  if (remaining > 1e-9) {
+    const fallback = Math.max(0, Number(product?.purchase_price ?? fallbackUnitCost ?? 0));
+    cost += remaining * fallback;
+  }
+  return cost;
 }
 
 type VoiceDraftItem = {
@@ -98,6 +124,7 @@ export default function Sell() {
   const voiceNeedsConfirmationRef = useRef<string | null>(null);
   const handledSearchAddRef = useRef<string | null>(null);
   const [cart, setCart] = useState<CartLine[]>([]);
+  const [qtyTextById, setQtyTextById] = useState<Record<string, string>>({});
   const [transactionDate, setTransactionDate] = useState(todayIsoDate());
   const [productKits, setProductKits] = useState<ProductKit[]>([]);
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -163,6 +190,7 @@ export default function Sell() {
             if (typeof draft.discount === "string") setDiscount(draft.discount);
             if (typeof draft.saleDescription === "string") setSaleDescription(draft.saleDescription);
             if (typeof draft.credit === "boolean") setCredit(draft.credit);
+            else if (typeof draft.customerId === "string" && draft.customerId) setCredit(true);
             if (typeof draft.allowNegativeStock === "boolean") setAllowNegativeStock(draft.allowNegativeStock);
             if (typeof draft.includePreviousBalance === "boolean") setIncludePreviousBalance(draft.includePreviousBalance);
             if (typeof draft.applyCustomerCredit === "boolean") setApplyCustomerCredit(draft.applyCustomerCredit);
@@ -228,10 +256,13 @@ export default function Sell() {
 
   const cartMap = useMemo(() => new Map(cart.map((c) => [c.id, c])), [cart]);
   const subtotal = cart.reduce((s, c) => s + c.quantity * c.unit_price, 0);
-  const discountNum = Math.max(0, parseFloat(discount) || 0);
-  const total = Math.max(0, subtotal - discountNum);
-  const estimatedCost = cart.reduce((sum, line) => sum + Math.max(0, Number(line.quantity) || 0) * Math.max(0, Number(line.unit_cost ?? 0) || 0), 0);
-  const estimatedProfit = total - estimatedCost;
+  const discountNum = cappedDiscount(subtotal, parseFloat(discount) || 0);
+  const total = roundMoneyHalfUp(Math.max(0, subtotal - discountNum));
+  const estimatedCost = cart.reduce((sum, line) => {
+    const product = (products ?? []).find((item) => item.id === line.id);
+    return sum + estimateProductFifoCost(product, line.quantity, line.unit_cost);
+  }, 0);
+  const estimatedProfit = roundMoneyHalfUp(total - estimatedCost);
   const cartCount = cart.reduce((s, c) => s + c.quantity, 0);
 
   const reviewedCart = useMemo(() => fuzzyFilter(
@@ -362,6 +393,7 @@ export default function Sell() {
     });
     if (possible) {
       setCustomerId(possible.id);
+      setCredit(true);
       setNewCustomerName("");
       setNewCustomerPhone("");
       setNewCustomerAddress("");
@@ -376,6 +408,7 @@ export default function Sell() {
         body: { name, type: "customer", phone, address: newCustomerAddress.trim() },
       });
       setCustomerId(created.id);
+      setCredit(true);
       await queryClient.invalidateQueries({ queryKey: qk.parties("customer") });
       await queryClient.invalidateQueries({ queryKey: qk.parties() });
       setNewCustomerName("");
@@ -938,6 +971,7 @@ export default function Sell() {
   };
 
   const setQty = (id: string, qty: number) => {
+    setQtyTextById((prev) => { const next = { ...prev }; delete next[id]; return next; });
     setCart((prev) =>
       prev
         .map((c) => (c.id === id ? { ...c, quantity: Math.max(0, qty) } : c))
@@ -949,7 +983,9 @@ export default function Sell() {
   // "vanish" while editing). The line stays; an empty field shows as 0 and is
   // simply ignored at checkout.
   const setQtyText = (id: string, text: string) => {
-    const n = parseInt(text || "0", 10);
+    const cleaned = text.replace(/[^0-9.]/g, "").replace(/(\..*)\./g, "$1");
+    setQtyTextById((prev) => ({ ...prev, [id]: cleaned }));
+    const n = parseFloat(cleaned || "0");
     const qty = isNaN(n) ? 0 : n;
     setCart((prev) =>
       prev.map((c) => (c.id === id ? { ...c, quantity: Math.max(0, qty) } : c))
@@ -961,7 +997,7 @@ export default function Sell() {
 
   const onOrderImageItems = (items: { product: Product; quantity: number }[]) => {
     const validItems = items.flatMap(({ product, quantity }) => {
-      const requestedQty = Math.floor(Number(quantity));
+      const requestedQty = Number(quantity);
       return Number.isFinite(requestedQty) && requestedQty > 0 ? [{ product, quantity: requestedQty }] : [];
     });
     const skipped = items.length - validItems.length;
@@ -1057,7 +1093,7 @@ export default function Sell() {
       const { sale, queued } = await createSale(
         {
           transaction_date: transactionDate,
-          items: lines.map((c) => ({ product_id: c.id, quantity: Math.floor(c.quantity), unit_price: Number(c.unit_price) })),
+          items: lines.map((c) => ({ product_id: c.id, quantity: c.quantity, unit_price: Number(c.unit_price) })),
           customer_id: customerId,
           discount: Number(discountNum),
           credit,
@@ -1303,7 +1339,7 @@ export default function Sell() {
                   >
                     <MaterialDesignIcons name="minus" size={18} color={colors.brandPrimary} />
                   </Pressable>
-                  <TextInput testID={`qty-step-input-${item.id}`} style={styles.stepQtyInput} keyboardType="number-pad" value={String(line.quantity)} onChangeText={(t) => setQtyText(item.id, t)} selectTextOnFocus />
+                  <TextInput testID={`qty-step-input-${item.id}`} style={styles.stepQtyInput} keyboardType="decimal-pad" value={qtyTextById[item.id] ?? String(line.quantity)} onChangeText={(t) => setQtyText(item.id, t)} selectTextOnFocus />
                   <Pressable
                     testID={`inc-${item.id}`}
                     style={styles.stepBtn}
@@ -1410,7 +1446,7 @@ export default function Sell() {
                       testID={`qty-input-${c.id}`}
                       style={styles.miniInput}
                       keyboardType="numeric"
-                      value={c.quantity === 0 ? "" : String(c.quantity)}
+                      value={qtyTextById[c.id] ?? (c.quantity === 0 ? "" : String(c.quantity))}
                       placeholder="0"
                       placeholderTextColor={colors.muted}
                       onChangeText={(t) => setQtyText(c.id, t)}
@@ -1431,7 +1467,7 @@ export default function Sell() {
                     <Text style={styles.lineTotal}>{money(c.quantity * c.unit_price)}</Text>
                   </View>
                 </View>
-                {showSellProfitDiscount && <Text style={styles.creditHint}>Estimated item profit: {money(c.quantity * (c.unit_price - Number(c.unit_cost ?? 0)))}</Text>}
+                {showSellProfitDiscount && <Text style={styles.creditHint}>Estimated item profit after discount: {money(roundMoneyHalfUp((subtotal > 0 ? c.quantity * c.unit_price * total / subtotal : 0) - c.quantity * Number(c.unit_cost ?? 0)))}</Text>}
                 {c.stock - c.quantity <= c.threshold && (
                   <View style={styles.lowWarn} testID={`low-stock-warn-${c.id}`}>
                     <MaterialDesignIcons name="alert-outline" size={15} color={colors.warning} />
@@ -1629,7 +1665,7 @@ export default function Sell() {
             ) : (
               filteredHeldSales.map((h) => {
                 const subtotal = h.cart.reduce((n, x) => n + Number(x.quantity || 0) * Number(x.unit_price || 0), 0);
-                const discountValue = Math.max(0, Number(h.discount || 0));
+                const discountValue = cappedDiscount(subtotal, Number(h.discount || 0));
                 const totalValue = Math.max(0, subtotal - discountValue);
                 const customerName = customers?.find((c) => c.id === h.customerId)?.name ?? "Walk-in customer";
                 return (
@@ -1699,6 +1735,7 @@ export default function Sell() {
               style={styles.custOption}
               onPress={() => {
                 setCustomerId(null);
+                setCredit(false);
                 setCustPickerOpen(false);
               }}
             >
@@ -1712,6 +1749,7 @@ export default function Sell() {
                 style={styles.custOption}
                 onPress={() => {
                   setCustomerId(c.id);
+                  setCredit(true);
                   setIncludePreviousBalance(false);
                   setPendingBalanceAdjustment(0);
                   setApplyCustomerCredit(false);

@@ -1,3 +1,4 @@
+import { cappedDiscount, roundMoneyHalfUp } from "@/src/utils/report-math";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Alert, Modal, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
@@ -52,6 +53,7 @@ export default function SaleEdit() {
   const [productPickerOpen, setProductPickerOpen] = useState(false);
   const [productSearch, setProductSearch] = useState("");
   const [busy, setBusy] = useState(false);
+  const [qtyTextById, setQtyTextById] = useState<Record<string, string>>({});
   const [prefilled, setPrefilled] = useState(false);
   const showSellProfitDiscount = true;
   const [saleEditLockHours, setSaleEditLockHours] = useState(0);
@@ -89,6 +91,10 @@ export default function SaleEdit() {
       setCustomerId(sale.customer_id ?? null);
       setCredit(Boolean(sale.credit && sale.customer_id));
       setApplyCustomerCredit(Number(sale.credit_applied ?? 0) > 0);
+      // A previous balance already included on this sale (e.g. 300 on a 700
+      // bill = 1000) stays included on edit, so adding 100 of products
+      // gives 1100 -- it is not asked again and not dropped on confirm.
+      setIncludePreviousBalance(Number(sale.previous_balance ?? 0) > 0);
       setAllowNegativeStock(Boolean(sale.allow_negative_stock));
       setPrefilled(true);
     }
@@ -109,8 +115,8 @@ export default function SaleEdit() {
   };
 
   const subtotal = lines.reduce((s, l) => s + l.quantity * l.unit_price, 0);
-  const discountNum = Math.max(0, parseFloat(discount) || 0);
-  const total = Math.max(0, subtotal - discountNum);
+  const discountNum = cappedDiscount(subtotal, parseFloat(discount) || 0);
+  const total = roundMoneyHalfUp(Math.max(0, subtotal - discountNum));
   const selectedCustomer = customers?.find((c) => c.id === customerId);
   const customerName = selectedCustomer?.name ?? (customerId && customerId === sale?.customer_id ? sale?.customer_name : customerId ? "Selected customer" : "Walk-in customer");
   const balanceBeforeEditedSale = selectedCustomer
@@ -118,11 +124,15 @@ export default function SaleEdit() {
       ? (sale?.credit ? Number(sale?.total ?? 0) : Number(sale?.credit_applied ?? 0))
       : 0)
     : 0;
+  const savedPreviousBalance = customerId && customerId === sale?.customer_id ? Math.max(0, Number(sale?.previous_balance ?? 0)) : 0;
+  const effectivePreviousBalance = includePreviousBalance
+    ? (savedPreviousBalance > 0 ? savedPreviousBalance : Math.max(0, balanceBeforeEditedSale))
+    : 0;
   const customerCreditAvailable = Math.max(0, -balanceBeforeEditedSale);
   const customerCreditApplied = applyCustomerCredit ? Math.min(total, customerCreditAvailable) : 0;
 
   useEffect(() => {
-    if (!admin || !prefilled || !customerId || !selectedCustomer || balancePromptedFor === customerId) return;
+    if (!admin || !prefilled || !customerId || !selectedCustomer || balancePromptedFor === customerId || savedPreviousBalance > 0) return;
     setBalancePromptedFor(customerId);
     const balance = balanceBeforeEditedSale;
     if (balance === 0) return;
@@ -165,7 +175,7 @@ export default function SaleEdit() {
     if (invalid) { toast("Check quantity and price for every item", "error"); return; }
     const stockById = new Map((products ?? []).map((p: any) => [p.id, Number(p.quantity ?? 0)]));
     const requested = new Map<string, number>();
-    for (const l of lines) requested.set(l.id, (requested.get(l.id) ?? 0) + Math.floor(l.quantity));
+    for (const l of lines) requested.set(l.id, (requested.get(l.id) ?? 0) + l.quantity);
     for (const [pid, qty] of requested) {
       const originalQty = sale.items.find((x) => x.product_id === pid)?.quantity ?? 0;
       const availableAfterRestore = (stockById.get(pid) ?? 0) + originalQty;
@@ -189,6 +199,7 @@ export default function SaleEdit() {
           discount: discountNum,
           apply_customer_credit: applyCustomerCredit,
           include_previous_balance: includePreviousBalance,
+          previous_balance: effectivePreviousBalance,
         },
       });
       let balanceAdjustmentApplied = false;
@@ -250,6 +261,16 @@ export default function SaleEdit() {
           {!admin && <Text style={{ color: colors.muted, fontSize: 11 }}>Admin only</Text>}
         </Pressable>
 
+        {savedPreviousBalance > 0 && (
+          <Pressable testID="edit-include-previous-balance-toggle" style={styles.customerRow} onPress={() => setIncludePreviousBalance((value) => !value)}>
+            <MaterialDesignIcons name={includePreviousBalance ? "checkbox-marked" : "checkbox-blank-outline"} size={22} color={includePreviousBalance ? colors.brandPrimary : colors.muted} />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.customerText}>Include previous balance {money(savedPreviousBalance)} in this bill</Text>
+              <Text style={{ color: colors.muted, fontSize: 12 }}>Combined amount due updates with every product change. Shown once, not charged twice.</Text>
+            </View>
+          </Pressable>
+        )}
+
         <Pressable
           testID="edit-allow-negative-stock-toggle"
           style={styles.customerRow}
@@ -283,8 +304,8 @@ export default function SaleEdit() {
                   testID={`edit-qty-${l.id}`}
                   style={styles.miniInput}
                   keyboardType="numeric"
-                  value={String(l.quantity)}
-                  onChangeText={(t) => setQty(l.id, parseInt(t || "0", 10))}
+                  value={qtyTextById[l.id] ?? String(l.quantity)}
+                  onChangeText={(t) => { const cleaned = t.replace(/[^0-9.]/g, "").replace(/(\..*)\./g, "$1"); setQtyTextById((prev) => ({ ...prev, [l.id]: cleaned })); setQty(l.id, parseFloat(cleaned || "0") || 0); }}
                 />
               </View>
               <View style={styles.miniField}>
@@ -337,15 +358,15 @@ export default function SaleEdit() {
             <Text style={styles.totalBold}>Total payable</Text>
             <Text style={styles.totalBold}>{money(total)}</Text>
           </View>
-          {includePreviousBalance && balanceBeforeEditedSale > 0 && (
+          {effectivePreviousBalance > 0 && (
             <>
               <View style={styles.totalRow}>
                 <Text style={styles.totalLabel}>Previous outstanding balance</Text>
-                <Text style={styles.totalValue}>{money(balanceBeforeEditedSale)}</Text>
+                <Text style={styles.totalValue}>{money(effectivePreviousBalance)}</Text>
               </View>
               <View style={styles.totalRow}>
                 <Text style={styles.totalBold}>Combined amount due</Text>
-                <Text style={styles.totalBold}>{money(balanceBeforeEditedSale + total)}</Text>
+                <Text style={styles.totalBold}>{money(effectivePreviousBalance + total)}</Text>
               </View>
             </>
           )}

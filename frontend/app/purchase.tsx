@@ -15,6 +15,7 @@ import { TransactionDateField } from "@/src/components/date-calendar";
 import { makeStyles, useTheme } from "@/src/theme";
 import { storage } from "@/src/utils/storage";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
 
 type Line = { id: string; name: string; quantity: number; unit_cost: number; batch_number: string; expiry_date: string; non_expiring: boolean };
 
@@ -40,16 +41,41 @@ export default function Purchase() {
     costText: {} as Record<string, string>,
     supplierId: null as string | null,
     transactionDate: todayIsoDate(),
+    // Picker selections live in the persistent draft too: going back from
+    // the picker, leaving the purchase screen, or backgrounding the app
+    // must never cut the products the user already selected.
+    selectedProductIds: [] as string[],
+    productSearch: "",
+    supplierSearch: "",
+    paidNowText: "",
   }), []);
   const purchaseDraftKey = `ssm.form-draft.purchase.v1.${user?.id ?? "device"}.${editId ?? "new"}`;
   const [purchaseDraft, setPurchaseDraft, draftReady, draftRestored, clearPurchaseDraft] =
     usePersistentDraft(purchaseDraftKey, purchaseDraftInitial);
-  const { lines, costText, supplierId, transactionDate } = purchaseDraft;
+  const lines = (Array.isArray(purchaseDraft.lines) ? purchaseDraft.lines : []).filter(Boolean).map((l: any) => ({
+    id: String(l.id ?? ""), name: String(l.name ?? "Item"),
+    quantity: Number(l.quantity) || 0, unit_cost: Number(l.unit_cost) || 0,
+    batch_number: String(l.batch_number ?? ""), expiry_date: String(l.expiry_date ?? ""),
+    non_expiring: !!l.non_expiring,
+  }));
+  const costText = (purchaseDraft.costText && typeof purchaseDraft.costText === "object") ? purchaseDraft.costText : {};
+  const { supplierId, transactionDate } = purchaseDraft;
+  const productSearch = purchaseDraft.productSearch ?? "";
+  const supplierSearch = purchaseDraft.supplierSearch ?? "";
+  const paidNowText = purchaseDraft.paidNowText ?? "";
+  const selectedProductIds = useMemo(() => new Set(purchaseDraft.selectedProductIds ?? []), [purchaseDraft.selectedProductIds]);
   const setLines = draftFieldSetter(setPurchaseDraft, "lines");
   const setCostText = draftFieldSetter(setPurchaseDraft, "costText");
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(new Set());
-  const [productSearch, setProductSearch] = useState("");
+  const setSelectedProductIds = (next: Set<string> | ((prev: Set<string>) => Set<string>)) =>
+    setPurchaseDraft((current) => {
+      const prev = new Set(current.selectedProductIds ?? []);
+      const updated = typeof next === "function" ? (next as (p: Set<string>) => Set<string>)(prev) : next;
+      return { ...current, selectedProductIds: [...updated] };
+    });
+  const setProductSearch = draftFieldSetter(setPurchaseDraft, "productSearch");
+  const setSupplierSearch = draftFieldSetter(setPurchaseDraft, "supplierSearch");
+  const setPaidNowText = draftFieldSetter(setPurchaseDraft, "paidNowText");
   const [productCreateOpen, setProductCreateOpen] = useState(false);
   const [newProductName, setNewProductName] = useState("");
   const [newProductBarcode, setNewProductBarcode] = useState("");
@@ -62,6 +88,7 @@ export default function Purchase() {
   const setSupplierId = draftFieldSetter(setPurchaseDraft, "supplierId");
   const setTransactionDate = draftFieldSetter(setPurchaseDraft, "transactionDate");
   const [busy, setBusy] = useState(false);
+  const [qtyTextById, setQtyTextById] = useState<Record<string, string>>({});
   const [prefilled, setPrefilled] = useState(false);
   const [suggestionsLoaded, setSuggestionsLoaded] = useState(false);
   const [expiryRequiredCategories, setExpiryRequiredCategories] = useState<string[]>([]);
@@ -72,18 +99,19 @@ export default function Purchase() {
   // Prefill the form once when editing an existing purchase.
   useEffect(() => {
     if (isEdit && editing && draftReady && !draftRestored && !prefilled) {
+      const editItems = (Array.isArray(editing.items) ? editing.items : []).filter(Boolean);
       setLines(
-        editing.items.map((it) => ({
-          id: it.product_id,
-          name: it.name,
-          quantity: it.quantity,
-          unit_cost: it.unit_cost,
-          batch_number: it.batch_number ?? "",
-          expiry_date: it.expiry_date ?? "",
+        editItems.map((it: any) => ({
+          id: String(it.product_id ?? ""),
+          name: String(it.name ?? "Item"),
+          quantity: Number(it.quantity) || 0,
+          unit_cost: Number(it.unit_cost) || 0,
+          batch_number: String(it.batch_number ?? ""),
+          expiry_date: String(it.expiry_date ?? ""),
           non_expiring: !!it.non_expiring,
         })),
       );
-      setCostText(Object.fromEntries(editing.items.map((it) => [String(it.product_id), String(it.unit_cost ?? 0)])));
+      setCostText(Object.fromEntries(editItems.map((it: any) => [String(it.product_id ?? ""), String(Number(it.unit_cost) || 0)])));
       setSupplierId(editing.supplier_id ?? null);
       setTransactionDate(transactionDateIso(editing.transaction_date, editing.created_at));
       setPrefilled(true);
@@ -121,6 +149,10 @@ export default function Purchase() {
   const lineIds = useMemo(() => new Set(lines.map((l) => l.id)), [lines]);
   const total = lines.reduce((sum, line) => sum + line.quantity * Math.max(0, Number(line.unit_cost ?? 0)), 0);
   const supplierName = suppliers?.find((s) => s.id === supplierId)?.name ?? "No supplier";
+  const filteredSuppliers = useMemo(
+    () => nameSearchFilter(suppliers ?? [], supplierSearch ?? "", [(s: any) => s.name, (s: any) => s.phone, (s: any) => s.address]),
+    [suppliers, supplierSearch],
+  );
 
   const createSupplier = async () => {
     const name = newSupplierName.trim();
@@ -156,7 +188,7 @@ export default function Purchase() {
   };
   const filteredPickerProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
-    return (products ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || String((p as any).category ?? "").toLowerCase().includes(q) || String((p as any).barcode ?? (p as any).sku ?? "").toLowerCase().includes(q));
+    return (Array.isArray(products) ? products : []).filter((p) => !q || String(p.name ?? "").toLowerCase().includes(q) || String((p as any).category ?? "").toLowerCase().includes(q) || String((p as any).barcode ?? (p as any).sku ?? "").toLowerCase().includes(q));
   }, [products, productSearch]);
   const createProductForPurchase = async () => {
     const name = newProductName.trim();
@@ -254,9 +286,16 @@ export default function Purchase() {
       toast("Add at least one product", "error");
       return;
     }
+    const paidNow = isEdit ? 0 : Math.max(0, Number.parseFloat(paidNowText) || 0);
+    const purchaseTotal = valid.reduce((sum, l) => sum + l.quantity * Math.max(0, Number(l.unit_cost ?? 0)), 0);
+    if (paidNow > purchaseTotal + 0.004) {
+      toast(`Paid amount cannot exceed purchase total ${money(purchaseTotal)}`, "error");
+      return;
+    }
     setBusy(true);
     const body = {
       supplier_id: supplierId,
+      paid_amount: paidNow,
       transaction_date: transactionDate,
       expiry_required_categories: expiryRequiredCategories,
       items: valid.map((l) => ({
@@ -270,6 +309,9 @@ export default function Purchase() {
         await queryClient.invalidateQueries({ queryKey: qk.products });
         await queryClient.invalidateQueries({ queryKey: qk.purchases });
         await queryClient.invalidateQueries({ queryKey: qk.purchase(editId!) });
+        await queryClient.invalidateQueries({ queryKey: qk.parties("supplier") });
+        await queryClient.invalidateQueries({ queryKey: qk.payments() });
+        await queryClient.invalidateQueries({ queryKey: ["report"] });
         await clearPurchaseDraft();
         toast("Purchase updated", "success");
         router.back();
@@ -277,6 +319,9 @@ export default function Purchase() {
         const { queued } = await createPurchase(body, user?.name || user?.email || "Staff");
         await queryClient.invalidateQueries({ queryKey: qk.products });
         await queryClient.invalidateQueries({ queryKey: qk.purchases });
+        await queryClient.invalidateQueries({ queryKey: qk.payments() });
+        await queryClient.invalidateQueries({ queryKey: qk.parties("supplier") });
+        await queryClient.invalidateQueries({ queryKey: ["report"] });
         await clearPurchaseDraft();
         toast(queued ? "Saved offline — will sync when online" : "Stock purchased & updated", queued ? "info" : "success");
         router.back();
@@ -298,6 +343,13 @@ export default function Purchase() {
           <MaterialDesignIcons name="chevron-right" size={22} color={colors.muted} />
         </Pressable>
         <TransactionDateField label="Purchase date" value={transactionDate} onChange={setTransactionDate} testID="purchase-date-input" />
+        {!isEdit && (
+          <View style={{ gap: 4 }}>
+            <Text style={styles.miniLabel}>Paid to supplier now (cash) — optional</Text>
+            <TextInput testID="purchase-paid-now-input" style={styles.miniInput} keyboardType="numeric" value={paidNowText} onChangeText={(t) => setPaidNowText(t.replace(/[^0-9.]/g, ""))} placeholder="0" placeholderTextColor={colors.muted} />
+            <Text style={styles.miniLabel}>This amount cuts Remaining Balance once and reduces what you owe the supplier. Leave 0 if paying later from Payments.</Text>
+          </View>
+        )}
 
         {lines.length === 0 ? (
           <EmptyState icon="truck-plus" title="No products added" message="Tap the button below to add products to purchase." testID="purchase-empty" />
@@ -317,8 +369,8 @@ export default function Purchase() {
                     testID={`purchase-qty-${l.id}`}
                     style={styles.miniInput}
                     keyboardType="numeric"
-                    value={String(l.quantity)}
-                    onChangeText={(t) => setQty(l.id, parseInt(t || "0", 10))}
+                    value={qtyTextById[l.id] ?? String(l.quantity)}
+                    onChangeText={(t) => { const cleaned = t.replace(/[^0-9.]/g, "").replace(/(\..*)\./g, "$1"); setQtyTextById((prev) => ({ ...prev, [l.id]: cleaned })); setQty(l.id, parseFloat(cleaned || "0") || 0); }}
                   />
                 </View>
                 <View style={styles.miniField}>
@@ -405,7 +457,7 @@ export default function Purchase() {
       {/* Product picker */}
       <Modal visible={pickerOpen} animationType="slide" onRequestClose={() => setPickerOpen(false)}>
         <View style={styles.root}>
-          <ScreenHeader title="Add products" subtitle="Select multiple items at once" topInset={insets.top} onBack={() => { setSelectedProductIds(new Set()); setProductSearch(""); setPickerOpen(false); }} />
+          <ScreenHeader title="Add products" subtitle="Select multiple items at once" topInset={insets.top} onBack={() => setPickerOpen(false)} />
           <View style={styles.searchWrap}><MaterialDesignIcons name="magnify" size={20} color={colors.muted} /><TextInput testID="purchase-product-search" style={styles.searchInput} placeholder="Search product, category or SKU" placeholderTextColor={colors.muted} value={productSearch} onChangeText={setProductSearch} /><Pressable onPress={() => setProductSearch("")} hitSlop={8}><MaterialDesignIcons name="close-circle" size={18} color={colors.muted} /></Pressable></View>
           <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 90, gap: 8 }}>            <Pressable
               testID="create-product-from-purchase"
@@ -441,6 +493,11 @@ export default function Purchase() {
           </ScrollView>
           <View style={[styles.pickerBottom, { paddingBottom: insets.bottom + 10 }]}>
             <Text style={styles.selectionText}>{selectedProductIds.size} selected</Text>
+            {selectedProductIds.size > 0 && (
+              <Pressable testID="clear-purchase-selection" hitSlop={8} onPress={() => setSelectedProductIds(new Set())}>
+                <Text style={{ color: colors.error, fontWeight: "800", fontSize: 13 }}>Clear</Text>
+              </Pressable>
+            )}
             <Pressable style={styles.addSelectedBtn} onPress={addSelectedProducts}>
               <MaterialDesignIcons name="plus" size={20} color={colors.onBrandPrimary} />
               <Text style={styles.saveText}>Add selected</Text>
@@ -472,7 +529,8 @@ export default function Purchase() {
       {/* Supplier picker */}
       <Modal visible={supplierPickerOpen} animationType="slide" onRequestClose={() => setSupplierPickerOpen(false)}>
         <View style={styles.root}>
-          <ScreenHeader title="Select supplier" topInset={insets.top} onBack={() => setSupplierPickerOpen(false)} />
+          <ScreenHeader title="Select supplier" subtitle="Search by name, phone or address" topInset={insets.top} onBack={() => setSupplierPickerOpen(false)} />
+          <View style={styles.searchWrap}><MaterialDesignIcons name="magnify" size={20} color={colors.muted} /><TextInput testID="purchase-supplier-search" style={styles.searchInput} placeholder="Search supplier" placeholderTextColor={colors.muted} value={supplierSearch ?? ""} onChangeText={setSupplierSearch} autoCapitalize="none" autoCorrect={false} />{!!(supplierSearch ?? "").trim() && <Pressable testID="clear-supplier-search" onPress={() => setSupplierSearch("")} hitSlop={8}><MaterialDesignIcons name="close-circle" size={18} color={colors.muted} /></Pressable>}</View>
           <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 8 }}>
             <Pressable
               testID="create-supplier-button"
@@ -486,15 +544,17 @@ export default function Purchase() {
               <Text style={styles.pickName}>No supplier</Text>
               {!supplierId && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
             </Pressable>
-            {(suppliers ?? []).map((s) => (
-              <Pressable key={s.id} testID={`supplier-${s.id}`} style={styles.pickRow} onPress={() => { setSupplierId(s.id); setSupplierPickerOpen(false); }}>
+            {filteredSuppliers.map((s) => (
+              <Pressable key={s.id} testID={`supplier-${s.id}`} style={styles.pickRow} onPress={() => { setSupplierId(s.id); setSupplierSearch(""); setSupplierPickerOpen(false); }}>
                 <Text style={styles.pickName}>{s.name}</Text>
                 {supplierId === s.id && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
               </Pressable>
             ))}
-            {(!suppliers || suppliers.length === 0) && (
+            {(!suppliers || suppliers.length === 0) ? (
               <Text style={styles.hint}>No suppliers yet. Add them in More → Suppliers.</Text>
-            )}
+            ) : filteredSuppliers.length === 0 ? (
+              <Text style={styles.hint}>No supplier matches "{(supplierSearch ?? "").trim()}". Clear the search or create a new supplier.</Text>
+            ) : null}
           </ScrollView>
         </View>
       </Modal>

@@ -13,10 +13,16 @@ import { apiRequest } from "@/src/api";
 import { useParties, usePayments, usePurchases, usePurchaseReturns, useCustomerBalanceTransfers, useSales, useReturns, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { CustomerBalanceTransfer, Party, Payment } from "@/src/models";
-import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, useToast } from "@/src/ui";
+import { ChipRow, ConfirmModal, EmptyState, Loader, ScreenHeader, formatDate, money, todayIsoDate, transactionDateIso, useToast } from "@/src/ui";
+import { DateRangeFilter, TransactionDateField } from "@/src/components/date-calendar";
+import { dateRangeActive, inDateRange } from "@/src/utils/date-range";
+import { localDateIso } from "@/src/format";
+import { activeUniqueRows, allocateBillDues, dedupePayments, isSupplierPayment, isSupplierRefund, paymentBalanceEffect, roundMoneyHalfUp, supplierBalanceFromLedger } from "@/src/utils/report-math";
 import { makeStyles, useTheme } from "@/src/theme";
 import { getHiddenSupplierIds, useFakeFinanceDisplay, fakePurchaseNetTotal, fakePaymentAmount, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { addAppNotification } from "@/src/notification-center";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
+import { compareNewestFirst, groupLedgerByParty, partyNameMap, resolvePartyName } from "@/src/utils/ledger-groups";
 import { draftFieldSetter, usePersistentDraft } from "@/src/utils/use-persistent-draft";
 
 function sanitizeNonNegativeAmount(value: string): string {
@@ -43,7 +49,7 @@ export default function Payments() {
   const { user } = useAuth();
   const paymentDraftInitial = useMemo(() => ({
     tab: "supplier" as string, active: null as Party | null, editingPayment: null as Payment | null,
-    amount: "", selectedBill: null as BillOption | null, adjustment: "", note: "",
+    amount: "", selectedBill: null as BillOption | null, adjustment: "", note: "", paymentDate: "",
     entryKind: "pay" as "pay" | "receive" | "supplier_refund" | "customer_refund",
     transferOpen: false, transferFromId: "", transferToId: "", transferAmount: "", transferNote: "",
     transferPicker: null as "from" | "to" | null, transferSearch: "",
@@ -51,7 +57,7 @@ export default function Payments() {
   const paymentDraftKey = `ssm.form-draft.payments.v1.${user?.id ?? "device"}`;
   const [paymentDraft, setPaymentDraft, , , clearPaymentDraft] =
     usePersistentDraft(paymentDraftKey, paymentDraftInitial);
-  const { tab, active, editingPayment, amount, selectedBill, adjustment, note, entryKind,
+  const { tab, active, editingPayment, amount, selectedBill, adjustment, note, entryKind, paymentDate,
     transferOpen, transferFromId, transferToId, transferAmount, transferNote, transferPicker, transferSearch } = paymentDraft;
   const setTab = draftFieldSetter(setPaymentDraft, "tab");
   const isSupplier = tab === "supplier";
@@ -68,14 +74,33 @@ export default function Payments() {
   // Refund total per purchase so the payable ledger shows the net amount owed
   // to a supplier after any goods were returned (offline + online).
   const safeParties = Array.isArray(parties) ? parties.filter(Boolean) : [];
-  const safePayments = Array.isArray(payments) ? payments.filter(Boolean) : [];
-  const safePurchases = Array.isArray(purchases) ? purchases.filter(Boolean) : [];
-  const safePurchaseReturns = Array.isArray(purchaseReturns) ? purchaseReturns.filter(Boolean) : [];
-  const safeSales = Array.isArray(sales) ? sales.filter(Boolean) : [];
-  const safeSalesReturns = Array.isArray(salesReturns) ? salesReturns.filter(Boolean) : [];
-  const safeBalanceTransfers = Array.isArray(customerBalanceTransfers)
+  const safePayments = activeUniqueRows(Array.isArray(payments) ? payments.filter(Boolean) : []);
+  const safePurchases = activeUniqueRows(Array.isArray(purchases) ? purchases.filter(Boolean) : []);
+  const safePurchaseReturns = activeUniqueRows(Array.isArray(purchaseReturns) ? purchaseReturns.filter(Boolean) : []);
+  const safeSales = activeUniqueRows(Array.isArray(sales) ? sales.filter(Boolean) : []);
+  const safeSalesReturns = activeUniqueRows(Array.isArray(salesReturns) ? salesReturns.filter(Boolean) : []);
+  const safeBalanceTransfers = activeUniqueRows(Array.isArray(customerBalanceTransfers)
     ? customerBalanceTransfers.filter(Boolean)
-    : [];
+    : []);
+
+  const [hiddenSupplierIds, setHiddenSupplierIds] = useState<string[]>([]);
+  const [selectedPartyId, setSelectedPartyId] = useState<string | null>(null);
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  // From-To date selection like Remaining Balance: transactions/data in
+  // the selected range only (business date, created_at fallback, both
+  // dates inclusive). Party balances/payable stay all-time and labelled.
+  const rangeActive = dateRangeActive(fromDate, toDate);
+  const inRange = (row: any) => inDateRange(transactionDateIso(row?.transaction_date, row?.created_at), fromDate, toDate);
+  const rangePayments = safePayments.filter(inRange);
+  const rangePurchases = safePurchases.filter(inRange);
+  const rangeTransfers = safeBalanceTransfers.filter(inRange);
+  const periodPaymentsTotal = dedupePayments(rangePayments)
+    .filter((pay: any) => (!selectedPartyId || pay.party_id === selectedPartyId)
+      && !(isSupplier && hiddenSupplierIds.includes(pay.party_id)) && (isSupplier
+      ? isSupplierPayment(pay) || isSupplierRefund(pay)
+      : pay.kind === "receive" || pay.kind === "customer_refund"))
+    .reduce((sum: number, pay: any) => sum - paymentBalanceEffect(pay.kind, Number(pay.amount ?? 0), Number(pay.adjustment ?? 0)), 0);
 
   const refundByPurchase = useMemo(() => {
     const m: Record<string, number> = {};
@@ -94,11 +119,27 @@ export default function Payments() {
   const setAdjustment = draftFieldSetter(setPaymentDraft, "adjustment");
   const setNote = draftFieldSetter(setPaymentDraft, "note");
   const setEntryKind = draftFieldSetter(setPaymentDraft, "entryKind");
+  const setPaymentDate = draftFieldSetter(setPaymentDraft, "paymentDate");
   const [busy, setBusy] = useState(false);
   const [receiptPhoto, setReceiptPhoto] = useState<string | null>(null);
   const [receiptPhotos, setReceiptPhotos] = useState<Record<string, string>>({});
-  const [hiddenSupplierIds, setHiddenSupplierIds] = useState<string[]>([]);
   const [historyParty, setHistoryParty] = useState<Party | null>(null);
+  // Customer / supplier dropdown: selecting one party shows only that
+  // party's payments (and, for suppliers, only their purchases).
+  const [partyDropdownOpen, setPartyDropdownOpen] = useState(false);
+  const [partyDropdownSearch, setPartyDropdownSearch] = useState("");
+  // Ledger dropdown sections start COLLAPSED (one card per supplier /
+  // customer, same card style as the Purchases supplier sections);
+  // tapping a card opens
+  // only that party's entries. Selecting a party in the top dropdown
+  // forces that party's section open.
+  const [expandedLedgerGroups, setExpandedLedgerGroups] = useState<Set<string>>(new Set());
+  const toggleLedgerGroup = (key: string) => setExpandedLedgerGroups((prev) => {
+    const next = new Set(prev);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+  useEffect(() => { setSelectedPartyId(null); setPartyDropdownSearch(""); setExpandedLedgerGroups(new Set()); }, [tab]);
   const [historyFromDate, setHistoryFromDate] = useState("");
   const [historyToDate, setHistoryToDate] = useState("");
   const setTransferOpen = draftFieldSetter(setPaymentDraft, "transferOpen");
@@ -124,34 +165,60 @@ export default function Payments() {
   const pickReceiptPhoto = async () => { const result = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], allowsEditing: true, quality: 0.55, base64: true, exif: false }); if (result.canceled) return; const asset = result.assets[0]; if (!asset?.base64) { toast("Could not read the receipt photo", "error"); return; } if (asset.base64.length > 4_000_000) { toast("Photo is too large. Please choose a smaller receipt photo.", "error"); return; } setReceiptPhoto("data:image/jpeg;base64," + asset.base64); };
   const removeReceiptPhoto = () => setReceiptPhoto(null);
 
-  const visibleParties = useMemo(() => isSupplier ? safeParties.filter((p) => !hiddenSupplierIds.includes(p.id)) : safeParties, [parties, isSupplier, hiddenSupplierIds]);
+  // Party display names: party record first, then name snapshots on
+  // purchases/payments/sales rows — never a raw local-parties-* id.
+  const snapshotNamesById = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (id: any, name: any) => {
+      const key = String(id ?? "").trim();
+      if (key && !map.has(key)) {
+        const resolved = resolvePartyName({ id: key, snapshots: [name], fallback: "" });
+        if (resolved) map.set(key, resolved);
+      }
+    };
+    for (const row of safePurchases as any[]) add(row.supplier_id, row.supplier_name);
+    for (const row of safePayments as any[]) add(row.party_id, row.party_name);
+    for (const row of safeSales as any[]) add(row.customer_id, row.customer_name);
+    return map;
+  }, [safePurchases, safePayments, safeSales]);
+  const partiesById = useMemo(() => {
+    const map = partyNameMap(safeParties);
+    for (const [id, name] of snapshotNamesById) if (!map.has(id)) map.set(id, name);
+    return map;
+  }, [safeParties, snapshotNamesById]);
+  const partyDisplayName = (party: Party) => resolvePartyName({
+    id: party.id, partiesById, snapshots: [party.name],
+    fallback: isSupplier ? "Unknown supplier" : "Unknown customer",
+  });
+  const allVisibleParties = useMemo(() => (isSupplier ? safeParties.filter((p) => !hiddenSupplierIds.includes(p.id)) : safeParties)
+    .map((party) => ({ ...party, name: partyDisplayName(party) })),
+  [parties, isSupplier, hiddenSupplierIds, partiesById]);
+  const visibleParties = useMemo(
+    () => selectedPartyId ? allVisibleParties.filter((p) => p.id === selectedPartyId) : allVisibleParties,
+    [allVisibleParties, selectedPartyId],
+  );
+  const selectedParty = allVisibleParties.find((p) => p.id === selectedPartyId) ?? null;
+  const dropdownParties = useMemo(
+    // Same party-search rule as Purchases: typing "Mansoor" must not also
+    // list other names that merely look similar to the fuzzy matcher.
+    () => nameSearchFilter(allVisibleParties, partyDropdownSearch, [(x: any) => x.name, (x: any) => x.phone, (x: any) => x.address]),
+    [allVisibleParties, partyDropdownSearch],
+  );
   const visiblePartyIds = useMemo(() => new Set(visibleParties.map((p) => p.id)), [visibleParties]);
   const fakeSupplierBalanceById = useMemo(() => {
     const result: Record<string, number> = {};
     if (!fakeFinanceDisplay || !isSupplier) return result;
-
-    for (const party of visibleParties) {
-      const purchaseTotal = safePurchases
-        .filter((p) => p.supplier_id === party.id)
-        .reduce((sum, p) => sum + fakePurchaseNetTotal(
-          Array.isArray(p.items) ? p.items : [],
-          {},
-          String(p.id),
-          refundByPurchase[p.id] ?? 0,
-        ), 0);
-
-      const cashAndRefunds = safePayments
-        .filter((p) => p.party_id === party.id && (p.kind === "pay" || p.kind === "supplier_refund"))
-        .reduce((sum, p) => sum + fakePaymentAmount(p.amount, String(p.id)), 0);
-
-      const adjustments = safePayments
-        .filter((p) => p.party_id === party.id && Number(p.adjustment ?? 0) !== 0)
-        .reduce((sum, p) => sum + fakeDisplayAmount(p.adjustment), 0);
-
-      result[party.id] = Math.max(0, purchaseTotal - cashAndRefunds - adjustments);
+    for (const party of allVisibleParties) {
+      // Signed: refund adds back, advance/unrefunded return stays supplier
+      // credit (negative). Old code subtracted refunds and floored at 0:
+      // purchase 2,000 - return 300 - pay 1,000 + refund 300 = 1,000, not 400.
+      result[party.id] = supplierBalanceFromLedger({
+        partyId: party.id, purchases: safePurchases as any[],
+        purchaseReturns: safePurchaseReturns as any[], payments: safePayments as any[],
+      });
     }
     return result;
-  }, [fakeFinanceDisplay, isSupplier, visibleParties, purchases, payments, refundByPurchase]);
+  }, [fakeFinanceDisplay, isSupplier, allVisibleParties, safePurchases, safePayments, safePurchaseReturns]);
 
   const balanceForParty = (p: Party) => {
     const balance = Number(p.balance ?? 0);
@@ -160,7 +227,7 @@ export default function Payments() {
     // Keep customer receivables AND customer credit signed while masking display values.
     // Previously the form prefilled a masked amount but the screen showed the real balance,
     // causing the entered receipt to be converted back to a different real amount.
-    return Math.round(balance * 0.825 * 100) / 100;
+    return roundMoneyHalfUp(balance * 0.825);
   };
 
   const totalOutstanding = useMemo(
@@ -171,7 +238,13 @@ export default function Payments() {
     () => !isSupplier
       ? visibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
       : 0,
-    [visibleParties, isSupplier],
+    [visibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
+  );
+  const totalSupplierCredit = useMemo(
+    () => isSupplier
+      ? visibleParties.reduce((sum, p) => sum + Math.max(0, -balanceForParty(p)), 0)
+      : 0,
+    [visibleParties, isSupplier, fakeFinanceDisplay, fakeSupplierBalanceById],
   );
 
   const openFor = (p: Party) => {
@@ -183,9 +256,11 @@ export default function Payments() {
     setNote("");
     setReceiptPhoto(receiptPhotos[p.id] ?? null);
     setEntryKind(isSupplier ? "pay" : "receive");
+    setPaymentDate(todayIsoDate());
   };
 
   const record = async () => {
+    if (busy) return;
     if (!active && !editingPayment) return;
     // Cash is always non-negative. Signed corrections belong only in the
     // separate admin-only bill-adjustment field.
@@ -216,11 +291,13 @@ export default function Payments() {
       if (editingPayment) {
         saved = await apiRequest<Payment>(`/payments/${editingPayment.id}`, { method: "PUT", body: {
           party_id: editingPayment.party_id, kind: editingPayment.kind, amount: amt, adjustment: adj, note: note.trim(),
+          transaction_date: paymentDate || editingPayment.transaction_date || undefined,
           sale_id: editingPayment.sale_id ?? null, purchase_id: editingPayment.purchase_id ?? null,
         }});
       } else {
         saved = await apiRequest<Payment>("/payments", { method: "POST", body: {
           party_id: active!.id, kind: entryKind, amount: amt, adjustment: adj, note: note.trim(),
+          transaction_date: paymentDate || todayIsoDate(),
           sale_id: selectedBill?.kind === "sale" ? selectedBill.id : null,
           purchase_id: selectedBill?.kind === "purchase" ? selectedBill.id : null,
           bill_ref: selectedBill?.ref ?? null,
@@ -237,6 +314,7 @@ export default function Payments() {
       }
       await queryClient.invalidateQueries({ queryKey: qk.parties(isSupplier ? "supplier" : "customer") });
       await queryClient.invalidateQueries({ queryKey: qk.payments() });
+      await queryClient.invalidateQueries({ queryKey: ["report"] });
       if (!editingPayment) void addAppNotification(isSupplier ? "Supplier payment made" : "Customer payment received", `${active!.name}: ${money(fakeFinanceDisplay ? fakeDisplayAmount(amt) : amt)}${note.trim() ? " · " + note.trim() : ""}`, "payment");
       else void addAppNotification("Payment entry updated", `${active?.name ?? "Party"}: ${money(fakeFinanceDisplay ? fakeDisplayAmount(amt) : amt)}`, "payment-updated");
       toast(editingPayment ? "Entry updated" : (isSupplier ? "Payment recorded" : "Receipt recorded"), "success");
@@ -333,26 +411,62 @@ export default function Payments() {
     }
   };
 
-  const recentPayments = safePayments.filter((p) => visiblePartyIds.has(p.party_id) && (
+  const recentPayments = rangePayments.filter((p: any) => visiblePartyIds.has(p.party_id) && (
     isSupplier
-      ? p.kind === "pay" || p.kind === "supplier_refund"
+      ? isSupplierPayment(p) || isSupplierRefund(p)
       : p.kind === "receive" || p.kind === "customer_refund"
   ));
   // Group each party's payment history so every supplier/customer is shown
   // separately, and refunds are clearly labelled.
-  const paymentsByParty = (() => {
-    const groups: Record<string, { name: string; rows: Payment[] }> = {};
-    for (const p of recentPayments) {
-      const key = p.party_id || p.party_name || "—";
-      (groups[key] ||= { name: p.party_name || "—", rows: [] }).rows.push(p);
-    }
-    return Object.values(groups).sort((a, b) => a.name.localeCompare(b.name));
-  })();
-  const isRefundKind = (k: string) => k === "supplier_refund" || k === "customer_refund";
+  const isRefundKind = (k: string) => isSupplierRefund({ kind: k }) || k === "customer_refund";
+  const paymentsByParty = groupLedgerByParty(
+    recentPayments,
+    (p) => p.party_id,
+    (p) => p.party_name,
+    (p) => {
+      // Settled total includes the non-cash adjustment: pay/receive
+      // amount+adjustment, refund -(amount-adjustment).
+      const amt = fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : Number(p.amount ?? 0);
+      const adj = fakeFinanceDisplay ? fakePaymentAmount(p.adjustment ?? 0, String(p.id) + ":adjustment") : Number(p.adjustment ?? 0);
+      return -paymentBalanceEffect(p.kind, amt, adj);
+    },
+    { partiesById, fallbackName: isSupplier ? "Unknown supplier" : "Unknown customer" },
+  );
   // Supplier purchases are payable ledger entries. They create the supplier
   // balance when purchased; only a recorded Pay entry settles/cuts cash.
-  const supplierPurchases = safePurchases
+  const supplierPurchases = rangePurchases
     .filter((p) => isSupplier && p.supplier_id && visiblePartyIds.has(p.supplier_id));
+  // Purchase payable ledger grouped by supplier for dropdown sections.
+  // Amount per row is the same net (after returns) the flat list showed,
+  // so group totals preserve every entry and amount exactly.
+  const payableBySupplier = groupLedgerByParty(
+    supplierPurchases,
+    (p) => p.supplier_id,
+    (p) => p.supplier_name,
+    (p) => {
+      const refunded = refundByPurchase[p.id] ?? 0;
+      const net = fakeFinanceDisplay
+        ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
+        : Number(p.total ?? 0) - refunded;
+      return fakeFinanceDisplay ? fakeDisplayAmount(net) : net;
+    },
+    { partiesById, fallbackName: "Unknown supplier" },
+  ).map((group) => {
+    const party = visibleParties.find((x) => x.id === group.id);
+    return {
+      ...group,
+      // Rows are selected-date purchases; header is signed all-time still
+      // owed (same as headline/party balance). Hybrid period+all-time
+      // header matched neither (Jan header -700 vs owed 0 / movement -1,000).
+      total: party ? balanceForParty(party) : group.total,
+    };
+  });
+  for (const party of visibleParties) {
+    if (!isSupplier || payableBySupplier.some((g) => g.id === party.id)) continue;
+    if (balanceForParty(party) === 0 && !rangePayments.some((pay: any) => pay.party_id === party.id && (isSupplierPayment(pay) || isSupplierRefund(pay)))) continue;
+    payableBySupplier.push({ id: party.id, name: party.name, rows: [], total: balanceForParty(party) });
+  }
+  payableBySupplier.sort((a, b) => a.name.localeCompare(b.name));
 
   const refundBySale = useMemo(() => {
     const totals: Record<string, number> = {};
@@ -365,28 +479,44 @@ export default function Payments() {
 
   const billOptions = useMemo<BillOption[]>(() => {
     if (!active || editingPayment || fakeFinanceDisplay) return [];
+    // Due is net of every settled amount for the party — allocated and
+    // unallocated receipts/payments, adjustments, refunds and excess over
+    // a bill (old code subtracted only payments allocated to that bill, so
+    // a bill paid by an unallocated receipt still showed fully due).
     if (isSupplier) {
-      return safePurchases
+      const bills = safePurchases
         .filter((purchase) => purchase.supplier_id === active.id)
-        .map((purchase) => {
-          const paid = safePayments
-            .filter((payment) => payment.purchase_id === purchase.id && payment.kind === "pay")
-            .reduce((sum, payment) => sum + Number(payment.amount ?? 0), 0);
-          const due = Math.max(0, Number(purchase.total ?? 0) - Number(refundByPurchase[purchase.id] ?? 0) - paid);
-          return { id: purchase.id, ref: purchase.ref_no, due, kind: "purchase" as const };
-        })
+        .map((purchase) => ({
+          id: purchase.id, ref: purchase.ref_no, kind: "purchase" as const,
+          baseDue: Number(purchase.total ?? 0) - Number(refundByPurchase[purchase.id] ?? 0),
+          date: purchase.transaction_date ?? purchase.created_at,
+        }));
+      const dues = allocateBillDues(bills, safePayments
+        .filter((payment) => payment.party_id === active.id)
+        .map((payment) => ({
+          kind: payment.kind, amount: Number(payment.amount ?? 0),
+          adjustment: Number(payment.adjustment ?? 0), billId: payment.purchase_id ?? null,
+        })));
+      return bills
+        .map((bill) => ({ id: bill.id, ref: bill.ref, due: dues[bill.id] ?? 0, kind: bill.kind }))
         .filter((bill) => bill.due > 0.004)
         .sort((a, b) => a.ref.localeCompare(b.ref));
     }
-    return safeSales
+    const bills = safeSales
       .filter((sale) => sale.customer_id === active.id && !!sale.credit)
-      .map((sale) => {
-        const paid = safePayments
-          .filter((payment) => payment.sale_id === sale.id && payment.kind === "receive")
-          .reduce((sum, payment) => sum + Number(payment.amount ?? 0), 0);
-        const due = Math.max(0, Number(sale.amount_due ?? sale.total ?? 0) - Number(refundBySale[sale.id] ?? 0) - paid);
-        return { id: sale.id, ref: sale.invoice_no, due, kind: "sale" as const };
-      })
+      .map((sale) => ({
+        id: sale.id, ref: sale.invoice_no, kind: "sale" as const,
+        baseDue: Number(sale.amount_due ?? sale.total ?? 0) - Number(refundBySale[sale.id] ?? 0),
+        date: sale.transaction_date ?? sale.created_at,
+      }));
+    const dues = allocateBillDues(bills, safePayments
+      .filter((payment) => payment.party_id === active.id)
+      .map((payment) => ({
+        kind: payment.kind, amount: Number(payment.amount ?? 0),
+        adjustment: Number(payment.adjustment ?? 0), billId: payment.sale_id ?? null,
+      })));
+    return bills
+      .map((bill) => ({ id: bill.id, ref: bill.ref, due: dues[bill.id] ?? 0, kind: bill.kind }))
       .filter((bill) => bill.due > 0.004)
       .sort((a, b) => a.ref.localeCompare(b.ref));
   }, [active, editingPayment, isSupplier, fakeFinanceDisplay, safePurchases, safeSales, safePayments, refundByPurchase, refundBySale]);
@@ -401,6 +531,7 @@ export default function Payments() {
       setReceiptPhotos((prev) => { const next = { ...prev }; delete next[id]; return next; });
       await queryClient.invalidateQueries({ queryKey: qk.parties(isSupplier ? "supplier" : "customer") });
       await queryClient.invalidateQueries({ queryKey: qk.payments() });
+      await queryClient.invalidateQueries({ queryKey: ["report"] });
       void addAppNotification("Payment entry deleted", "A payment or receipt entry was removed.", "payment-deleted");
       toast("Entry deleted", "success");
     } catch (e: any) {
@@ -417,25 +548,71 @@ export default function Payments() {
         onBack={() => router.back()}
       />
       <ChipRow options={TABS as any} value={tab} onChange={setTab} testIDPrefix="payments-tab" />
+      <Pressable testID={isSupplier ? "payments-supplier-dropdown" : "payments-customer-dropdown"} style={styles.dropdownField} onPress={() => setPartyDropdownOpen(true)}>
+        <MaterialDesignIcons name={isSupplier ? "domain" : "account"} size={20} color={colors.brandPrimary} />
+        <Text style={styles.dropdownText}>
+          {selectedParty ? `${isSupplier ? "Supplier" : "Customer"}: ${selectedParty.name}` : isSupplier ? "Supplier: All suppliers" : "Customer: All customers"}
+        </Text>
+        <MaterialDesignIcons name="chevron-down" size={22} color={colors.muted} />
+      </Pressable>
+      <View style={{ marginHorizontal: 16, marginTop: 8 }}>
+        <DateRangeFilter testIDPrefix="payments-date" fromDate={fromDate} toDate={toDate}
+          onChange={(f, t) => { setFromDate(f); setToDate(t); }} />
+      </View>
+      <Modal visible={partyDropdownOpen} animationType="slide" onRequestClose={() => setPartyDropdownOpen(false)}>
+        <View style={styles.root}>
+          <ScreenHeader title={isSupplier ? "Select supplier" : "Select customer"} subtitle={isSupplier ? "Show payments of one supplier" : "Show payments of one customer"} topInset={insets.top} onBack={() => setPartyDropdownOpen(false)} />
+          <View style={styles.dropdownSearchWrap}>
+            <MaterialDesignIcons name="magnify" size={20} color={colors.muted} />
+            <TextInput testID="payments-party-dropdown-search" style={styles.dropdownText} placeholder={isSupplier ? "Search supplier" : "Search customer"} placeholderTextColor={colors.muted} value={partyDropdownSearch} onChangeText={setPartyDropdownSearch} autoCapitalize="none" autoCorrect={false} />
+          </View>
+          <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 8 }}>
+            <Pressable testID="payments-party-all" style={styles.row} onPress={() => { setSelectedPartyId(null); setPartyDropdownSearch(""); setPartyDropdownOpen(false); }}>
+              <Text style={styles.name}>{isSupplier ? "All suppliers" : "All customers"}</Text>
+              {!selectedPartyId && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+            </Pressable>
+            {dropdownParties.map((party) => (
+              <Pressable key={party.id} testID={`payments-party-option-${party.id}`} style={styles.row} onPress={() => { setSelectedPartyId(party.id); setPartyDropdownSearch(""); setPartyDropdownOpen(false); }}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.name}>{party.name}</Text>
+                  {!!party.phone && <Text style={styles.hint}>{party.phone}</Text>}
+                </View>
+                {selectedPartyId === party.id && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+              </Pressable>
+            ))}
+            {dropdownParties.length === 0 && <Text style={styles.hint}>No {isSupplier ? "supplier" : "customer"} matches your search.</Text>}
+          </ScrollView>
+        </View>
+      </Modal>
 
       {isLoading ? (
         <Loader />
       ) : (
         <FlatList
-          data={visibleParties}
+          data={[...visibleParties].sort((a, b) => Math.abs(balanceForParty(b)) - Math.abs(balanceForParty(a)))}
           keyExtractor={(p) => p.id}
           contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 10 }}
           ListHeaderComponent={
             <View style={styles.summaryCard}>
               <Text style={styles.summaryLabel}>
-                {isSupplier ? "Total payable (you owe)" : "Total receivable (owed to you)"}
+                {selectedParty ? `${selectedParty.name} balance — all time` : isSupplier ? "Total payable (you owe) — all suppliers, all time" : "Total receivable (owed to you) — all customers, all time"}
               </Text>
               <Text style={[styles.summaryValue, { color: isSupplier ? colors.error : colors.success }]}>
-                {money(fakeFinanceDisplay ? fakeDisplayAmount(totalOutstanding) : totalOutstanding)}
+                {money(totalOutstanding)}
               </Text>
+              {rangeActive && (
+                <Text style={{ color: colors.onSurfaceSecondary, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
+                  Selected dates {isSupplier ? "supplier net settled (payments + adjustment - refunds)" : "customer net settled (receipts + adjustment - refunds)"} total: {money(fakeFinanceDisplay ? fakeDisplayAmount(periodPaymentsTotal) : periodPaymentsTotal)}
+                </Text>
+              )}
+              {isSupplier && totalSupplierCredit > 0 && (
+                <Text style={{ color: colors.success, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
+                  Supplier credit (advance paid): {money(totalSupplierCredit)}
+                </Text>
+              )}
               {!isSupplier && totalCustomerCredit > 0 && (
                 <Text style={{ color: colors.error, fontSize: 13, fontWeight: "700", marginTop: 6 }}>
-                  Customer credit (store owes): {money(fakeFinanceDisplay ? fakeDisplayAmount(totalCustomerCredit) : totalCustomerCredit)}
+                  Customer credit (store owes): {money(totalCustomerCredit)}
                 </Text>
               )}
               {!isSupplier && admin && (
@@ -475,7 +652,7 @@ export default function Payments() {
                       : displayBalance < 0 ? (isSupplier ? "Supplier credit" : "You owe customer") : "Settled"}
                   </Text>
                   <Text style={[styles.balance, { color: owes ? (isSupplier ? colors.error : colors.success) : colors.muted }]}>
-                    {money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(displayBalance)) : Math.abs(displayBalance))}
+                    {money(Math.abs(displayBalance))}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -491,29 +668,49 @@ export default function Payments() {
           }}
           ListFooterComponent={
             <View style={{ marginTop: 20, gap: 8 }}>
-              {isSupplier && supplierPurchases.length > 0 && (
+              {isSupplier && payableBySupplier.length > 0 && (
                 <>
-                  <Text style={styles.sectionTitle}>Purchase payable ledger</Text>
-                  {supplierPurchases.map((p) => {
-                    const refunded = refundByPurchase[p.id] ?? 0;
-                    const net = fakeFinanceDisplay
-                      ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
-                      : Math.max(0, Number(p.total ?? 0) - refunded);
+                  <Text style={styles.sectionTitle}>Purchase payable ledger{rangeActive ? " — rows selected dates, header balance all time" : " — balance all time"}</Text>
+                  {payableBySupplier.map((group) => {
+                    const groupKey = `payable-${group.id}`;
+                    const expanded = expandedLedgerGroups.has(groupKey) || selectedPartyId === group.id;
                     return (
-                      <View key={`purchase-payable-${p.id}`} style={styles.ledgerRow}>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.ledgerName}>{p.supplier_name}</Text>
-                          <Text style={styles.ledgerMeta}>
-                            {p.ref_no} · {formatDate(p.created_at)}
-                            {refunded > 0 ? ` · returned ${money(fakeFinanceDisplay ? fakeDisplayAmount(refunded) : refunded)}` : " · Purchase added to supplier balance"}
-                          </Text>
-                        </View>
-                        <View style={{ alignItems: "flex-end" }}>
-                          <Text style={styles.ledgerAmt}>{money(fakeFinanceDisplay ? fakeDisplayAmount(net) : net)}</Text>
-                          {refunded > 0 && (
-                            <Text style={styles.ledgerStruck}>{money(fakeFinanceDisplay ? fakeDisplayAmount(p.total) : p.total)}</Text>
-                          )}
-                        </View>
+                      <View key={groupKey} style={{ gap: 6 }} testID={`payable-supplier-${group.name}`}>
+                        <Pressable
+                          style={styles.ledgerGroupHeader}
+                          testID={`payable-supplier-dropdown-${group.id}`}
+                          onPress={() => toggleLedgerGroup(groupKey)}
+                        >
+                          <View style={styles.ledgerGroupIcon}>
+                            <MaterialDesignIcons name="domain" size={16} color={colors.brandPrimary} />
+                          </View>
+                          <Text style={styles.ledgerGroupName} numberOfLines={1}>{group.name} ({group.rows.length})</Text>
+                          <Text style={[styles.ledgerAmt, group.total < 0 && { color: colors.success }]}>{group.total < 0 ? "-" : ""}{money(Math.abs(group.total))}</Text>
+                          <MaterialDesignIcons name={expanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                        </Pressable>
+                        {expanded && group.rows.map((p) => {
+                          const refunded = refundByPurchase[p.id] ?? 0;
+                          const net = fakeFinanceDisplay
+                            ? fakePurchaseNetTotal(p.items ?? [], {}, String(p.id), refunded)
+                            : Number(p.total ?? 0) - refunded;
+                          return (
+                            <View key={`purchase-payable-${p.id}`} style={styles.ledgerRow}>
+                              <View style={{ flex: 1 }}>
+                                <Text style={styles.ledgerName}>{group.name}</Text>
+                                <Text style={styles.ledgerMeta}>
+                                  {p.ref_no} · {formatDate(transactionDateIso(p.transaction_date, p.created_at) + "T12:00:00")}
+                                  {refunded > 0 ? ` · returned ${money(fakeFinanceDisplay ? fakeDisplayAmount(refunded) : refunded)}` : " · Purchase added to supplier balance"}
+                                </Text>
+                              </View>
+                              <View style={{ alignItems: "flex-end" }}>
+                                <Text style={styles.ledgerAmt}>{net < 0 ? "-" : ""}{money(fakeFinanceDisplay ? fakeDisplayAmount(Math.abs(net)) : Math.abs(net))}</Text>
+                                {refunded > 0 && (
+                                  <Text style={styles.ledgerStruck}>{money(fakeFinanceDisplay ? fakeDisplayAmount(p.total) : p.total)}</Text>
+                                )}
+                              </View>
+                            </View>
+                          );
+                        })}
                       </View>
                     );
                   })}
@@ -521,11 +718,25 @@ export default function Payments() {
               )}
               {paymentsByParty.length > 0 && (
               <>
-                <Text style={styles.sectionTitle}>Recent {isSupplier ? "payments" : "receipts"} by {isSupplier ? "supplier" : "customer"}</Text>
-                {paymentsByParty.map((group) => (
-                  <View key={`grp-${group.name}`} style={{ gap: 6 }} testID={`party-payments-${group.name}`}>
-                    <Text style={styles.partyGroupName}>{group.name}</Text>
-                    {group.rows.map((p) => {
+                <Text style={styles.sectionTitle}>{rangeActive ? "Selected dates" : "Recent"} {isSupplier ? "payments" : "receipts"} by {isSupplier ? "supplier" : "customer"}</Text>
+                {paymentsByParty.map((group) => {
+                  const groupKey = `payments-${group.id}`;
+                  const expanded = expandedLedgerGroups.has(groupKey) || selectedPartyId === group.id;
+                  return (
+                  <View key={groupKey} style={{ gap: 6 }} testID={`party-payments-${group.name}`}>
+                    <Pressable
+                      style={styles.ledgerGroupHeader}
+                      testID={`party-payments-dropdown-${group.id}`}
+                      onPress={() => toggleLedgerGroup(groupKey)}
+                    >
+                      <View style={styles.ledgerGroupIcon}>
+                        <MaterialDesignIcons name={isSupplier ? "domain" : "account"} size={16} color={colors.brandPrimary} />
+                      </View>
+                      <Text style={styles.ledgerGroupName} numberOfLines={1}>{group.name} ({group.rows.length})</Text>
+                      <Text style={[styles.ledgerAmt, group.total < 0 && { color: colors.error }]}>{group.total < 0 ? "-" : ""}{money(Math.abs(group.total))}</Text>
+                      <MaterialDesignIcons name={expanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                    </Pressable>
+                    {expanded && group.rows.map((p) => {
                       const refund = isRefundKind(p.kind);
                       return (
                         <View key={p.id} style={styles.ledgerRow} testID={`payment-${p.id}`}>
@@ -537,7 +748,7 @@ export default function Payments() {
                                 </Text>
                               </View>
                               <Text style={styles.ledgerMeta}>
-                                {formatDate(p.created_at)}
+                                {formatDate(transactionDateIso((p as any).transaction_date, p.created_at) + "T12:00:00")}
                                 {p.bill_ref ? " · Bill " + p.bill_ref : ""}
                                 {p.adjustment ? ` · adj ${money(fakeFinanceDisplay ? fakePaymentAmount(p.adjustment, String(p.id) + ":adjustment") : p.adjustment)}` : ""}
                                 {p.note ? ` · ${p.note}` : ""}
@@ -548,7 +759,7 @@ export default function Payments() {
                             {refund ? "-" : ""}{money(fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : p.amount)}
                           </Text>
                           {admin && <Pressable testID={`edit-payment-${p.id}`} hitSlop={8} style={styles.deleteBtn} onPress={()=>{
-                            setEditingPayment(p); setActive(null); setSelectedBill(null); setEntryKind(p.kind); setAmount(String(Math.abs(p.amount))); setAdjustment(String(p.adjustment || "")); setNote(p.note||""); setReceiptPhoto(receiptPhotos[p.id] ?? null);
+                            setEditingPayment(p); setActive(null); setSelectedBill(null); setEntryKind(p.kind); setPaymentDate((p as any).transaction_date || localDateIso(p.created_at) || todayIsoDate()); setAmount(String(Math.abs(p.amount))); setAdjustment(String(p.adjustment || "")); setNote(p.note||""); setReceiptPhoto(receiptPhotos[p.id] ?? null);
                           }}>
                             <MaterialDesignIcons name="pencil" size={20} color={colors.brandPrimary}/>
                           </Pressable>}
@@ -564,17 +775,18 @@ export default function Payments() {
                       );
                     })}
                   </View>
-                ))}
+                  );
+                })}
               </>
               )}
-              {!isSupplier && safeBalanceTransfers.length > 0 && (
+              {!isSupplier && rangeTransfers.length > 0 && (
                 <>
                   <Text style={styles.sectionTitle}>Customer balance transfer history</Text>
-                  {safeBalanceTransfers.map((transfer) => (
+                  {[...rangeTransfers].sort(compareNewestFirst).map((transfer) => (
                     <View key={transfer.id} style={styles.ledgerRow} testID={`customer-transfer-${transfer.id}`}>
                       <View style={{ flex: 1 }}>
                         <Text style={styles.ledgerName}>
-                          {transfer.from_party_name} → {transfer.to_party_name}
+                          {resolvePartyName({ id: (transfer as any).from_party_id, partiesById, snapshots: [transfer.from_party_name], fallback: "Unknown customer" })} → {resolvePartyName({ id: (transfer as any).to_party_id, partiesById, snapshots: [transfer.to_party_name], fallback: "Unknown customer" })}
                         </Text>
                         <Text style={styles.ledgerMeta}>
                           {transfer.balance_type === "customer_credit" ? "Customer credit moved" : "Outstanding balance moved"}
@@ -619,11 +831,11 @@ export default function Payments() {
             <ScrollView style={{ maxHeight: 430 }} contentContainerStyle={{ gap: 8 }}>
               {safePayments.filter((p) => {
                 if (!historyParty || p.party_id !== historyParty.id) return false;
-                const date = String(p.created_at ?? "").slice(0, 10);
+                const date = transactionDateIso((p as any).transaction_date, p.created_at);
                 if (historyFromDate && date < historyFromDate) return false;
                 if (historyToDate && date > historyToDate) return false;
                 return isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund";
-              }).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map((p) => {
+              }).sort(compareNewestFirst).map((p) => {
                 const refund = isRefundKind(p.kind);
                 return <View key={p.id} style={styles.ledgerRow} testID={`history-payment-${p.id}`}>
                   <View style={{ flex: 1 }}>
@@ -635,7 +847,7 @@ export default function Payments() {
                   <Text style={[styles.ledgerAmt, refund && { color: colors.error }]}>{refund ? "−" : ""}{money(fakeFinanceDisplay ? fakePaymentAmount(p.amount, String(p.id)) : p.amount)}</Text>
                 </View>;
               })}
-              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || String(p.created_at ?? "").slice(0, 10) >= historyFromDate) && (!historyToDate || String(p.created_at ?? "").slice(0, 10) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
+              {safePayments.filter((p) => p.party_id === historyParty?.id && (isSupplier ? p.kind === "pay" || p.kind === "supplier_refund" : p.kind === "receive" || p.kind === "customer_refund") && (!historyFromDate || transactionDateIso((p as any).transaction_date, p.created_at) >= historyFromDate) && (!historyToDate || transactionDateIso((p as any).transaction_date, p.created_at) <= historyToDate)).length === 0 && <Text style={styles.hint}>No transactions found for this date range.</Text>}
             </ScrollView>
             <Pressable style={styles.modalBtn} onPress={() => setHistoryParty(null)}><Text style={styles.modalBtnText}>Close history</Text></Pressable>
           </View>
@@ -714,7 +926,8 @@ export default function Payments() {
               placeholderTextColor={colors.muted}
             />
 
-            <Text style={styles.fieldLabel}>Bill adjustment (+ reduces balance; − increases balance) — optional</Text>
+            <TransactionDateField label="Payment date" value={paymentDate || todayIsoDate()} onChange={setPaymentDate} testID="payment-date-input" />
+            <Text style={styles.fieldLabel}>Bill adjustment (non-cash — does not cut Remaining Balance) — optional</Text>
             <TextInput
               testID="payment-adjustment-input"
               style={styles.modalInput}
@@ -997,6 +1210,12 @@ const useStyles = makeStyles((colors) => ({
   ledgerAmt: { fontSize: 15, fontWeight: "800", color: colors.brandPrimary },
   ledgerStruck: { fontSize: 11, color: colors.muted, textDecorationLine: "line-through", marginTop: 1 },
   partyGroupName: { fontSize: 13, fontWeight: "800", color: colors.onSurfaceSecondary, marginTop: 8 },
+  ledgerGroupHeader: { flexDirection: "row", alignItems: "center", gap: 8, backgroundColor: colors.surfaceSecondary, borderRadius: 12, borderWidth: 1, borderColor: colors.border, paddingHorizontal: 12, paddingVertical: 10 },
+  ledgerGroupIcon: { width: 30, height: 30, borderRadius: 8, backgroundColor: colors.brandTertiary, alignItems: "center", justifyContent: "center" },
+  ledgerGroupName: { flex: 1, fontSize: 14, fontWeight: "800", color: colors.onSurface },
+  dropdownField: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 10, paddingHorizontal: 14, height: 48, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
+  dropdownText: { flex: 1, fontSize: 15, color: colors.onSurface },
+  dropdownSearchWrap: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 12, paddingHorizontal: 14, height: 48, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
   kindLine: { flexDirection: "row", alignItems: "center", gap: 8, flexWrap: "wrap" },
   kindTag: { paddingHorizontal: 8, paddingVertical: 2, borderRadius: 6 },
   kindTagPay: { backgroundColor: colors.brandSecondary },

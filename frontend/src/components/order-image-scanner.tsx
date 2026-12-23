@@ -111,14 +111,14 @@ function parseOrderLine(line: string): ParsedOrderLine | null {
     const itemText = withoutSerial.slice(0, first.index ?? 0).trim();
     const quantity = Number(String(first[1]).replace(",", "."));
     if (itemText && Number.isFinite(quantity) && quantity > 0) {
-      return { itemText, quantity: Math.floor(quantity) || 1 };
+      return { itemText, quantity: Number(quantity) > 0 ? Number(quantity) : 1 };
     }
   }
 
   const itemText = cleanItemText(line);
   if (!itemText) return null;
   const quantity = extractQuantity(line);
-  return { itemText, quantity: Math.max(1, Math.floor(Number(quantity) || 1)) };
+  return { itemText, quantity: Number(quantity) > 0 ? Number(quantity) : 1 };
 }
 
 function normalize(value: string) {
@@ -552,7 +552,7 @@ export function OrderImageScannerModal({
       .filter((x) => x.selected && x.product && x.quantity > 0)
       .map((x) => ({
         product: x.product as Product,
-        quantity: Math.max(1, Math.floor(x.quantity)),
+        quantity: Number(x.quantity) > 0 ? Number(x.quantity) : 1,
       }));
     if (!confirmed.length) {
       Alert.alert("Nothing selected", "Select at least one recognized product.");
@@ -661,7 +661,7 @@ export function OrderImageScannerModal({
                                 const n = Number(text.replace(/[^0-9]/g, ""));
                                 updateItem(item.key, { quantity: Number.isFinite(n) ? n : 0 });
                               }}
-                              keyboardType="number-pad"
+                              keyboardType="decimal-pad"
                               style={[styles.qtyInput, over && { borderColor: colors.error }]}
                             />
                             <Text style={styles.maxText}>max {item.maxStock}</Text>
@@ -697,7 +697,7 @@ export function OrderImageScannerModal({
                                     key: `suggestion-${suggestion.product.id}-${Date.now()}`,
                                     product: suggestion.product,
                                     rawText: suggestion.line,
-                                    quantity: Math.max(1, Math.floor(suggestion.quantity)),
+                                    quantity: Number(suggestion.quantity) > 0 ? Number(suggestion.quantity) : 1,
                                     maxStock: suggestion.product.quantity,
                                     selected: true,
                                     confidence: suggestion.score,

@@ -6,7 +6,9 @@ export const DAILY_BACKUP_TASK = "surgical-store-daily-backup";
 
 TaskManager.defineTask(DAILY_BACKUP_TASK, async () => {
   try {
-    await runDailyAutoBackup();
+    // R4: background tasks run while the app is backgrounded, so pass
+    // fromBackground to skip the AppState === "active" early return.
+    await runDailyAutoBackup({ fromBackground: true });
     return BackgroundTask.BackgroundTaskResult.Success;
   } catch {
     return BackgroundTask.BackgroundTaskResult.Failed;

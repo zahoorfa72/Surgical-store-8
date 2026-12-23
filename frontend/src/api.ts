@@ -10,8 +10,9 @@ import NetInfo from "@react-native-community/netinfo";
 import { Platform } from "react-native";
 
 import { storage } from "@/src/utils/storage";
+import { activeUniqueRows, cappedDiscount, expenseBucket, partnerAllocationTotals, returnProfit, roundMoneyHalfUp, saleProfit, uniqueAdjustmentRows } from "@/src/utils/report-math";
 import { queryClient } from "@/src/query-client";
-import { addToTrash } from "@/src/trash";
+import { addToTrash, removeTrashEntry } from "@/src/trash";
 import { todayIsoDate } from "@/src/format";
 import { persistLiveQueryCacheSafely, scheduleAutomaticGoogleDriveBackup } from "@/src/auto-backup";
 
@@ -141,6 +142,65 @@ export async function getWriteQueueCount(): Promise<number> {
   return (await getWriteQueue()).length;
 }
 
+// Serialize every queue read-modify-write (write queue + sale/purchase
+// outbox). Without this, parallel bulk deletes overwrote each other's
+// queued ops (only the last writer survived) and a sale queued during a
+// flush was wiped by the flush's final setWriteQueue([]).
+let writeQueueChain: Promise<unknown> = Promise.resolve();
+export function withWriteQueueLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = writeQueueChain.then(fn, fn);
+  writeQueueChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+// Sale/purchase outbox (created in offline.tsx). Shared here so an
+// edit/delete of a still-pending sale/purchase can rewrite/cancel the
+// queued create instead of being queued as a PUT/DELETE against a
+// local- id that the write queue then dropped on sync.
+export const SALE_PURCHASE_OUTBOX_KEY = "ssm.outbox.v1";
+export type SalePurchaseOutboxItem = { local_id: string; kind: "sale" | "purchase"; body: any; created_at: string };
+export async function getSalePurchaseOutbox(): Promise<SalePurchaseOutboxItem[]> {
+  return (await storage.getItem<SalePurchaseOutboxItem[]>(SALE_PURCHASE_OUTBOX_KEY, [])) ?? [];
+}
+export async function setSalePurchaseOutbox(list: SalePurchaseOutboxItem[]): Promise<void> {
+  await storage.setItem(SALE_PURCHASE_OUTBOX_KEY, list as any);
+}
+export async function hasQueuedWriteFor(targetId: string): Promise<boolean> {
+  const queue = await getWriteQueue();
+  return queue.some((op) => idFromPath(op.path) === targetId && op.method !== "POST");
+}
+export async function hasPendingWrites(): Promise<boolean> {
+  const [queue, outbox] = await Promise.all([getWriteQueue(), getSalePurchaseOutbox()]);
+  return queue.length + outbox.length > 0;
+}
+
+// Local -> server id map, persisted so a product created offline still
+// resolves in a queued purchase/sale after an app restart between the
+// product sync and the transaction sync.
+const ID_MAP_KEY = "ssm.idmap.v1";
+export async function loadPersistedIdMap(): Promise<Record<string, string>> {
+  return (await storage.getItem<Record<string, string>>(ID_MAP_KEY, {})) ?? {};
+}
+export async function savePersistedIdMap(map: Record<string, string>): Promise<void> {
+  const entries = Object.entries(map);
+  const capped = entries.length > 1000 ? Object.fromEntries(entries.slice(entries.length - 1000)) : map;
+  await storage.setItem(ID_MAP_KEY, capped as any);
+}
+export function resolveIdRefs(value: any, idMap: Record<string, string>): any {
+  if (typeof value === "string") return idMap[value] ?? value;
+  if (Array.isArray(value)) return value.map((entry) => resolveIdRefs(entry, idMap));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, resolveIdRefs(v, idMap)]));
+  }
+  return value;
+}
+function bodyReferencesId(value: any, id: string): boolean {
+  if (typeof value === "string") return value === id;
+  if (Array.isArray(value)) return value.some((entry) => bodyReferencesId(entry, id));
+  if (value && typeof value === "object") return Object.values(value).some((entry) => bodyReferencesId(entry, id));
+  return false;
+}
+
 function now() {
   return new Date().toISOString();
 }
@@ -168,15 +228,17 @@ function ensureCostLayers(product: any): any[] {
     layers.push({ quantity: qty - total, unit_cost: Number(product?.purchase_price ?? 0), purchase_id: null });
     return layers;
   }
+  // Layers exceed stock: missing consumption was oldest FIFO, keep the
+  // newest tail (stock 5, layers 5@60+5@100 -> 5@100, not cheap 5@60).
   const result: any[] = [];
   let remaining = qty;
-  for (const layer of layers) {
+  for (const layer of [...layers].reverse()) {
     if (remaining <= 1e-9) break;
     const take = Math.min(Number(layer.quantity ?? 0), remaining);
     if (take > 1e-9) result.push({ ...layer, quantity: take });
     remaining -= take;
   }
-  return result;
+  return result.reverse();
 }
 
 function appendCostLayer(layers: any[], quantity: number, unitCost: number, purchaseId: string | null = null, batchNumber = "", expiryDate: string | null = null, nonExpiring = false): any[] {
@@ -328,15 +390,63 @@ function invalidateDerivedReports() {
   queryClient.invalidateQueries({ queryKey: ["day-close"] });
 }
 
-// Optimistically patch the cache so offline changes appear right away.
+// Snapshot/rollback for optimistic cache writes. applyOptimistic touches
+// several cache keys (history, products, party balances); a throw halfway
+// (e.g. a returned lot already used) used to leave the earlier keys
+// mutated with the op never queued, so a retry double-applied stock/money.
+// Cached values are treated immutably by the optimistic engine (every
+// write replaces rows/arrays), so keeping references is a valid snapshot.
+function snapshotQueryCache(): Map<string, { queryKey: readonly unknown[]; data: unknown }> {
+  const snapshot = new Map<string, { queryKey: readonly unknown[]; data: unknown }>();
+  for (const query of queryClient.getQueryCache().getAll()) {
+    snapshot.set(query.queryHash, { queryKey: query.queryKey, data: query.state.data });
+  }
+  return snapshot;
+}
+function restoreQueryCache(snapshot: Map<string, { queryKey: readonly unknown[]; data: unknown }>) {
+  for (const query of queryClient.getQueryCache().getAll()) {
+    if (!snapshot.has(query.queryHash)) {
+      queryClient.removeQueries({ queryKey: query.queryKey, exact: true });
+    }
+  }
+  for (const { queryKey, data } of snapshot.values()) {
+    if (queryClient.getQueryData(queryKey as any) !== data) {
+      queryClient.setQueryData(queryKey as any, data as any);
+    }
+  }
+}
+export async function withCacheRollback<T>(fn: () => Promise<T>): Promise<T> {
+  const snapshot = snapshotQueryCache();
+  try {
+    return await fn();
+  } catch (error) {
+    restoreQueryCache(snapshot);
+    throw error;
+  }
+}
 function applyOptimistic(method: string, path: string, body: any, tempId: string) {
+  const snapshot = snapshotQueryCache();
+  try {
+    applyOptimisticInner(method, path, body, tempId);
+  } catch (error) {
+    restoreQueryCache(snapshot);
+    throw error;
+  }
+}
+
+// Optimistically patch the cache so offline changes appear right away.
+function applyOptimisticInner(method: string, path: string, body: any, tempId: string) {
   const entity = entityOf(path);
   const id = idFromPath(path);
 
   if (entity === "products") {
     if (method === "POST") {
-      const rec = { id: tempId, ...body, quantity: 0, created_at: now(), updated_at: now(), pending: true };
-      queryClient.setQueryData<any[]>(["products"], (old) => [rec, ...(old ?? [])]);
+      // A normal create carries no quantity (starts at 0). A trash restore
+      // carries the deleted product's exact quantity and FIFO lots under
+      // its original id (body.id wins over tempId): keep them, or the
+      // restored product showed stock 0 and its history stayed orphaned.
+      const rec = { id: tempId, ...body, quantity: Number.isFinite(Number(body?.quantity)) ? Number(body.quantity) : 0, cost_layers: Array.isArray(body?.cost_layers) ? body.cost_layers : [], created_at: body?.created_at ?? now(), updated_at: now(), pending: true };
+      queryClient.setQueryData<any[]>(["products"], (old) => [rec, ...(old ?? []).filter((p) => p.id !== rec.id)]);
     } else if (method === "PUT" && id) {
       queryClient.setQueryData<any[]>(["products"], (old) => (old ?? []).map((p) => p.id === id ? { ...p, ...body, updated_at: now(), pending: true } : p));
     } else if (method === "DELETE" && id) {
@@ -372,13 +482,13 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
       to_party_id: destination.id,
       from_party_name: source.name,
       to_party_name: destination.name,
-      amount: Math.round(amount * 100) / 100,
-      balance_amount: Math.round(signedAmount * 100) / 100,
+      amount: roundMoneyHalfUp(amount),
+      balance_amount: roundMoneyHalfUp(signedAmount),
       balance_type: signedAmount > 0 ? "receivable" : "customer_credit",
       source_balance_before: sourceBefore,
-      source_balance_after: Math.round((sourceBefore - signedAmount) * 100) / 100,
+      source_balance_after: roundMoneyHalfUp((sourceBefore - signedAmount)),
       destination_balance_before: destinationBefore,
-      destination_balance_after: Math.round((destinationBefore + signedAmount) * 100) / 100,
+      destination_balance_after: roundMoneyHalfUp((destinationBefore + signedAmount)),
       note: String(body.note ?? ""),
       user_name: "",
       created_at: now(),
@@ -393,13 +503,22 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
     }
     queryClient.setQueryData<any[]>(["customer-balance-transfers"], (rows) => [record, ...(rows ?? [])]);
   } else if (entity === "expenses") {
+    if ((method === "POST" || method === "PUT") && Number(body.amount ?? 0) < 0) {
+      throw new Error("Expense amount cannot be negative.");
+    }
     const keys = [["expenses", "all"], ["expenses", "cogs"], ["expenses", "operating"], ["expenses", "personal"]];
     if (method === "POST") {
-      const rec = { id: tempId, title: body.title, category: body.category ?? "Other", bucket: body.bucket ?? "operating", amount: body.amount ?? 0, note: body.note ?? "", user_name: "", transaction_date: body.transaction_date || todayIsoDate(), created_at: now(), pending: true };
+      const rec = { id: tempId, client_id: body.client_id ?? null, title: body.title, category: body.category ?? "Other", bucket: body.bucket ?? "operating", amount: roundMoneyHalfUp(Number(body.amount ?? 0)), note: body.note ?? "", user_name: "", transaction_date: body.transaction_date || todayIsoDate(), created_at: now(), pending: true };
       queryClient.setQueryData<any[]>(["expenses", "all"], (old) => [rec, ...(old ?? [])]);
       queryClient.setQueryData<any[]>(["expenses", rec.bucket], (old) => [rec, ...(old ?? [])]);
     } else if (method === "PUT" && id) {
-      keys.forEach((k) => queryClient.setQueryData<any[]>(k, (old) => (old ?? []).map((e) => e.id === id ? { ...e, ...body, pending: true } : e)));
+      const editBody = { ...body, amount: body.amount != null ? roundMoneyHalfUp(Number(body.amount)) : body.amount };
+      const all = (queryClient.getQueryData<any[]>(["expenses", "all"]) ?? [])
+        .map((e) => e.id === id ? { ...e, ...editBody, pending: true } : e);
+      queryClient.setQueryData<any[]>(["expenses", "all"], all);
+      for (const bucket of ["cogs", "operating", "personal"]) {
+        queryClient.setQueryData<any[]>(["expenses", bucket], all.filter((e) => e.bucket === bucket));
+      }
     } else if (method === "DELETE" && id) {
       keys.forEach((k) => queryClient.setQueryData<any[]>(k, (old) => (old ?? []).filter((e) => e.id !== id)));
     }
@@ -433,6 +552,19 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
     } else if (method === "PUT" && id) {
       const rows = queryClient.getQueryData<any[]>(["partner-transactions"]) ?? [];
       const previous = rows.find((row) => row.id === id);
+      if (previous && (previous.kind === "profit_allocation" || body.kind === "profit_allocation")) {
+        // Allocated 1,000, paid 800: editing allocation to 500 strands 300.
+        const allocatedAfter = rows
+          .filter((row) => String(row.partner_id) === String(previous.partner_id) && row.kind === "profit_allocation" && row.id !== id)
+          .reduce((sum, row) => sum + Number(row.amount ?? 0), 0)
+          + (body.kind === "profit_allocation" ? Number(body.amount ?? 0) : 0);
+        const paidTotal = rows
+          .filter((row) => String(row.partner_id) === String(previous.partner_id) && row.kind === "profit_payment" && row.id !== id)
+          .reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
+        if (allocatedAfter + 0.005 < paidTotal) {
+          throw new Error("Allocation cannot be reduced below the amount already paid to this partner. Reverse the profit payment first.");
+        }
+      }
       if (previous) {
         const effect = (kind: string, amount: number) => kind === "cash_in" || kind === "profit_allocation" ? amount : -amount;
         const delta = effect(body.kind, Number(body.amount)) - effect(previous.kind, Number(previous.amount));
@@ -471,59 +603,108 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         }
       }
       const apply = (saleRow: any) => saleRow && saleRow.id === saleId
-        ? { ...saleRow, returned_items, returned_total: Math.round(returned_total * 100) / 100 }
+        ? { ...saleRow, returned_items, returned_total: roundMoneyHalfUp(returned_total) }
         : saleRow;
       queryClient.setQueryData<any>(["sale", saleId], apply);
       queryClient.setQueryData<any[]>(["sales"], (salesRows) => (salesRows ?? []).map((saleRow) => apply(saleRow)));
     };
 
+    // Original-position pricing: only returns created BEFORE the edited
+    // one consume earlier price lots (no-op edit of first return must not
+    // re-price it from later lots). Cap/completion count every return.
+    const returnOrder = (row: any) => `${String(row?.created_at ?? "")}|${String(row?.id ?? "")}`;
     const already: Record<string, number> = {};
+    const alreadyAll: Record<string, number> = {};
     for (const row of allReturns) {
       if (row.sale_id !== saleId || row.id === id || row.deleted) continue;
       for (const item of row.items ?? []) {
         const pid = String(item.product_id);
-        already[pid] = (already[pid] ?? 0) + Number(item.quantity ?? 0);
+        alreadyAll[pid] = (alreadyAll[pid] ?? 0) + Number(item.quantity ?? 0);
+        if (!old || returnOrder(row) < returnOrder(old)) {
+          already[pid] = (already[pid] ?? 0) + Number(item.quantity ?? 0);
+        }
       }
     }
 
     const usedInThisReturn: Record<string, number> = {};
-    const items = (body.items ?? []).filter((it: any) => Number(it.quantity ?? 0) > 0).map((it: any) => {
-      const saleItem = sale?.items?.find((x: any) => x.product_id === it.product_id);
+    // Duplicate sale lines at different prices are price lots consumed in
+    // bill order: 5 @ 100 + 5 @ 200, 4 already back, returning 3 more is
+    // 1x100 + 2x200 = 500 gross. Refund is then net of the bill discount:
+    // Rs1,000 bill - Rs100 discount = 900 paid, full return refunds 900.
+    const grossItems = (body.items ?? []).filter((it: any) => Number(it.quantity ?? 0) > 0).flatMap((it: any) => {
+      const saleLines = (sale?.items ?? []).filter((x: any) => x.product_id === it.product_id);
+      if (!saleLines.length) throw new Error("This product is not part of the selected sale.");
       const qty = Number(it.quantity ?? 0);
       const pid = String(it.product_id);
-      const originalLayers = Array.isArray(saleItem?.cost_layers_used) && saleItem.cost_layers_used.length
-        ? saleItem.cost_layers_used
-        : [{
-            quantity: Number(saleItem?.quantity ?? qty),
-            unit_cost: Number(saleItem?.purchase_price ?? it.purchase_price ?? 0),
-            purchase_id: null,
-          }];
-      if (!saleItem) throw new Error("This product is not part of the selected sale.");
+      const soldQty = saleLines.reduce((sum: number, x: any) => sum + Number(x.quantity ?? 0), 0);
       const skip = (already[pid] ?? 0) + (usedInThisReturn[pid] ?? 0);
-      const returnable = Math.max(0, Number(saleItem.quantity ?? 0) - skip);
+      const returnable = Math.max(0, soldQty - (alreadyAll[pid] ?? 0) - (usedInThisReturn[pid] ?? 0));
       if (qty > returnable + 1e-9) throw new Error(`Only ${returnable} unit(s) remain available to return.`);
-      const costLayersUsed = sliceCostLayers(originalLayers, skip, qty);
-      const coveredQty = costLayersUsed.reduce((sum: number, layer: any) => sum + Number(layer.quantity ?? 0), 0);
-      if (Math.abs(coveredQty - qty) > 1e-6) throw new Error("The sale's original cost lots cannot cover this return. No stock was changed.");
+      const originalLayers = saleLines.flatMap((x: any) => Array.isArray(x.cost_layers_used) && x.cost_layers_used.length
+        ? x.cost_layers_used
+        : [{ quantity: Number(x.quantity ?? 0), unit_cost: Number(x.purchase_price ?? 0), purchase_id: null }]);
+      const segments: any[] = [];
+      let skipRemaining = skip;
+      let remainingQty = qty;
+      let segmentOffset = skip;
+      for (const line of saleLines) {
+        if (remainingQty <= 1e-9) break;
+        const lineQty = Number(line.quantity ?? 0);
+        const skipped = Math.min(lineQty, skipRemaining);
+        skipRemaining -= skipped;
+        const take = Math.min(lineQty - skipped, remainingQty);
+        if (take <= 1e-9) continue;
+        const unitPrice = Number(line.unit_price ?? it.unit_price ?? 0);
+        const costLayersUsed = sliceCostLayers(originalLayers, segmentOffset, take);
+        segmentOffset += take;
+        const coveredQty = costLayersUsed.reduce((sum: number, layer: any) => sum + Number(layer.quantity ?? 0), 0);
+        if (Math.abs(coveredQty - take) > 1e-6) throw new Error("The sale's original cost lots cannot cover this return. No stock was changed.");
+        const lineCogs = Math.round(costLayersUsed.reduce(
+          (sum: number, layer: any) => sum + Number(layer.quantity ?? 0) * Number(layer.unit_cost ?? 0), 0,
+        ) * 100) / 100;
+        segments.push({
+          ...it,
+          name: line.name ?? it.name ?? "Item",
+          quantity: take,
+          unit_price: unitPrice,
+          purchase_price: take > 0 ? lineCogs / take : 0,
+          cost_layers_used: costLayersUsed,
+          line_cogs: lineCogs,
+          gross_line_total: roundMoneyHalfUp(take * unitPrice),
+        });
+        remainingQty -= take;
+      }
       usedInThisReturn[pid] = (usedInThisReturn[pid] ?? 0) + qty;
-      const lineCogs = Math.round(costLayersUsed.reduce(
-        (sum: number, layer: any) => sum + Number(layer.quantity ?? 0) * Number(layer.unit_cost ?? 0), 0,
-      ) * 100) / 100;
-      const unitPrice = Number(saleItem?.unit_price ?? it.unit_price ?? 0);
-      return {
-        ...it,
-        name: saleItem?.name ?? it.name ?? "Item",
-        quantity: qty,
-        unit_price: unitPrice,
-        purchase_price: qty > 0 ? lineCogs / qty : 0,
-        cost_layers_used: costLayersUsed,
-        line_cogs: lineCogs,
-        line_total: Math.round(qty * unitPrice * 100) / 100,
-      };
+      return segments;
     });
-    const refund_total = Math.round(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0) * 100) / 100;
+    const gross_total = Math.round(grossItems.reduce((sum: number, it: any) => sum + Number(it.gross_line_total ?? 0), 0) * 100) / 100;
+    const billSubtotal = Number(sale?.subtotal ?? 0) || (sale?.items ?? []).reduce(
+      (sum: number, x: any) => sum + Number(x.quantity ?? 0) * Number(x.unit_price ?? 0), 0);
+    const billTotal = Number(sale?.total ?? 0);
+    const netRefundRatio = billSubtotal > 0 ? Math.min(1, billTotal / billSubtotal) : 0;
+    const priorRefundTotal = allReturns
+      .filter((row: any) => String(row.sale_id) === saleId && row.id !== id && !row.deleted)
+      .reduce((sum: number, row: any) => sum + Number(row.refund_total ?? 0), 0);
+    const soldByProduct: Record<string, number> = {};
+    for (const line of sale?.items ?? []) {
+      const pid = String(line.product_id);
+      soldByProduct[pid] = (soldByProduct[pid] ?? 0) + Number(line.quantity ?? 0);
+    }
+    const completesBill = !!sale && Object.entries(soldByProduct).every(
+      ([pid, sold]) => Math.abs((alreadyAll[pid] ?? 0) + (usedInThisReturn[pid] ?? 0) - sold) <= 1e-9);
+    const refund_total = completesBill
+      ? roundMoneyHalfUp(Math.max(0, billTotal - priorRefundTotal))
+      : Math.round(Math.min(Math.max(0, billTotal - priorRefundTotal), gross_total * netRefundRatio) * 100) / 100;
+    let allocatedNet = 0;
+    const items = grossItems.map((item: any, index: number) => {
+      const line_total = index === grossItems.length - 1
+        ? roundMoneyHalfUp((refund_total - allocatedNet))
+        : Math.round((gross_total > 0 ? refund_total * Number(item.gross_line_total ?? 0) / gross_total : 0) * 100) / 100;
+      allocatedNet += line_total;
+      return { ...item, line_total };
+    });
     const refund_cogs = Math.round(items.reduce((sum: number, it: any) => sum + Number(it.line_cogs ?? 0), 0) * 100) / 100;
-    const refund_profit = Math.round((refund_total - refund_cogs) * 100) / 100;
+    const refund_profit = roundMoneyHalfUp((refund_total - refund_cogs));
 
     if (method === "PUT" && id) {
       // Reverse the old return's exact stock lots, then add the replacement
@@ -575,7 +756,7 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
       };
       queryClient.setQueryData<any[]>(["returns"], (rows) => (rows ?? []).map((row) => row.id === id ? next : row));
       syncSaleReturnSummary();
-      if (next.credit && next.customer_id) {
+      if (next.customer_id) { // backend ledger: every customer return reduces the balance
         const delta = refund_total - Number(old?.refund_total ?? 0);
         queryClient.setQueryData<any[]>(["parties", "customer"], (rows) => (rows ?? []).map((party) =>
           party.id === next.customer_id ? { ...party, balance: Number(party.balance ?? 0) - delta } : party
@@ -614,7 +795,7 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         }
         return { ...product, quantity: Number(product.quantity ?? 0) + qty, cost_layers: layers, updated_at: now(), pending: true };
       }));
-      if (sale?.customer_id && sale?.credit) {
+      if (sale?.customer_id) { // cash-sale return restores/creates customer credit, as on the server
         queryClient.setQueryData<any[]>(["parties", "customer"], (rows) => (rows ?? []).map((party) =>
           party.id === sale.customer_id ? { ...party, balance: Number(party.balance ?? 0) - refund_total } : party
         ));
@@ -640,7 +821,7 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           rowQty[String(product.id)] = qty;
           return { ...product, quantity: Number(product.quantity ?? 0) - qty, cost_layers: layers, updated_at: now(), pending: true };
         }));
-        if (row.customer_id && row.credit) {
+        if (row.customer_id) {
           queryClient.setQueryData<any[]>(["parties", "customer"], (rows) => (rows ?? []).map((party) =>
             party.id === row.customer_id ? { ...party, balance: Number(party.balance ?? 0) + Number(row.refund_total ?? 0) } : party
           ));
@@ -655,34 +836,7 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
       ? (queryClient.getQueryData<any>(["purchase", purchaseId]) ??
          (queryClient.getQueryData<any[]>(["purchases"]) ?? []).find((row) => row.id === purchaseId))
       : null;
-    const purchaseItemFor = (pid: string) => {
-      const matches = (purchase?.items ?? []).filter((item: any) => String(item.product_id) === pid);
-      return matches.length ? matches[matches.length - 1] : undefined;
-    };
-    const makeItems = (input: any[]) => (input ?? [])
-      .filter((item: any) => Number(item.quantity ?? 0) > 0)
-      .map((inputItem: any) => {
-        const pid = String(inputItem.product_id);
-        const purchaseItem = purchaseItemFor(pid);
-        const qty = Number(inputItem.quantity ?? 0);
-        const unitCost = Math.max(0, Number(purchaseItem?.unit_cost ?? inputItem.unit_cost ?? 0));
-        const costLayersUsed = [{
-          quantity: qty,
-          unit_cost: unitCost,
-          purchase_id: purchaseId || null,
-        }];
-        return {
-          ...inputItem,
-          name: purchaseItem?.name ?? inputItem.name ?? "Item",
-          quantity: qty,
-          unit_cost: unitCost,
-          purchase_id: purchaseId || null,
-          cost_layers_used: costLayersUsed,
-          line_total: Math.round(qty * unitCost * 100) / 100,
-        };
-      });
-    const validatePurchaseReturnQuantities = (inputItems: any[]) => {
-      if (!purchase) throw new Error("The original purchase is not available offline.");
+    const alreadyReturnedByProduct = () => {
       const alreadyReturned: Record<string, number> = {};
       for (const row of existingRows) {
         if (String(row.purchase_id) !== purchaseId || row.id === id || row.deleted) continue;
@@ -691,6 +845,73 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           alreadyReturned[pid] = (alreadyReturned[pid] ?? 0) + Number(item.quantity ?? 0);
         }
       }
+      return alreadyReturned;
+    };
+    // Duplicate purchase lines at different costs are price lots in bill
+    // order: 5 @ 80 + 5 @ 120, first lot already returned, returning 2
+    // more credits 2x120 = 240 (last-line-only also broke partial lots).
+    const makeItems = (input: any[]) => {
+      // Original-position lots, like returns: later purchase returns must
+      // not re-price an edit of an earlier one. Validation still caps
+      // against every other return (alreadyReturnedByProduct).
+      const orderOf = (row: any) => `${String(row?.created_at ?? "")}|${String(row?.id ?? "")}`;
+      const running: Record<string, number> = {};
+      for (const row of existingRows) {
+        if (String(row.purchase_id) !== purchaseId || row.id === id || row.deleted) continue;
+        if (old && orderOf(row) >= orderOf(old)) continue;
+        for (const item of row.items ?? []) {
+          const pid = String(item.product_id);
+          running[pid] = (running[pid] ?? 0) + Number(item.quantity ?? 0);
+        }
+      }
+      return (input ?? [])
+        .filter((item: any) => Number(item.quantity ?? 0) > 0)
+        .flatMap((inputItem: any) => {
+          const pid = String(inputItem.product_id);
+          const lines = (purchase?.items ?? []).filter((item: any) => String(item.product_id) === pid);
+          const qty = Number(inputItem.quantity ?? 0);
+          const segments: any[] = [];
+          let skipRemaining = running[pid] ?? 0;
+          let remainingQty = qty;
+          for (const line of lines) {
+            if (remainingQty <= 1e-9) break;
+            const lineQty = Number(line.quantity ?? 0);
+            const skipped = Math.min(lineQty, skipRemaining);
+            skipRemaining -= skipped;
+            const take = Math.min(lineQty - skipped, remainingQty);
+            if (take <= 1e-9) continue;
+            const unitCost = Math.max(0, Number(line.unit_cost ?? inputItem.unit_cost ?? 0));
+            segments.push({
+              ...inputItem,
+              name: line.name ?? inputItem.name ?? "Item",
+              quantity: take,
+              unit_cost: unitCost,
+              purchase_id: purchaseId || null,
+              batch_number: line.batch_number ?? "",
+              expiry_date: line.expiry_date ?? null,
+              non_expiring: !!line.non_expiring,
+              cost_layers_used: [{
+                quantity: take,
+                unit_cost: unitCost,
+                purchase_id: purchaseId || null,
+                batch_number: line.batch_number ?? "",
+                expiry_date: line.expiry_date ?? null,
+                non_expiring: !!line.non_expiring,
+              }],
+              line_total: roundMoneyHalfUp(take * unitCost),
+            });
+            remainingQty -= take;
+          }
+          if (remainingQty > 1e-9) {
+            throw new Error("Only the remaining quantity from this purchase can be returned.");
+          }
+          running[pid] = (running[pid] ?? 0) + qty;
+          return segments;
+        });
+    };
+    const validatePurchaseReturnQuantities = (inputItems: any[]) => {
+      if (!purchase) throw new Error("The original purchase is not available offline.");
+      const alreadyReturned = alreadyReturnedByProduct();
       const purchased: Record<string, number> = {};
       for (const item of purchase.items ?? []) {
         const pid = String(item.product_id);
@@ -895,7 +1116,29 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
   } else if (entity === "budget") {
     if (method === "PUT") {
       const old = queryClient.getQueryData<any>(["budget"]) ?? {};
-      queryClient.setQueryData(["budget"], { ...old, monthly_amount: Number(body.monthly_amount ?? old.monthly_amount ?? 0), opening_amount: Number(old.opening_amount ?? 0), opening_transactions: old.opening_transactions ?? [], pending: true });
+      const transactions = [...(old.opening_transactions ?? [])];
+      if (body.opening_amount != null) {
+        // Mirror the server: an opening-budget edit is a dated ledger
+        // delta, and reports sum the ledger. Updating opening_amount
+        // alone left Remaining Balance unchanged offline until sync
+        // (Rs1,000 -> Rs1,500 must add +Rs500 today immediately).
+        const target = Math.max(0, Number(body.opening_amount) || 0);
+        const current = transactions.reduce((sum: number, row: any) => sum + Number(row.amount ?? 0), 0);
+        const delta = roundMoneyHalfUp((target - current));
+        if (Math.abs(delta) >= 0.005) {
+          const nowDate = new Date();
+          const today = nowDate.getFullYear() + "-" + String(nowDate.getMonth() + 1).padStart(2, "0") + "-" + String(nowDate.getDate()).padStart(2, "0");
+          transactions.unshift({
+            id: "local-opening-budget-" + Date.now(),
+            amount: delta,
+            date: today,
+            note: "Opening budget adjustment",
+            created_at: nowDate.toISOString(),
+            pending: true,
+          });
+        }
+      }
+      queryClient.setQueryData(["budget"], { ...old, monthly_amount: Number(body.monthly_amount ?? old.monthly_amount ?? 0), opening_amount: body.opening_amount != null ? Math.max(0, Number(body.opening_amount) || 0) : Number(old.opening_amount ?? 0), opening_transactions: transactions, pending: true });
     }
   } else if (entity === "sales") {
     if (method === "POST") {
@@ -917,21 +1160,37 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           ...it,
           name: product?.name ?? "Item",
           purchase_price: qty > 0 ? consumed.totalCost / qty : 0,
-          line_cogs: Math.round(consumed.totalCost * 100) / 100,
+          line_cogs: roundMoneyHalfUp(consumed.totalCost),
           cost_layers_used: consumed.usedLayers,
           _line_cogs_exact: consumed.totalCost,
-          line_total: Math.round(qty * unitPrice * 100) / 100,
+          line_total: roundMoneyHalfUp(qty * unitPrice),
         };
       });
-      const subtotal = Math.round(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0) * 100) / 100;
-      const discount = Math.max(0, Number(body.discount ?? 0));
-      const total = Math.round(Math.max(0, subtotal - discount) * 100) / 100;
-      const cogs = Math.round(exactCogs * 100) / 100;
+      const subtotal = roundMoneyHalfUp(items.reduce((sum: number, it: any) => sum + Number(it.line_total ?? 0), 0));
+      const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
+      const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
+      const cogs = roundMoneyHalfUp(exactCogs);
       const customer = body.customer_id ? (queryClient.getQueryData<any[]>(["parties", "customer"]) ?? []).find((p: any) => p.id === body.customer_id) : null;
-      const rec = { id: tempId, invoice_no: `OFFLINE-INV-${tempId.split("-").pop()}`, items,
-        customer_id: body.customer_id ?? null, customer_name: customer?.name ?? "Walk-in",
-        subtotal, discount, total, cogs, profit: Math.round((total - cogs) * 100) / 100, note: body.note ?? "",
-        credit: !!(body.credit && body.customer_id), cashier_name: "", transaction_date: body.transaction_date || todayIsoDate(), created_at: now(), pending: true };
+      // Customer credit: a cash sale that applies stored credit consumes
+      // it (balance -1000, sale 600 -> -400, matching the backend ledger
+      // which adds credit_applied). Leaving the balance untouched made
+      // the same credit reusable on the next sale. A trash-restored sale
+      // already carries its exact credit_applied; keep it.
+      const creditSnapshot = Number(body.previous_balance ?? customer?.balance ?? 0) || 0;
+      const creditApplied = Number.isFinite(Number(body.credit_applied))
+        ? Math.max(0, Number(body.credit_applied))
+        : (body.apply_customer_credit && creditSnapshot < 0
+            ? Math.round(Math.min(total, Math.abs(creditSnapshot)) * 100) / 100 : 0);
+      const previousBalance = Number.isFinite(Number(body.previous_balance)) && body.previous_balance !== undefined
+        ? Number(body.previous_balance)
+        : ((body.include_previous_balance && creditSnapshot > 0) || (body.apply_customer_credit && creditSnapshot < 0) ? creditSnapshot : 0);
+      const amountDue = Math.max(0, roundMoneyHalfUp((total - creditApplied)));
+      const rec = { id: tempId, invoice_no: body.invoice_no ?? `OFFLINE-INV-${tempId.split("-").pop()}`, items,
+        customer_id: body.customer_id ?? null, customer_name: customer?.name ?? body.customer_name ?? "Walk-in",
+        subtotal, discount, total, cogs, profit: roundMoneyHalfUp((total - cogs)), note: body.note ?? "",
+        credit_applied: creditApplied, amount_due: amountDue, previous_balance: previousBalance,
+        combined_due: previousBalance ? Math.max(0, roundMoneyHalfUp((total + previousBalance))) : amountDue,
+        credit: !!(body.credit && body.customer_id), cashier_name: body.cashier_name ?? "", transaction_date: body.transaction_date || todayIsoDate(), created_at: body.created_at ?? now(), pending: true };
       queryClient.setQueryData<any[]>(["sales"], (old) => [rec, ...(old ?? [])]);
       queryClient.setQueryData<any>(["sale", tempId], rec);
       queryClient.setQueryData<any[]>(["products"], (old) => (old ?? []).map((p: any) => {
@@ -945,14 +1204,26 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           pending: true,
         };
       }));
-      if (rec.credit && rec.customer_id) {
-        queryClient.setQueryData<any[]>(["parties", "customer"], (old) => (old ?? []).map((p: any) =>
-          p.id === rec.customer_id ? { ...p, balance: Number(p.balance ?? 0) + total } : p));
+      if (rec.customer_id) {
+        // Credit sale adds the gross total (consuming any credit inside
+        // it); cash sale adds only the credit it applied.
+        const balanceDelta = rec.credit ? total : creditApplied;
+        if (balanceDelta) {
+          for (const key of [["parties", "customer"], ["parties", "all"]] as const) {
+            queryClient.setQueryData<any[]>(key, (old) => (old ?? []).map((p: any) =>
+              p.id === rec.customer_id ? { ...p, balance: Number(p.balance ?? 0) + balanceDelta } : p));
+          }
+        }
       }
     } else if (method === "PUT" && id) {
       const oldSale = (queryClient.getQueryData<any[]>(["sales"]) ?? []).find((x) => x.id === id);
       const products = queryClient.getQueryData<any[]>(["products"]) ?? [];
       if (oldSale) {
+        const linkedPayments = (queryClient.getQueryData<any[]>(["payments", "all"]) ?? [])
+          .filter((row: any) => String(row.sale_id ?? "") === String(id) && !row.deleted);
+        if (linkedPayments.length && (String(body.customer_id ?? "") !== String(oldSale.customer_id ?? "") || !(body.credit && body.customer_id))) {
+          throw new Error("Cannot change the customer on a sale with linked payments or make it a cash sale. Delete/reverse those payments first.");
+        }
         const oldItems = oldSale.items ?? [];
         const requestedItems = body.items ?? [];
         const quantityMap = (items: any[]) => items.reduce((map: Record<string, number>, item: any) => {
@@ -1000,9 +1271,9 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
               ...it,
               name: product?.name ?? "Item",
               purchase_price: unitCost,
-              line_cogs: Math.round(qty * unitCost * 100) / 100,
+              line_cogs: roundMoneyHalfUp(qty * unitCost),
               cost_layers_used: costLayersUsed,
-              line_total: Math.round(qty * price * 100) / 100,
+              line_total: roundMoneyHalfUp(qty * price),
             };
           });
         } else {
@@ -1038,9 +1309,9 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
                 ...newItem,
                 name: product?.name ?? "Item",
                 purchase_price: qty > 0 ? consumed.totalCost / qty : 0,
-                line_cogs: Math.round(consumed.totalCost * 100) / 100,
+                line_cogs: roundMoneyHalfUp(consumed.totalCost),
                 cost_layers_used: consumed.usedLayers,
-                line_total: Math.round(qty * price * 100) / 100,
+                line_total: roundMoneyHalfUp(qty * price),
               });
             }
             return {
@@ -1054,14 +1325,33 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           queryClient.setQueryData<any[]>(["products"], updatedProducts);
         }
         const subtotal = newItems.reduce((a:number,x:any)=>a+Number(x.line_total||0),0);
-        const discount = Math.max(0,Number(body.discount??0));
-        const total = Math.max(0,subtotal-discount);
+        const discount = cappedDiscount(subtotal, Number(body.discount ?? 0));
+        const total = roundMoneyHalfUp(Math.max(0, subtotal - discount));
         const credit = !!(body.credit && body.customer_id);
         const oldCredit = !!oldSale.credit;
         const oldCustomer = oldSale.customer_id;
         const newCustomer = body.customer_id;
-        if (oldCredit && oldCustomer) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===oldCustomer?{...p,balance:Number(p.balance??0)-Number(oldSale.total??0)}:p));
-        if (credit && newCustomer) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===newCustomer?{...p,balance:Number(p.balance??0)+total}:p));
+        // Previous balance already included on this sale is a snapshot
+        // (700 bill + 300 previous = 1000). Editing items to 800 must give
+        // combined 1100, not leave the old combined_due at 1000.
+        const partiesBeforeEdit = (queryClient.getQueryData<any[]>(["parties", "customer"]) ?? []);
+        const newCustomerRow = newCustomer ? partiesBeforeEdit.find((p: any) => p.id === newCustomer) : null;
+        const balanceBeforeEdit = newCustomer
+          ? Number(newCustomerRow?.balance ?? 0) - (oldCustomer === newCustomer ? (oldCredit ? Number(oldSale.total ?? 0) : Number(oldSale.credit_applied ?? 0)) : 0)
+          : 0;
+        const savedPreviousBalance = oldCustomer === newCustomer ? Math.max(0, Number(oldSale.previous_balance ?? 0)) : 0;
+        const previousBalance = body.include_previous_balance
+          ? (savedPreviousBalance > 0 ? savedPreviousBalance : Math.max(0, Number(body.previous_balance ?? balanceBeforeEdit) || 0))
+          : (body.apply_customer_credit && balanceBeforeEdit < 0 ? balanceBeforeEdit : 0);
+        const creditApplied = body.apply_customer_credit
+          ? Math.round(Math.min(total, Math.max(0, -balanceBeforeEdit)) * 100) / 100
+          : 0;
+        const amountDue = Math.max(0, roundMoneyHalfUp((total - creditApplied)));
+        const combinedDue = previousBalance ? Math.max(0, roundMoneyHalfUp((total + previousBalance))) : amountDue;
+        const oldEffect = oldCredit ? Number(oldSale.total ?? 0) : Number(oldSale.credit_applied ?? 0);
+        const newEffect = credit ? total : creditApplied;
+        if (oldCustomer && oldEffect) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===oldCustomer?{...p,balance:Number(p.balance??0)-oldEffect}:p));
+        if (newCustomer && newEffect) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===newCustomer?{...p,balance:Number(p.balance??0)+newEffect}:p));
         // Keep the selected customer's name in the optimistic/offline sale too.
         // Otherwise the UI can continue showing the previous customer until a server refresh.
         const selectedCustomer = newCustomer
@@ -1076,8 +1366,12 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           subtotal,
           discount,
           total,
-          cogs: Math.round(newCogsExact * 100) / 100,
-          profit: Math.round((total - Math.round(newCogsExact * 100) / 100) * 100) / 100,
+          credit_applied: creditApplied,
+          amount_due: amountDue,
+          previous_balance: previousBalance,
+          combined_due: combinedDue,
+          cogs: roundMoneyHalfUp(newCogsExact),
+          profit: roundMoneyHalfUp(total - roundMoneyHalfUp(newCogsExact)),
           credit,
           pending: true,
         };
@@ -1085,6 +1379,11 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         queryClient.setQueryData<any>(["sale",id],updated);
       }
     } else if (method === "DELETE" && id) {
+      const linkedPayments = (queryClient.getQueryData<any[]>(["payments", "all"]) ?? [])
+        .filter((row: any) => String(row.sale_id ?? "") === String(id) && !row.deleted);
+      if (linkedPayments.length) {
+        throw new Error(`Cannot delete this sale: ${linkedPayments.length} payment(s) are linked to it. Delete/reverse those payments first, otherwise the customer keeps a phantom credit.`);
+      }
       const sale = (queryClient.getQueryData<any[]>(["sales"]) ?? []).find((s) => s.id === id);
       // Cascade: a sale's returns/refunds are removed together with the sale.
       const linkedReturns = (queryClient.getQueryData<any[]>(["returns"]) ?? []).filter((r: any) => r.sale_id === id);
@@ -1094,9 +1393,6 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         refundSum += Number(r.refund_total ?? 0);
         for (const it of (r.items ?? [])) returnedQty[it.product_id] = (returnedQty[it.product_id] ?? 0) + Number(it.quantity ?? 0);
       }
-      queryClient.setQueryData<any[]>(["returns"], (old) => (old ?? []).filter((r: any) => r.sale_id !== id));
-      queryClient.setQueryData<any[]>(["sales"], (old) => (old ?? []).filter((s) => s.id !== id));
-      queryClient.removeQueries({ queryKey: ["sale", id] });
       if (sale) {
         // Restore only the net units still out and their exact original FIFO lots.
         // Returned units were already put back into stock, so do not add those lots twice.
@@ -1123,7 +1419,14 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
             const returnedLots = Array.isArray(returnedItem.cost_layers_used) && returnedItem.cost_layers_used.length
               ? returnedItem.cost_layers_used
               : [{ quantity: Number(returnedItem.quantity ?? 0), unit_cost: Number(returnedItem.purchase_price ?? 0), purchase_id: null }];
-            originalLots = removeCostLayerComposition(originalLots, returnedLots);
+            try {
+              originalLots = removeCostLayerComposition(originalLots, returnedLots);
+            } catch {
+              // Lot identity drifted (legacy data): slice the returned
+              // quantity off the original lots instead. Restored quantity
+              // must stay exact even if lot identity is lost.
+              originalLots = sliceCostLayers(originalLots, Number(returnedItem.quantity ?? 0), Number.MAX_SAFE_INTEGER);
+            }
           }
           const remainingLots = originalLots.length
             ? originalLots
@@ -1148,14 +1451,19 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           };
         }));
         if (sale.customer_id) {
-          let delta = 0;
-          if (sale.credit) {
-            delta -= Number(sale.total ?? 0);
-            delta += refundSum; // reverse the credit refunds that were posted for this credit sale
-          }
+          // Reverse the sale's balance effect (credit: gross total;
+          // cash: only the customer credit it consumed, given back
+          // exactly once) and the cascaded returns' refunds, which the
+          // backend ledger subtracts for cash and credit sales alike.
+          let delta = -(sale.credit ? Number(sale.total ?? 0) : Number(sale.credit_applied ?? 0)) + refundSum;
           if (delta) queryClient.setQueryData<any[]>(["parties","customer"], rows => (rows??[]).map((p:any)=>p.id===sale.customer_id?{...p,balance:Number(p.balance??0)+delta}:p));
         }
       }
+      // Remove history only AFTER stock restore succeeded: removing it
+      // first meant a lot error left history gone but stock unrestored.
+      queryClient.setQueryData<any[]>(["returns"], (old) => (old ?? []).filter((r: any) => r.sale_id !== id));
+      queryClient.setQueryData<any[]>(["sales"], (old) => (old ?? []).filter((s) => s.id !== id));
+      queryClient.removeQueries({ queryKey: ["sale", id] });
     }
   } else if (entity === "purchases") {
     if (method === "POST") {
@@ -1165,9 +1473,19 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         const product = products.find((p: any) => p.id === it.product_id);
         const qty = Number(it.quantity ?? 0);
         const unitCost = Number(it.unit_cost ?? 0);
-        return { ...it, name: product?.name ?? "Item", line_total: Math.round(qty * unitCost * 100) / 100 };
+        return { ...it, name: product?.name ?? "Item", line_total: roundMoneyHalfUp(qty * unitCost) };
       });
       const total = items.reduce((s: number, it: any) => s + Number(it.line_total ?? 0), 0);
+      const budgetCache = queryClient.getQueryData<any>(["budget"]);
+      const openingBudget = Number(budgetCache?.opening_amount ?? 0);
+      if (openingBudget > 0) {
+        const alreadySpent = (queryClient.getQueryData<any[]>(["purchases"]) ?? [])
+          .filter((row: any) => !row.deleted)
+          .reduce((sum: number, row: any) => sum + Number(row.total ?? 0), 0);
+        if (alreadySpent + total > openingBudget + 0.0001) {
+          throw new Error(`Purchase exceeds remaining opening budget of ${roundMoneyHalfUp(Math.max(0, openingBudget - alreadySpent)).toFixed(2)}`);
+        }
+      }
       const supplier = supplierId ? (queryClient.getQueryData<any[]>(["parties", "supplier"]) ?? []).find((p: any) => p.id === supplierId) : null;
       const rec = { id: tempId, ref_no: `OFFLINE-PO-${tempId.split("-").pop()}`,
         items, supplier_id: supplierId, supplier_name: supplier?.name ?? "—",
@@ -1188,16 +1506,67 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           purchase_price: Number(matching[matching.length - 1].unit_cost ?? p.purchase_price ?? 0),
           cost_layers: layers, updated_at: now(), pending: true };
       }));
+      const paidNow = Math.min(total, Math.max(0, Number(body.paid_amount ?? 0) || 0));
+      if (paidNow > 0 && supplierId) {
+        const payRec = { id: `${tempId}-paid`, party_id: supplierId, party_name: supplier?.name ?? "", party_type: "supplier", kind: "pay", amount: paidNow, adjustment: 0, note: "Paid at purchase", sale_id: null, purchase_id: tempId, bill_ref: rec.ref_no, transaction_date: body.transaction_date || todayIsoDate(), client_id: body.client_id ? `${body.client_id}:paid` : null, user_name: "", created_at: now(), pending: true };
+        queryClient.setQueryData<any[]>(["payments", "all"], (old) => [payRec, ...(old ?? []).filter((p: any) => p.id !== payRec.id)]);
+        queryClient.setQueryData<any[]>(["payments", supplierId], (old) => [payRec, ...(old ?? []).filter((p: any) => p.id !== payRec.id)]);
+      }
       if (supplierId) {
         queryClient.setQueryData<any[]>(["parties", "supplier"], (old) => (old ?? []).map((p: any) =>
-          p.id === supplierId ? { ...p, balance: Number(p.balance ?? 0) + total } : p));
+          p.id === supplierId ? { ...p, balance: Number(p.balance ?? 0) + total - paidNow } : p));
       }
     } else if (method === "PUT" && id) {
       const oldPurchase = (queryClient.getQueryData<any[]>(["purchases"]) ?? []).find((x)=>x.id===id);
       const products = queryClient.getQueryData<any[]>(["products"]) ?? [];
       if (oldPurchase) {
+        const linkedPayments = (queryClient.getQueryData<any[]>(["payments", "all"]) ?? [])
+          .filter((row: any) => String(row.purchase_id ?? "") === String(id) && !row.deleted);
+        if (linkedPayments.length && String(body.supplier_id ?? "") !== String(oldPurchase.supplier_id ?? "")) {
+          throw new Error("Cannot change the supplier on a purchase with linked payments. Delete/reverse those payments first.");
+        }
+        const budgetCache = queryClient.getQueryData<any>(["budget"]);
+        const openingBudget = Number(budgetCache?.opening_amount ?? 0);
+        if (openingBudget > 0) {
+          const newTotal = (body.items ?? []).reduce((sum: number, it: any) => sum + Number(it.quantity ?? 0) * Number(it.unit_cost ?? 0), 0);
+          const alreadySpent = (queryClient.getQueryData<any[]>(["purchases"]) ?? [])
+            .filter((row: any) => !row.deleted && String(row.id) !== String(id))
+            .reduce((sum: number, row: any) => sum + Number(row.total ?? 0), 0);
+          if (alreadySpent + newTotal > openingBudget + 0.0001) {
+            throw new Error(`Purchase exceeds remaining opening budget of ${roundMoneyHalfUp(Math.max(0, openingBudget - alreadySpent)).toFixed(2)}`);
+          }
+        }
         const oldItems=oldPurchase.items??[];
         const newItems=(body.items??[]).map((it:any)=>{const p=products.find((x:any)=>x.id===it.product_id); const qty=Number(it.quantity??0),cost=Number(it.unit_cost??0); return {...it,name:p?.name??"Item",line_total:qty*cost};});
+        // If part of the original lot was already sold, reversing it would
+        // throw and block the whole edit -- even when the user only ADDED
+        // another product. In that case apply only the additions/increases
+        // as a stock delta; reducing/changing an original line still errors.
+        const lotKey = (x:any) => [x.product_id, Number(x.unit_cost||0), String(x.batch_number??"").trim(), String(x.expiry_date??"").trim(), !!x.non_expiring].join("|");
+        const remainingByKey = new Map<string, number>();
+        for (const ni of newItems) remainingByKey.set(lotKey(ni), (remainingByKey.get(lotKey(ni)) ?? 0) + Number(ni.quantity || 0));
+        let additionsOnly = true;
+        for (const oi of oldItems) {
+          const left = (remainingByKey.get(lotKey(oi)) ?? 0) - Number(oi.quantity || 0);
+          if (left < -1e-9) additionsOnly = false;
+          remainingByKey.set(lotKey(oi), Math.max(0, left));
+        }
+        const additionItems: any[] = [];
+        if (additionsOnly) {
+          for (const ni of newItems) {
+            const qty = Math.min(Number(ni.quantity || 0), Math.max(0, remainingByKey.get(lotKey(ni)) ?? 0));
+            if (qty > 1e-9) { additionItems.push({ ...ni, quantity: qty }); remainingByKey.set(lotKey(ni), (remainingByKey.get(lotKey(ni)) ?? 0) - qty); }
+          }
+        }
+        const fullLotAvailable = products.every((p:any) => {
+          const oldQty = oldItems.filter((x:any)=>x.product_id===p.id).reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
+          if (!oldQty) return true;
+          const lotQty = ensureCostLayers(p).filter((l:any)=>String(l.purchase_id??"")===String(id)).reduce((a:number,l:any)=>a+Number(l.quantity||0),0);
+          return lotQty + 1e-9 >= oldQty && Number(p.quantity ?? 0) + 1e-9 >= oldQty;
+        });
+        if (!fullLotAvailable && !additionsOnly) {
+          throw new Error("Cannot edit purchase: stock from this purchase has already been used, so its original items cannot be reduced or changed. Adding other products is allowed.");
+        }
         queryClient.setQueryData<any[]>(["products"],rows=>(rows??[]).map((p:any)=>{
           const oldForProduct=oldItems.filter((x:any)=>x.product_id===p.id);
           const newForProduct=newItems.filter((x:any)=>x.product_id===p.id);
@@ -1205,9 +1574,20 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           let layers=ensureCostLayers(p);
           const oldQty=oldForProduct.reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
           const newQty=newForProduct.reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
+          if (!fullLotAvailable) {
+            // Delta only: untouched original lot stays exactly as it is.
+            let addedQty = 0;
+            for(const ni of additionItems.filter((x:any)=>x.product_id===p.id)) {
+              layers = appendCostLayer(layers, Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+              addedQty += Number(ni.quantity || 0);
+            }
+            if (!addedQty) return p;
+            const nextQty = Number(p.quantity ?? 0) + addedQty;
+            return {...p,quantity:nextQty,cost_layers:ensureCostLayers({ ...p, quantity: nextQty, cost_layers: layers }),purchase_price:Number(newForProduct[newForProduct.length-1]?.unit_cost ?? p.purchase_price)};
+          }
           layers = removePurchaseLot(layers, oldQty, id);
           for(const ni of newForProduct) layers = appendCostLayer(layers, Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
-          const nextQty = Math.max(0, Number(p.quantity ?? 0) + newQty - oldQty);
+          const nextQty = Number(p.quantity ?? 0) + newQty - oldQty; // no clamp: negative stock must not be erased
           layers = ensureCostLayers({ ...p, quantity: nextQty, cost_layers: layers });
           return {...p,quantity:nextQty,cost_layers:layers,purchase_price:newForProduct.length?Number(newForProduct[newForProduct.length-1].unit_cost):p.purchase_price};
         }));
@@ -1219,6 +1599,11 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         queryClient.setQueryData<any>(["purchase",id],updated);
       }
     } else if (method === "DELETE" && id) {
+      const linkedPayments = (queryClient.getQueryData<any[]>(["payments", "all"]) ?? [])
+        .filter((row: any) => String(row.purchase_id ?? "") === String(id) && !row.deleted);
+      if (linkedPayments.length) {
+        throw new Error(`Cannot delete this purchase: ${linkedPayments.length} payment(s) are linked to it. Delete/reverse those payments first, otherwise the supplier balance keeps a phantom credit.`);
+      }
       const purchase = (queryClient.getQueryData<any[]>(["purchases"]) ?? []).find((p) => p.id === id);
       // Cascade: a purchase's supplier returns are removed together with it.
       const linkedReturns = (queryClient.getQueryData<any[]>(["purchase-returns"]) ?? []).filter((r: any) => r.purchase_id === id);
@@ -1228,10 +1613,25 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         refundSum += Number(r.refund_total ?? 0);
         for (const it of (r.items ?? [])) returnedQty[it.product_id] = (returnedQty[it.product_id] ?? 0) + Number(it.quantity ?? 0);
       }
-      queryClient.setQueryData<any[]>(["purchase-returns"], (old) => (old ?? []).filter((r: any) => r.purchase_id !== id));
-      queryClient.setQueryData<any[]>(["purchases"], (old) => (old ?? []).filter((p) => p.id !== id));
-      queryClient.removeQueries({ queryKey: ["purchase", id] });
       if (purchase) {
+        // Pre-block like backend: bought 10, stock -5 must not optimistic-
+        // delete to -15 then fail sync. Lot/stock guard protects FIFO.
+        const productsNow = queryClient.getQueryData<any[]>(["products"]) ?? [];
+        const boughtByProduct: Record<string, number> = {};
+        for (const it of purchase.items ?? []) boughtByProduct[it.product_id] = (boughtByProduct[it.product_id] ?? 0) + Number(it.quantity ?? 0);
+        for (const [productId, bought] of Object.entries(boughtByProduct)) {
+          const required = Math.max(0, bought - Number(returnedQty[productId] ?? 0));
+          if (required <= 0) continue;
+          const prod = productsNow.find((x: any) => String(x.id) === String(productId));
+          if (!prod || Number(prod.quantity ?? 0) + 1e-9 < required) {
+            throw new Error("Cannot delete purchase: stock has already been used");
+          }
+          const lotQty = ensureCostLayers(prod).filter((l: any) => String(l.purchase_id ?? "") === String(id))
+            .reduce((a: number, l: any) => a + Number(l.quantity ?? 0), 0);
+          if (lotQty + 1e-9 < required) {
+            throw new Error("Cannot delete purchase safely: its original stock lot has been used or cannot be reconciled. Other lots were left untouched.");
+          }
+        }
         if (purchase.supplier_id) {
           const delta = -Number(purchase.total ?? 0) + refundSum;
           if (delta) queryClient.setQueryData<any[]>(["parties","supplier"], (old) => (old ?? []).map((p) => p.id === purchase.supplier_id ? { ...p, balance: Number(p.balance ?? 0) + delta } : p));
@@ -1242,7 +1642,14 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           const back = Number(returnedQty[p.id] ?? 0);
           const net = Math.max(0, bought - back);
           if (!net) return p;
-          const layers = removePurchaseLot(ensureCostLayers(p), net, id);
+          let layers: any[];
+          try {
+            layers = removePurchaseLot(ensureCostLayers(p), net, id);
+          } catch {
+            // Lot identity drifted: consume FIFO instead so the exact net
+            // quantity still leaves stock and history stays consistent.
+            layers = consumeCostLayers(ensureCostLayers(p), Math.min(net, Math.max(0, Number(p.quantity ?? 0)))).layers;
+          }
           const nextQty = Number(p.quantity ?? 0) - net;
           return {
             ...p,
@@ -1253,6 +1660,10 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           };
         }));
       }
+      // History removed only after stock removal succeeded (see sale delete).
+      queryClient.setQueryData<any[]>(["purchase-returns"], (old) => (old ?? []).filter((r: any) => r.purchase_id !== id));
+      queryClient.setQueryData<any[]>(["purchases"], (old) => (old ?? []).filter((p) => p.id !== id));
+      queryClient.removeQueries({ queryKey: ["purchase", id] });
     }
   } else if (entity === "payments") {
     // How a payment shifts a party balance:
@@ -1260,8 +1671,9 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
     //   supplier_refund /  -> cash that clears the credit a return created
     //   customer_refund       (balance was negative)     => balance increases
     const balanceEffect = (kind: string, amount: number, adjustment: number) => {
-      if (kind === "pay" || kind === "receive") return -(Number(amount || 0) + Number(adjustment || 0));
-      if (kind === "supplier_refund" || kind === "customer_refund") return Number(amount || 0) - Number(adjustment || 0);
+      const k = String(kind ?? "").trim().toLowerCase();
+      if (k === "receive" || ["pay", "supplier_payment", "payment", "paid"].includes(k)) return -(Number(amount || 0) + Number(adjustment || 0));
+      if (k === "customer_refund" || ["supplier_refund", "refund_from_supplier"].includes(k)) return Number(amount || 0) - Number(adjustment || 0);
       return 0;
     };
     const applyBalance = (type: string, partyId: string, delta: number) => {
@@ -1299,7 +1711,7 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
       const type = (body.kind === "pay" || body.kind === "supplier_refund") ? "supplier" : "customer";
       const list = (queryClient.getQueryData<any[]>(["parties", type]) ?? []) as any[];
       const party = list.find((p) => p.id === body.party_id);
-      const rec = { id: tempId, party_id: body.party_id, party_name: party?.name ?? "", party_type: type, kind: body.kind, amount: body.amount ?? 0, adjustment: body.adjustment ?? 0, note: body.note ?? "", sale_id: body.sale_id ?? null, purchase_id: body.purchase_id ?? null, bill_ref: body.bill_ref ?? null, user_name: "", created_at: now(), pending: true };
+      const rec = { id: tempId, party_id: body.party_id, party_name: party?.name ?? "", party_type: type, kind: body.kind, amount: body.amount ?? 0, adjustment: body.adjustment ?? 0, note: body.note ?? "", sale_id: body.sale_id ?? null, purchase_id: body.purchase_id ?? null, bill_ref: body.bill_ref ?? null, transaction_date: body.transaction_date || todayIsoDate(), client_id: body.client_id ?? null, user_name: "", created_at: now(), pending: true };
       queryClient.setQueryData<any[]>(["payments", "all"], (old) => [rec, ...(old ?? [])]);
       queryClient.setQueryData<any[]>(["payments", body.party_id], (old) => [rec, ...(old ?? [])]);
       applyBalance(type, body.party_id, balanceEffect(body.kind, body.amount, body.adjustment));
@@ -1347,13 +1759,17 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
         let layers = ensureCostLayers(p);
         let quantity = Number(p.quantity ?? 0);
         if (delta < 0) {
-          const take = Math.min(quantity, Math.abs(delta));
+          // Deduct the FULL delta even below zero (negative stock is the
+          // user's setting): clamping at available/0 made stock disagree
+          // with the adjustment history (lost 8 from stock 5 showed 0,
+          // history says -3; profit +3 into stock -5 showed 0, not -2).
+          const take = Math.min(Math.max(0, quantity), Math.abs(delta));
           if (take > 0) {
             layers = matchCostOnRemoval && unitCost !== undefined
               ? consumeCostLayersMatching(layers, take, unitCost).layers
               : consumeCostLayers(layers, take).layers;
           }
-          quantity -= take;
+          quantity += delta;
         } else {
           // Reversing a lost-stock adjustment must restore the exact FIFO lot
           // composition originally removed, not an averaged synthetic layer.
@@ -1372,7 +1788,7 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
           }
           quantity += delta;
         }
-        return { ...p, quantity: Math.max(0, quantity), cost_layers: layers, updated_at: now(), pending: true };
+        return { ...p, quantity, cost_layers: layers, updated_at: now(), pending: true };
       }));
     };
     if ((method === "PUT" || method === "DELETE") && previous) {
@@ -1444,7 +1860,16 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
 }
 
 const AUDIT_KEY = "ssm.auditlog.v1";
-async function recordLocalAudit(method: string, path: string, status?: number, body?: any) {
+let auditChain: Promise<unknown> = Promise.resolve();
+function recordLocalAudit(method: string, path: string, status?: number, body?: any): Promise<void> {
+  const run = auditChain.then(
+    () => recordLocalAuditLocked(method, path, status, body),
+    () => recordLocalAuditLocked(method, path, status, body),
+  );
+  auditChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+async function recordLocalAuditLocked(method: string, path: string, status?: number, body?: any) {
   try {
     if (method === "GET") return;
     const current = (await storage.getItem<any[]>(AUDIT_KEY, [])) ?? [];
@@ -1482,20 +1907,62 @@ async function persistLiveCache() {
 }
 
 async function queueWrite(method: string, path: string, body: any, expectedUpdatedAt?: string): Promise<any> {
+  return withWriteQueueLock(() => queueWriteLocked(method, path, body, expectedUpdatedAt));
+}
+
+async function queueWriteLocked(method: string, path: string, body: any, expectedUpdatedAt?: string): Promise<any> {
+  // If persisting the queued op fails after the optimistic cache write,
+  // roll the cache back too: stock/money must never move without a
+  // queued op that will replay the same move on the server.
+  return withCacheRollback(async () => {
   const seq = await nextSeq();
   const tempId = `local-${entityOf(path)}-${seq}`;
-  const queuedBody = entityOf(path) === "customer-balance-transfers" && method === "POST"
-    ? { ...(body ?? {}), client_id: `offline-transfer-${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${seq}` }
+  // Stable idempotency id for every queued create whose replay could
+  // double-apply stock/money (returns, purchase-returns, payments,
+  // transfers, balance transfers, expenses, partners, partner
+  // transactions, opening-budget transactions). Sales/purchases already
+  // carry one.
+  const idempotentCreate = method === "POST" && ["customer-balance-transfers", "returns", "purchase-returns", "payments", "stock-transfers", "expenses", "partners", "partner-transactions", "opening-budget-transactions"].includes(entityOf(path) ?? "");
+  const queuedBody = idempotentCreate
+    ? { ...(body ?? {}), client_id: body?.client_id ?? `offline-${entityOf(path)}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${seq}` }
     : body;
   applyOptimistic(method, path, queuedBody, tempId);
   invalidateDerivedReports();
   const queue = await getWriteQueue();
   const targetId = idFromPath(path);
   if (method !== "POST" && targetId?.startsWith("local-")) {
+    // Pending offline sale/purchase: its create lives in the sale/purchase
+    // outbox, not this queue. Rewrite/cancel that queued create so the
+    // server receives the final state exactly once. Previously the
+    // PUT/DELETE was queued against the local- id and dropped on sync
+    // while the outbox replayed the ORIGINAL sale/purchase.
+    const outbox = await getSalePurchaseOutbox();
+    const outboxIndex = outbox.findIndex((item) => item.local_id === targetId);
+    if (outboxIndex >= 0) {
+      if (method === "PUT") {
+        outbox[outboxIndex] = { ...outbox[outboxIndex], body: { ...outbox[outboxIndex].body, ...(body ?? {}), client_id: outbox[outboxIndex].body?.client_id } };
+      } else if (method === "DELETE") {
+        outbox.splice(outboxIndex, 1);
+        // Returns against a sale/purchase that will now never exist on
+        // the server were already cascaded out of the local cache by
+        // the delete; cancel their queued creates too instead of
+        // replaying them against a local- id.
+        for (let index = queue.length - 1; index >= 0; index--) {
+          const op = queue[index];
+          if ((entityOf(op.path) === "returns" || entityOf(op.path) === "purchase-returns") && bodyReferencesId(op.body, targetId)) {
+            queue.splice(index, 1);
+          }
+        }
+        await setWriteQueue(queue);
+      }
+      await setSalePurchaseOutbox(outbox);
+      await persistLiveCache();
+      return { id: targetId, ...(body ?? {}), pending: true };
+    }
     const postIndex = queue.findIndex((op) => op.method === "POST" && op.path === path.split("/").slice(0, 2).join("/") && op.id === targetId);
     if (postIndex >= 0) {
       if (method === "PUT") {
-        queue[postIndex] = { ...queue[postIndex], body: { ...(queue[postIndex].body ?? {}), ...(body ?? {}) } };
+        queue[postIndex] = { ...queue[postIndex], body: { ...(queue[postIndex].body ?? {}), ...(body ?? {}), client_id: queue[postIndex].body?.client_id ?? body?.client_id } };
       } else if (method === "DELETE") {
         queue.splice(postIndex, 1);
         // If an unsynced partner is removed, also cancel its queued ledger
@@ -1509,11 +1976,23 @@ async function queueWrite(method: string, path: string, body: any, expectedUpdat
             }
           }
         }
+        if (entityOf(path) === "sales" || entityOf(path) === "purchases") {
+          for (let index = queue.length - 1; index >= 0; index--) {
+            const op = queue[index];
+            if ((entityOf(op.path) === "returns" || entityOf(op.path) === "purchase-returns") && bodyReferencesId(op.body, targetId)) {
+              queue.splice(index, 1);
+            }
+          }
+        }
       }
       await setWriteQueue(queue);
       await persistLiveCache();
       return { id: targetId, ...(body ?? {}), pending: true };
     }
+    // Not in either queue: the create is being replayed right now (claimed
+    // by flush) or already synced. Queue the edit/delete as-is; flush
+    // resolves the local- id through the persisted id map and replays it
+    // against the server id, so the final state still lands exactly once.
   }
   // Consolidate repeated offline edits to the same existing server record.
   // This prevents repeated replays from using an obsolete timestamp after the
@@ -1542,33 +2021,45 @@ async function queueWrite(method: string, path: string, body: any, expectedUpdat
   await setWriteQueue(queue);
   await persistLiveCache();
   return { id: tempId, ...(body ?? {}), pending: true };
+  });
 }
 
 // Replay queued writes when back online. Returns how many synced / were dropped.
 export async function flushWriteQueue(idMap: Record<string, string> = {}): Promise<{ synced: number; dropped: number }> {
+  return withWriteQueueLock(() => flushWriteQueueLocked(idMap));
+}
+
+async function flushWriteQueueLocked(idMap: Record<string, string>): Promise<{ synced: number; dropped: number }> {
   const state = await NetInfo.fetch();
   if (!(state.isConnected && state.isInternetReachable !== false)) return { synced: 0, dropped: 0 };
+  // Merge mappings persisted by earlier syncs (e.g. a product created
+  // offline synced before an app restart; its queued purchase must still
+  // resolve local-products-N to the server id).
+  Object.assign(idMap, await loadPersistedIdMap(), idMap);
   let queue = await getWriteQueue();
   if (!queue.length) return { synced: 0, dropped: 0 };
+  const outboxLocalIds = new Set((await getSalePurchaseOutbox()).map((item) => item.local_id));
   let synced = 0;
   let dropped = 0;
   let i = 0;
   for (; i < queue.length; i++) {
     const op = queue[i];
-    // Skip edits/deletes that target a record still only living locally.
     try {
-      const resolveRefs = (value: any): any => {
-        if (typeof value === "string") return idMap[value] ?? value;
-        if (Array.isArray(value)) return value.map(resolveRefs);
-        if (value && typeof value === "object") {
-          return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, resolveRefs(v)]));
-        }
-        return value;
-      };
-      const resolvedPath = resolveRefs(op.path);
-      const resolvedBody = resolveRefs(op.body);
+      const resolvedPath = resolveIdRefs(op.path, idMap);
+      const resolvedBody = resolveIdRefs(op.body, idMap);
       const targetId = idFromPath(resolvedPath);
       if (op.method !== "POST" && targetId && targetId.startsWith("local-")) {
+        const stillPendingInOutbox = outboxLocalIds.has(targetId);
+        if (stillPendingInOutbox) {
+          // Depends on a sale/purchase that has not synced yet. Keep this
+          // and every later op queued (order preserved); the outbox sync
+          // runs next and the following write-queue flush resolves it.
+          await setWriteQueue(queue.slice(i));
+          if (synced || dropped) await queryClient.invalidateQueries();
+          return { synced, dropped };
+        }
+        // The create was cancelled before sync, so this edit/delete has
+        // nothing to apply to on the server.
         dropped++;
         continue;
       }
@@ -1578,12 +2069,25 @@ export async function flushWriteQueue(idMap: Record<string, string> = {}): Promi
         headers: op.expected_updated_at ? { "x-expected-updated-at": op.expected_updated_at } : undefined,
       });
       // Keep a local->server ID map for every generic POST. This is important
-      // when an offline record is created and then edited/deleted before sync.
-      if (op.method === "POST" && op.id?.startsWith("local-") && result?.id) {
-        idMap[op.id] = result.id;
+      // when an offline record is created and then edited/deleted before sync,
+      // and when later ops reference a locally created product/party.
+      if (op.method === "POST" && result?.id) {
+        if (op.id?.startsWith("local-")) idMap[op.id] = result.id;
+        // Trash restore re-posts the original record id; map it too so
+        // queued ops referencing the original id reach the new server row.
+        if (typeof op.body?.id === "string" && op.body.id !== result.id) idMap[op.body.id] = result.id;
+        await savePersistedIdMap(idMap);
       }
       synced++;
     } catch (e) {
+      // A queued DELETE replayed after its first attempt already committed
+      // (response lost) gets 404 from several endpoints. The record is
+      // gone, which is the delete's goal: count it synced instead of
+      // blocking every later queued write forever.
+      if (op.method === "DELETE" && e instanceof ApiError && e.status === 404) {
+        synced++;
+        continue;
+      }
       // Never silently delete a queued business transaction. Validation,
       // authorization, duplicate, and server errors remain queued so the user
       // can retry after the underlying problem is fixed.
@@ -1593,6 +2097,13 @@ export async function flushWriteQueue(idMap: Record<string, string> = {}): Promi
     }
   }
   await setWriteQueue([]);
+  if (synced > 0) {
+    // A drained queue is a real change that reached the server. Persist
+    // the cache and schedule a Drive backup directly: previously this
+    // relied on a later refetch changing cached data, so a flushed
+    // offline sale could sit un-backed-up if the refetch never ran.
+    await persistLiveCache();
+  }
   await queryClient.invalidateQueries();
   return { synced, dropped };
 }
@@ -1665,15 +2176,41 @@ export async function apiRequest<T = any>(
   options: { method?: string; body?: any } = {},
 ): Promise<T> {
   const method = options.method ?? "GET";
-  const mode = await getConnectionMode();
-  const expectedUpdatedAt = (method === "PUT" || method === "DELETE") ? getCachedUpdatedAt(path) : undefined;
-  // Capture the exact pre-delete record before either online deletion or offline queueing.
+  // Capture the exact pre-delete record before either online deletion or
+  // offline queueing. If the delete then fails (validation error, or the
+  // optimistic engine throws and nothing is queued), remove the trash
+  // entry again: restoring it would duplicate a record that never left.
+  let trashEntryId: string | null = null;
   if (method === "DELETE") {
     const record = findRecordForDelete(path, options.body?.client_id ? String(options.body.client_id) : undefined);
     if (record) {
       const collectionPath = path.split("?")[0].replace(/\/[^/]+$/, "");
-      await addToTrash(collectionPath, record);
+      trashEntryId = (await addToTrash(collectionPath, record))?.id ?? null;
     }
+  }
+  try {
+    return await apiRequestInner<T>(path, options);
+  } catch (error) {
+    if (trashEntryId) {
+      try { await removeTrashEntry(trashEntryId); } catch { /* keep original error */ }
+    }
+    throw error;
+  }
+}
+
+async function apiRequestInner<T = any>(
+  path: string,
+  options: { method?: string; body?: any } = {},
+): Promise<T> {
+  const method = options.method ?? "GET";
+  const mode = await getConnectionMode();
+  const expectedUpdatedAt = (method === "PUT" || method === "DELETE") ? getCachedUpdatedAt(path) : undefined;
+  if (method === "GET" && mode === "online" && await hasPendingWrites()) {
+    // Same refetch guard as data.ts localOrFetch, for screens that call
+    // apiRequest directly (partners, adjustments, ...): a server response
+    // must not overwrite pending optimistic deltas it does not have yet.
+    const local = localCacheForPath(path);
+    if (local !== undefined) return local as T;
   }
 
   // Customer/supplier creation is idempotent locally as well as on the server.
@@ -1698,8 +2235,25 @@ export async function apiRequest<T = any>(
     }
   }
 
+  // Idempotent creates must carry their client_id on the FIRST attempt:
+  // screens send none for payment/expense/return/opening-budget, so a
+  // timeout-after-commit queued a replay with a newly invented id and
+  // the server inserted a second row (supplier payment Rs1,000 cut
+  // Remaining Balance twice). Same body is reused for queue fallback.
+  const idempotentCreate = method === "POST" && ["customer-balance-transfers", "returns", "purchase-returns", "payments", "stock-transfers", "expenses", "partners", "partner-transactions", "opening-budget-transactions"].includes(entityOf(path) ?? "");
+  const writeBody = idempotentCreate && !options.body?.client_id
+    ? { ...(options.body ?? {}), client_id: `offline-${entityOf(path)}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}` }
+    : options.body;
   try {
-    const result = await rawRequest<T>(path, { ...options, headers: expectedUpdatedAt ? { "x-expected-updated-at": expectedUpdatedAt } : undefined });
+    const result = await rawRequest<T>(path, { ...options, body: writeBody, headers: expectedUpdatedAt ? { "x-expected-updated-at": expectedUpdatedAt } : undefined });
+    // Every successful online write must schedule a Drive backup.
+    // Previously only inventory-adjustments and stock-transfers did:
+    // a normal online sale, purchase, product, party, expense, payment
+    // or return returned here with no cache update and no backup
+    // scheduled, so the upload only happened if a later refetch
+    // happened to change the cached data. persistLiveCache() persists
+    // the live cache and schedules the debounced Drive snapshot.
+    let persistedAfterWrite = false;
     // Inventory adjustments must stay reversible in both online and offline
     // modes. PUT reverses the previous ledger row before applying its replacement;
     // DELETE removes the old ledger contribution and reverses the stock movement.
@@ -1707,8 +2261,9 @@ export async function apiRequest<T = any>(
       (path === "/inventory-adjustments" || path.startsWith("/inventory-adjustments/")) &&
       ["POST", "PUT", "DELETE"].includes(method)
     ) {
-      applyOptimistic(method, path, options.body, method === "POST" ? "server" : "");
+      applyOptimistic(method, path, writeBody, method === "POST" ? "server" : "");
       await persistLiveCache();
+      persistedAfterWrite = true;
       if (method === "POST" && path === "/inventory-adjustments") {
         const row = (result as any)?.adjustment;
         if (row?.id && (row.adjustment_type === "lost_product" || row.adjustment_type === "profit_product")) {
@@ -1728,11 +2283,24 @@ export async function apiRequest<T = any>(
       invalidateDerivedReports();
     }
     if (method === "POST" && path === "/stock-transfers") {
-      applyOptimistic(method, path, options.body, "server");
+      applyOptimistic(method, path, writeBody, "server");
       await persistLiveCache();
+      persistedAfterWrite = true;
       await queryClient.invalidateQueries({ queryKey: ["products"] });
     }
-    await recordLocalAudit(method, path, 200, options.body);
+    if (method !== "GET") {
+      // Every online write can move Remaining Balance / profit (supplier
+      // payment, COGS expense, budget, return, sale...). Screens only
+      // invalidated their own lists, so Overview kept showing the stale
+      // cached report (30s staleTime, no focus refetch) after e.g. a
+      // supplier payment. Invalidate derived reports centrally, exactly
+      // like the offline queue path does.
+      invalidateDerivedReports();
+    }
+    if (method !== "GET" && !persistedAfterWrite) {
+      await persistLiveCache();
+    }
+    await recordLocalAudit(method, path, 200, writeBody);
     return result;
   } catch (e) {
     if (e instanceof ApiError) throw e;
@@ -1743,8 +2311,8 @@ export async function apiRequest<T = any>(
       if (local !== undefined) return local as T;
     }
     if (method !== "GET" && isQueueable(path)) {
-      const queued = await queueWrite(method, path, options.body, expectedUpdatedAt);
-      await recordLocalAudit(method, path, undefined, options.body);
+      const queued = await queueWrite(method, path, writeBody, expectedUpdatedAt);
+      await recordLocalAudit(method, path, undefined, writeBody);
       return queued as T;
     }
     throw e;
@@ -1793,20 +2361,39 @@ function localCacheForPath(path: string): any {
     return partnerId ? rows.filter((row) => String(row.partner_id) === partnerId) : rows;
   }
   if (route === "/partners/summary") {
-    const partners = queryClient.getQueryData<any[]>(["partners"]) ?? [];
-    const transactions = cachedPartnerTransactions().filter((row) => !row.deleted);
-    const sales = (queryClient.getQueryData<any[]>(["sales"]) ?? []).filter((row) => !row.deleted);
-    const returns = (queryClient.getQueryData<any[]>(["returns"]) ?? []).filter((row) => !row.deleted);
-    const expenses = (queryClient.getQueryData<any[]>(["expenses", "all"]) ?? []).filter((row) => !row.deleted);
-    const adjustments = (queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []).filter((row) => !row.deleted);
-    const gross_profit = sales.reduce((n, row) => n + Number(row.profit ?? 0), 0) - returns.reduce((n, row) => n + Number(row.refund_profit ?? 0), 0);
-    const cogs_expenses = expenses.filter((row) => row.bucket === "cogs").reduce((n, row) => n + Number(row.amount ?? 0), 0);
-    const personal = expenses.filter((row) => row.bucket === "personal").reduce((n, row) => n + Number(row.amount ?? 0), 0);
-    const operating = expenses.filter((row) => row.bucket === "operating").reduce((n, row) => n + Number(row.amount ?? 0), 0);
+    const partners = activeUniqueRows(queryClient.getQueryData<any[]>(["partners"]) ?? []);
+    const transactions = activeUniqueRows(cachedPartnerTransactions());
+    const sales = activeUniqueRows(queryClient.getQueryData<any[]>(["sales"]) ?? []);
+    const returns = activeUniqueRows(queryClient.getQueryData<any[]>(["returns"]) ?? []);
+    const expenses = activeUniqueRows(queryClient.getQueryData<any[]>(["expenses", "all"]) ?? []);
+    const adjustments = uniqueAdjustmentRows(queryClient.getQueryData<any[]>(["inventory-adjustments"]) ?? []);
+    const gross_profit = roundMoneyHalfUp(sales.reduce((n, row) => n + saleProfit(row), 0) - returns.reduce((n, row) => n + returnProfit(row), 0));
+    const personal = expenses.filter((row) => expenseBucket(row) === "personal").reduce((n, row) => n + Number(row.amount ?? 0), 0);
+    const operating = expenses.filter((row) => expenseBucket(row) === "operating").reduce((n, row) => n + Number(row.amount ?? 0), 0);
     const net_profit_adjustment = adjustments.filter((row) => ["net_profit", "both", "split_50_50", "net_profit_to_remaining_balance"].includes(String(row.accounting_target ?? "none"))).reduce((n, row) => n + Number(row.net_profit_adjustment ?? 0), 0);
-    const net_profit = gross_profit - cogs_expenses - personal - operating + net_profit_adjustment;
-    const allocated_profit = transactions.filter((row) => row.kind === "profit_allocation").reduce((n, row) => n + Number(row.amount ?? 0), 0);
-    return { net_profit, allocated_profit, available_net_profit: net_profit - allocated_profit, partners };
+    // finance_math.py: COGS expenses route to Remaining Balance only and do
+    // not reduce Net Profit (offline partner pool must match online).
+    // Headline Gross/Net are after allocation; available is profit before
+    // allocation minus allocations recorded, never double-cut. Mirrors
+    // backend /partners/summary.
+    const net_profit_before = gross_profit - personal - operating + net_profit_adjustment;
+    const allocated = partnerAllocationTotals(transactions);
+    return {
+      gross_profit: gross_profit - allocated.gross,
+      gross_profit_before_partner_allocation: gross_profit,
+      net_profit: net_profit_before - allocated.gross - allocated.net,
+      net_profit_before_partner_allocation: net_profit_before,
+      allocated_profit: allocated.gross + allocated.net + allocated.other,
+      allocated_gross_profit: allocated.gross,
+      allocated_net_profit: allocated.net,
+      allocated_other: allocated.other,
+      available_net_profit: net_profit_before - allocated.gross - allocated.net,
+      available_gross_profit: Math.min(
+        gross_profit - allocated.gross,
+        net_profit_before - allocated.gross - allocated.net,
+      ),
+      partners,
+    };
   }
   if (path === "/products") return queryClient.getQueryData(["products"]);
   if (path.startsWith("/parties")) {

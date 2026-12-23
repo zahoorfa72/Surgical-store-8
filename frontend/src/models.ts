@@ -51,6 +51,8 @@ export type Payment = {
   sale_id?: string | null;
   purchase_id?: string | null;
   bill_ref?: string;
+  transaction_date?: string;
+  client_id?: string | null;
 };
 
 export type CustomerBalanceTransfer = {
@@ -71,7 +73,7 @@ export type CustomerBalanceTransfer = {
   created_at: string;
 };
 
-export type OpeningBudgetTransaction = { id: string; amount: number; date: string; note: string; created_at: string; updated_at?: string; pending?: boolean };
+export type OpeningBudgetTransaction = { id: string; amount: number; date: string; note: string; created_at: string; updated_at?: string; pending?: boolean; client_id?: string | null; deleted?: boolean };
 export type Budget = { monthly_amount: number; opening_amount?: number; opening_transactions?: OpeningBudgetTransaction[]; spent_this_month: number; purchase_spent?: number; purchase_remaining?: number };
 
 export type InventoryUsageRow = {
@@ -150,6 +152,7 @@ export type Purchase = {
   supplier_id?: string | null;
   supplier_name: string;
   total: number;
+  paid_amount?: number;
   note: string;
   user_name: string;
   created_at: string;
@@ -174,6 +177,7 @@ export type ReportSummary = {
   range: string;
   revenue: number;
   gross_revenue: number;
+  discount_total?: number;
   returns_total: number;
   returns_count: number;
   cogs_goods: number;
@@ -181,6 +185,12 @@ export type ReportSummary = {
   cogs_total: number;
   personal_expenses: number;
   gross_profit: number;
+  gross_profit_before_partner_allocation?: number;
+  net_profit_before_partner_allocation?: number;
+  partner_allocation_gross_profit?: number;
+  partner_allocation_net_profit?: number;
+  partner_allocation_other?: number;
+  partner_allocation_total?: number;
   gross_profit_before_lost_stock?: number;
   lost_stock_gross_profit_transfer?: number;
   lost_stock_remaining_balance_addition?: number;
@@ -221,16 +231,30 @@ export type ReportSummary = {
   supplier_payments: number;
   customer_receipts: number;
   supplier_refunds?: number;
+  customer_refunds?: number;
   net_profit_adjustment?: number;
   remaining_balance_adjustment?: number;
+  opening_purchase_budget?: number;
+  monthly_expenses_budget?: number;
   net_profit: number;
   remaining_balance: number;
+  remaining_balance_opening_carry?: number;
+  income_in?: number;
+  income_out?: number;
+  sales_income?: number;
+  total_sell?: number;
+  total_sell_minus_gross_profit_before_partner_allocation?: number;
+  rb_daily?: Array<{ date: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
+  rb_monthly?: Array<{ month: string; income_in: number; income_out: number; net: number; closing_balance: number }>;
   units_sold: number;
   transactions: number;
   purchase_total: number;
   purchase_gross?: number;
   purchase_returns_total?: number;
   inventory_value: number;
+  zero_cost_sold_quantity?: number;
+  zero_cost_sales_value?: number;
+  zero_cost_stock_quantity?: number;
   product_count: number;
   low_stock: Product[];
 };
@@ -265,6 +289,10 @@ export type DayCloseRow = {
   units: number;
   gross_sales: number;
   discount: number;
+  cash_sales?: number;
+  receipts?: number;
+  refunds?: number;
+  net_collected?: number;
   range?: string;
 };
 

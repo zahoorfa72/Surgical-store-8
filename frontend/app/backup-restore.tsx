@@ -17,9 +17,10 @@ import { useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import * as AuthSession from "expo-auth-session";
 import * as WebBrowser from "expo-web-browser";
-import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, GOOGLE_DRIVE_SCOPE, uploadBackupToGoogleDrive, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible } from "@/src/google-drive";
+import { hasGoogleDriveConnection, saveGoogleDriveToken, clearGoogleDriveConnection, googleDriveClientId, googleDriveWebClientId, googleDriveRedirectUri, connectGoogleDriveNative, verifyGoogleDriveConnection, GOOGLE_DRIVE_SCOPE, listGoogleDriveBackups, downloadGoogleDriveBackup, setGoogleDriveClientId, getStoredGoogleDriveClientId, isValidGoogleDriveClientId, assertAndroidDriveOAuthClientsCompatible, DRIVE_BACKUP_TARGET_LABEL } from "@/src/google-drive";
+import { classifyDriveError, driveUserFacingError } from "@/src/drive-backup-policy";
 import { setConnectionMode } from "@/src/api";
-import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markAutomaticBackupCompleted, AutoBackupStatus } from "@/src/auto-backup";
+import { scheduleAutomaticGoogleDriveBackup, subscribeAutomaticBackupStatus, getAutomaticBackupStatus, persistLiveQueryCacheSafely, markDriveUploadStarted, uploadDriveBackupNow, AutoBackupStatus } from "@/src/auto-backup";
 
 
 WebBrowser.maybeCompleteAuthSession();
@@ -108,7 +109,7 @@ async function makeBackup(): Promise<string> {
     created_at: new Date().toISOString(),
     storage,
   };
-  return JSON.stringify(payload, null, 2);
+  return JSON.stringify(payload);
 }
 
 function fileName() {
@@ -158,7 +159,10 @@ export default function BackupRestore() {
     void getAutomaticBackupStatus().then((value) => {
       if (active) {
         setAutoBackupStatus(value.status);
-        setLastAutoBackupAt(value.status === "backed_up" ? value.at : null);
+        // Show the last real success whenever one is recorded, not
+        // only while status is "backed_up" (2026-12-10: it read "Not
+        // recorded yet" the moment a new change arrived).
+        setLastAutoBackupAt(value.lastSuccessfulAt);
         setAutoBackupError(value.error);
       }
     });
@@ -166,7 +170,7 @@ export default function BackupRestore() {
       void getAutomaticBackupStatus().then((value) => {
         if (active) {
           setAutoBackupStatus(value.status);
-          if (value.status === "backed_up") setLastAutoBackupAt(value.at);
+          if (value.lastSuccessfulAt) setLastAutoBackupAt(value.lastSuccessfulAt);
           setAutoBackupError(value.error);
         }
       });
@@ -184,48 +188,73 @@ export default function BackupRestore() {
       await setGoogleDriveClientId(id);
       setClientId(id);
 
+      // Reconnect from a clean slate: drop the old (expired) login and
+      // its cached folder first. A cancelled or failed sign-in must not
+      // leave a stale token behind that the next upload reports as
+      // "login has expired" again. The Drive folder is re-discovered
+      // by name on the next successful upload.
+      await clearGoogleDriveConnection();
+
       if (Platform.OS === "android") {
         await connectGoogleDriveNative(id);
-        setDriveConnected(true);
-        scheduleAutomaticGoogleDriveBackup(500);
-        toast("Google Drive connected.", "success");
-        return;
+      } else {
+        const redirectUri = googleDriveRedirectUri();
+        const discovery = {
+          authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
+          tokenEndpoint: "https://oauth2.googleapis.com/token",
+        };
+        const request = await AuthSession.loadAsync(
+          {
+            clientId: id,
+            responseType: AuthSession.ResponseType.Code,
+            scopes: [GOOGLE_DRIVE_SCOPE],
+            redirectUri,
+            usePKCE: true,
+            extraParams: { access_type: "offline", prompt: "consent" },
+          },
+          discovery,
+        );
+        const result = await request.promptAsync(discovery);
+        if (result.type !== "success") {
+          toast("Google Drive sign-in was cancelled or not completed.", "error");
+          return;
+        }
+        const code = result.params?.code;
+        if (!code || !request.codeVerifier) throw new Error("Google authorization did not return a valid code.");
+        const token = await AuthSession.exchangeCodeAsync(
+          { clientId: id, code, redirectUri, extraParams: { code_verifier: request.codeVerifier } },
+          discovery,
+        );
+        await saveGoogleDriveToken({
+          accessToken: token.accessToken,
+          refreshToken: token.refreshToken ?? undefined,
+          expiresIn: token.expiresIn,
+          issuedAt: token.issuedAt,
+          tokenType: token.tokenType,
+        });
       }
 
-      const redirectUri = googleDriveRedirectUri();
-      const discovery = {
-        authorizationEndpoint: "https://accounts.google.com/o/oauth2/v2/auth",
-        tokenEndpoint: "https://oauth2.googleapis.com/token",
-      };
-      const request = await AuthSession.loadAsync(
-        {
-          clientId: id,
-          responseType: AuthSession.ResponseType.Code,
-          scopes: [GOOGLE_DRIVE_SCOPE],
-          redirectUri,
-          usePKCE: true,
-          extraParams: { access_type: "offline", prompt: "consent" },
-        },
-        discovery,
-      );
-      const result = await request.promptAsync(discovery);
-      if (result.type !== "success") {
-        toast("Google Drive sign-in was cancelled or not completed.", "error");
-        return;
+      // Prove the new login actually works before saying "Connected".
+      // The old flow saved the token and reported success without ever
+      // calling Drive, so a login that could not upload still looked
+      // fine until the first backup failed — an hour later, when the
+      // 1-hour token expired and renewal failed.
+      try {
+        await verifyGoogleDriveConnection();
+      } catch (error) {
+        if (classifyDriveError(error) === "network") {
+          // The login may be fine — Drive just could not be reached
+          // right now. Keep it; the backup retry will upload later.
+          setDriveConnected(true);
+          scheduleAutomaticGoogleDriveBackup(500);
+          toast("Google Drive connected, but Drive could not be reached right now. The backup will retry when the connection is back.", "success");
+          return;
+        }
+        // The login itself is no good — do not keep it, or the next
+        // upload will fail with "login has expired" again.
+        await clearGoogleDriveConnection();
+        throw error;
       }
-      const code = result.params?.code;
-      if (!code || !request.codeVerifier) throw new Error("Google authorization did not return a valid code.");
-      const token = await AuthSession.exchangeCodeAsync(
-        { clientId: id, code, redirectUri, extraParams: { code_verifier: request.codeVerifier } },
-        discovery,
-      );
-      await saveGoogleDriveToken({
-        accessToken: token.accessToken,
-        refreshToken: token.refreshToken ?? undefined,
-        expiresIn: token.expiresIn,
-        issuedAt: token.issuedAt,
-        tokenType: token.tokenType,
-      });
       setDriveConnected(true);
       scheduleAutomaticGoogleDriveBackup(500);
       toast("Google Drive connected.", "success");
@@ -240,17 +269,30 @@ export default function BackupRestore() {
 
   const uploadCurrentBackupToDrive = async () => {
     setBusy(true);
+    // A fresh attempt starts: clear the old stored error so the popup
+    // never shows a stale failure (e.g. the 09:25 DNS error) while
+    // this upload is in flight.
+    markDriveUploadStarted();
+    setAutoBackupError(null);
     try {
-      const json = await makeBackup();
-      await uploadBackupToGoogleDrive(json, "SurgicalStore-Auto-Backup.json");
-      markAutomaticBackupCompleted();
+      // Same coordinator as auto/daily: if an auto upload is already
+      // running, this queues one follow-up instead of starting a
+      // second concurrent upload (which could create a second file),
+      // and success clears the pending count exactly once.
+      await uploadDriveBackupNow(makeBackup, { source: "manual" });
       const completedAt = new Date().toISOString();
       await storage.setItem("ssm.last-drive-backup-at", completedAt);
       setAutoBackupStatus("backed_up");
       setLastAutoBackupAt(completedAt);
       setAutoBackupError(null);
       toast("Backup uploaded to Google Drive", "success");
-    } catch (e: any) { toast(e?.message || "Google Drive upload failed", "error"); }
+    } catch (e: any) {
+      // The coordinator already published the error and armed the
+      // auto-backup retry timer; just surface it here.
+      setAutoBackupStatus("error");
+      setAutoBackupError(driveUserFacingError(e));
+      toast(driveUserFacingError(e), "error");
+    }
     finally { setBusy(false); }
   };
 
@@ -596,7 +638,7 @@ export default function BackupRestore() {
           <>
             <Pressable style={[styles.action, styles.restore, busy && styles.disabled]} onPress={uploadCurrentBackupToDrive} disabled={busy}>
               <MaterialDesignIcons name="cloud-upload-outline" size={24} color={colors.brandPrimary} />
-              <View style={{ flex: 1 }}><Text style={[styles.actionTitle, { color: colors.onSurface }]}>Backup now to Google Drive</Text><Text style={styles.actionSub}>Creates a new dated backup and preserves all previous Drive backups</Text></View>
+              <View style={{ flex: 1 }}><Text style={[styles.actionTitle, { color: colors.onSurface }]}>Backup now to Google Drive</Text><Text style={styles.actionSub}>Updates the one Drive backup file: {DRIVE_BACKUP_TARGET_LABEL}</Text></View>
             </Pressable>
             <Pressable style={[styles.action, styles.restore, busy && styles.disabled]} onPress={restoreLatestDriveBackup} disabled={busy}>
               <MaterialDesignIcons name="cloud-download-outline" size={24} color={colors.brandPrimary} />
@@ -608,7 +650,7 @@ export default function BackupRestore() {
           </>
         )}
 
-        <Text style={styles.note}>Automatic backup creates a new dated Google Drive snapshot and preserves previous backups. The app shows “Backed up” after a successful upload and “Changes waiting to be backed up” if Drive is unavailable. The 6:00 AM check remains as an additional safety backup. On Android, select the backup folder once above so automatic backups can be written there.
+        <Text style={styles.note}>Automatic and manual backup update the same single Google Drive file ({DRIVE_BACKUP_TARGET_LABEL}); they never create a new dated Drive file. The app shows “Backed up” after a successful upload and “Changes waiting to be backed up” if Drive is unavailable. The 6:00 AM check remains as an additional safety backup. On Android, select the backup folder once above so automatic backups can be written there.
           Offline changes remain on this phone until the server is available again. Restoring a backup does not delete
           anything from the online server.
         </Text>

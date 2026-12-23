@@ -21,6 +21,7 @@ import { storage } from "@/src/utils/storage";
 import { Badge, ConfirmModal, Field, PrimaryButton, ScreenHeader, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
 import { getFakeFinanceDisplay, setFakeFinanceDisplay, notifyFakeFinanceDisplay, getSecretControlsUnlocked, setSecretControlsUnlocked, getHiddenSupplierIds, setSupplierHidden, getFinanceDetailDrilldown, setFinanceDetailDrilldown } from "@/src/utils/finance-display";
+import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
 
 export default function Settings() {
   const styles = useStyles();
@@ -331,6 +332,13 @@ export default function Settings() {
               >
                 <View style={[styles.visibilityThumb, showSellProfitDiscount && styles.visibilityThumbOn]} />
               </Pressable>
+            </View>
+            <View style={styles.visibilityRow}>
+              <View style={styles.visibilityText}>
+                <Text style={styles.visibilityLabel}>Show sale profit in Receipts</Text>
+                <Text style={styles.visibilityHint}>Use the protected eye control to hide or reveal per-sale profit on the Receipts list.</Text>
+              </View>
+              <ProfitVisibilityToggle kind="gross" />
             </View>
             <View style={styles.visibilityRow}>
               <View style={styles.visibilityText}>

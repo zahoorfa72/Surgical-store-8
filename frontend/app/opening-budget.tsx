@@ -6,12 +6,13 @@ import { useRouter } from "expo-router";
 import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-icons";
 
 import { useAuth, isAdmin } from "@/src/auth";
-import { apiRequest } from "@/src/api";
+import { apiRequest, getConnectionMode, hasPendingWrites } from "@/src/api";
 import { storage } from "@/src/utils/storage";
 import { OpeningBudgetTransaction } from "@/src/models";
 import { money, ScreenHeader, useToast } from "@/src/ui";
 import { useTheme } from "@/src/theme";
 import { usePersistentDraft, draftFieldSetter } from "@/src/utils/use-persistent-draft";
+import { roundMoneyHalfUp } from "@/src/utils/report-math";
 
 const STORAGE_KEY = "ssm.openingBudgetTransactions";
 const todayIso = () => {
@@ -58,22 +59,39 @@ export default function OpeningBudgetLedger() {
     let active = true;
     (async () => {
       const cached = await storage.getItem<OpeningBudgetTransaction[]>(STORAGE_KEY, []);
+      // Never wipe a budget cache that already holds ledger entries with
+      // an empty local storage copy (first open of this screen offline):
+      // that dropped the opening budget out of Remaining Balance until
+      // the next online fetch. Seed from whichever copy has entries.
+      const budgetCache = queryClient.getQueryData<any>(["budget"]);
+      const seed = (cached ?? []).length ? (cached ?? []) : (budgetCache?.opening_transactions ?? []);
       if (active) {
-        setItems(cached ?? []);
-        queryClient.setQueryData(["opening-budget-transactions"], cached ?? []);
-        const cachedTotal = (cached ?? []).reduce((sum, item) => sum + Number(item.amount || 0), 0);
-        queryClient.setQueryData<any>(["budget"], (old: any) => ({
-          ...(old ?? { monthly_amount: 0, spent_this_month: 0 }),
-          opening_amount: cachedTotal,
-          opening_transactions: cached ?? [],
-          purchase_remaining: Math.max(0, cachedTotal - Number(old?.purchase_spent ?? 0)),
-        }));
+        setItems(seed);
+        queryClient.setQueryData(["opening-budget-transactions"], seed);
+        const cachedTotal = seed.reduce((sum: number, item: any) => sum + Number(item.amount || 0), 0);
+        queryClient.setQueryData<any>(["budget"], (old: any) => {
+          // Legacy singleton only (no ledger rows yet): opening budget
+          // is permanent, opening this screen must not wipe it to 0.
+          const legacyOnly = !seed.length && Number(old?.opening_amount ?? 0) !== 0 && !(old?.opening_transactions ?? []).length;
+          const total = legacyOnly ? Number(old.opening_amount) : cachedTotal;
+          return {
+            ...(old ?? { monthly_amount: 0, spent_this_month: 0 }),
+            opening_amount: total,
+            opening_transactions: seed,
+            purchase_remaining: Math.max(0, total - Number(old?.purchase_spent ?? 0)),
+          };
+        });
       }
       try {
-        const latest = await apiRequest<OpeningBudgetTransaction[]>("/opening-budget-transactions");
-        if (active) {
-          await applyItems(latest ?? []);
-          queryClient.setQueryData(["opening-budget-transactions"], latest ?? []);
+        // Offline / pending writes: apiRequest would only echo the local
+        // cache back, and applying it as server truth could erase entries
+        // the cache copy does not have yet. Keep the seeded ledger.
+        if ((await getConnectionMode()) !== "offline" && !(await hasPendingWrites())) {
+          const latest = await apiRequest<OpeningBudgetTransaction[]>("/opening-budget-transactions");
+          if (active) {
+            await applyItems(latest ?? []);
+            queryClient.setQueryData(["opening-budget-transactions"], latest ?? []);
+          }
         }
       } catch {
         // Keep the saved local ledger available when the app is offline.
@@ -99,7 +117,7 @@ export default function OpeningBudgetLedger() {
     if (!validDate) return toast("Enter the date as YYYY-MM-DD", "error");
     setSaving(true);
     try {
-      const body = { amount: Math.round(value * 100) / 100, date, note: note.trim() };
+      const body = { amount: roundMoneyHalfUp(value), date, note: note.trim() };
       if (editingId) {
         const updated = await apiRequest<OpeningBudgetTransaction>(`/opening-budget-transactions/${editingId}`, { method: "PUT", body });
         const next = items.map((item) => item.id === editingId ? { ...item, ...body, ...updated } : item);
@@ -108,7 +126,11 @@ export default function OpeningBudgetLedger() {
         toast("Opening budget transaction updated", "success");
       } else {
         const created = await apiRequest<OpeningBudgetTransaction>("/opening-budget-transactions", { method: "POST", body });
-        const next = [{ ...created, ...body, id: created?.id || `local-opening-budget-${Date.now()}`, created_at: created?.created_at || new Date().toISOString(), pending: created?.pending || false }, ...items];
+        const createdRow = { ...created, ...body, id: created?.id || `local-opening-budget-${Date.now()}`, created_at: created?.created_at || new Date().toISOString(), pending: created?.pending || false };
+        // Replay/duplicate create returns existing row: count once.
+        const next = items.some((item: any) => item.id === createdRow.id || (createdRow.client_id && item.client_id === createdRow.client_id))
+          ? items
+          : [createdRow, ...items];
         await applyItems(next);
         queryClient.setQueryData(["opening-budget-transactions"], next);
         toast(created?.pending ? "Saved offline; will sync when connected" : "Opening budget added", "success");
@@ -157,7 +179,7 @@ export default function OpeningBudgetLedger() {
         <View style={{ padding: 18, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, gap: 6 }}>
           <Text style={{ color: colors.muted, fontSize: 13, fontWeight: "700" }}>Current opening budget total</Text>
           <Text style={{ color: colors.onSurface, fontSize: 28, fontWeight: "900" }}>{money(total)}</Text>
-          <Text style={{ color: colors.muted, fontSize: 12 }}>Each entry adds to All-time Remaining Balance and is counted in a period only when its date falls inside that period.</Text>
+          <Text style={{ color: colors.muted, fontSize: 12 }}>Opening budget counts only once and remains permanent: it is income in its transaction period and carried forward into every later period. Deleting or adding a transaction changes Remaining Balance by exactly that amount.</Text>
         </View>
         {admin && <View style={{ padding: 16, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, gap: 12 }}>
           <Text style={{ color: colors.onSurface, fontSize: 17, fontWeight: "900" }}>{editingId ? "Edit budget transaction" : "Add opening budget"}</Text>

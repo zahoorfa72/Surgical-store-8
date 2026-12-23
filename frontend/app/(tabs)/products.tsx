@@ -8,7 +8,7 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 import { apiRequest } from "@/src/api";
 import { BarcodeScannerModal } from "@/src/components/barcode-scanner";
 import { canManageStore, useAuth } from "@/src/auth";
-import { useProducts, usePurchases, useSales, useStockMovements, useSettings, qk } from "@/src/data";
+import { useProducts, usePurchases, usePurchaseReturns, useReturns, useSales, useStockMovements, useSettings, qk } from "@/src/data";
 import { Product } from "@/src/models";
 import { storage } from "@/src/utils/storage";
 import { Badge, Card, ConfirmModal, EmptyState, IconButton, Loader, ScreenHeader, money, useToast } from "@/src/ui";
@@ -16,6 +16,8 @@ import { makeStyles, useTheme } from "@/src/theme";
 import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
 import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { useAdjustmentHistory, useTransferHistory, adjustmentTotalFor, transferNetFor, historyCount, adjustmentLabel } from "@/src/stock-adjustments";
+import { activeUniqueRows, businessDay, inventoryRetailValue, inventoryValue, productSalesProfit, saleLineProfit } from "@/src/utils/report-math";
 
 const formatDetailDate = (value: string) => new Date(value).toLocaleString();
 
@@ -29,12 +31,16 @@ export default function Products() {
   const { user } = useAuth();
   const staff = canManageStore(user?.role);
 
-  const { data: products, isLoading } = useProducts();
+  const { data: rawProducts, isLoading } = useProducts(); const products = activeUniqueRows(rawProducts ?? []);
   const { data: settings } = useSettings();
-  const { data: purchases = [] } = usePurchases();
-  const { data: sales = [] } = useSales();
+  const { data: rawPurchases = [] } = usePurchases(); const purchases = activeUniqueRows(rawPurchases);
+  const { data: rawSales = [] } = useSales(); const sales = activeUniqueRows(rawSales);
+  const { data: rawReturns = [] } = useReturns(); const returns = activeUniqueRows(rawReturns);
+  const { data: rawPurchaseReturns = [] } = usePurchaseReturns(); const purchaseReturns = activeUniqueRows(rawPurchaseReturns);
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState("All");
+  const [categoriesExpanded, setCategoriesExpanded] = useState(false);
+  const [replenishmentExpanded, setReplenishmentExpanded] = useState(false);
   const [categoryManagerOpen, setCategoryManagerOpen] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
   const [categoryBusy, setCategoryBusy] = useState(false);
@@ -52,6 +58,8 @@ export default function Products() {
   const [scannerOpen, setScannerOpen] = useState(false);
   const [detailsProduct, setDetailsProduct] = useState<Product | null>(null);
   const { data: stockMovements = [] } = useStockMovements(detailsProduct?.id);
+  const { data: adjustmentHistory = [] } = useAdjustmentHistory();
+  const { data: transferHistory = [] } = useTransferHistory();
 
   useFocusEffect(
     useCallback(() => {
@@ -100,14 +108,16 @@ export default function Products() {
     const rangeStart = replenishmentRange === "month"
       ? new Date(now.getFullYear(), now.getMonth(), 1)
       : replenishmentRange === "year" ? new Date(now.getFullYear(), 0, 1) : null;
-    const relevantSales = (sales ?? []).filter((sale) => {
-      const rawDate = sale.transaction_date || sale.created_at;
-      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
-      return Number.isFinite(timestamp) && timestamp > 0 && (!rangeStart || timestamp >= rangeStart.getTime());
+    const rangeEnd = replenishmentRange === "month" ? new Date(now.getFullYear(), now.getMonth() + 1, 1)
+      : replenishmentRange === "year" ? new Date(now.getFullYear() + 1, 0, 1) : null;
+    const relevantSales = (sales ?? []).filter((sale: any) => {
+      const day = businessDay(sale, "transaction_date");
+      const timestamp = day ? new Date(day + "T12:00:00").getTime() : 0;
+      return timestamp > 0 && (!rangeStart || timestamp >= rangeStart.getTime()) && (!rangeEnd || timestamp < rangeEnd.getTime());
     });
     const firstSaleTime = relevantSales.reduce((earliest, sale) => {
-      const rawDate = sale.transaction_date || sale.created_at;
-      const timestamp = rawDate ? new Date(rawDate).getTime() : 0;
+      const day = businessDay(sale as any, "transaction_date");
+      const timestamp = day ? new Date(day + "T12:00:00").getTime() : 0;
       return timestamp > 0 ? Math.min(earliest, timestamp) : earliest;
     }, now.getTime());
     const periodStart = rangeStart?.getTime() ?? firstSaleTime;
@@ -116,6 +126,17 @@ export default function Products() {
     for (const sale of relevantSales) {
       for (const line of sale.items ?? []) {
         soldByProduct[line.product_id] = (soldByProduct[line.product_id] ?? 0) + Number(line.quantity ?? 0);
+      }
+    }
+    // Net off customer returns in the period: returned units are back in
+    // stock and were not really sold, so counting them inflates the
+    // suggested quantity.
+    for (const row of returns ?? []) {
+      const day = businessDay(row as any, "created_at");
+      const timestamp = day ? new Date(day + "T12:00:00").getTime() : 0;
+      if (timestamp <= 0 || (rangeStart && timestamp < rangeStart.getTime()) || (rangeEnd && timestamp >= rangeEnd.getTime())) continue;
+      for (const line of row.items ?? []) {
+        soldByProduct[line.product_id] = Math.max(0, (soldByProduct[line.product_id] ?? 0) - Number(line.quantity ?? 0));
       }
     }
     return (products ?? []).map((product) => {
@@ -129,7 +150,7 @@ export default function Products() {
     }).filter((row) => row.suggestedQuantity > 0)
       .sort((a, b) => b.suggestedQuantity - a.suggestedQuantity)
       ;
-  }, [products, sales, replenishmentRange]);
+  }, [products, sales, returns, replenishmentRange]);
 
   const expiryWatch = useMemo(() => {
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -160,10 +181,10 @@ export default function Products() {
 
   const inventoryFinance = useMemo(() => {
     const rows = products ?? [];
-    const realCostValue = rows.reduce((n, p) => n + (p.cost_layers?.length
-      ? p.cost_layers.reduce((sum, layer) => sum + Number(layer.quantity ?? 0) * Number(layer.unit_cost ?? 0), 0)
-      : Number(p.quantity ?? 0) * Number(p.purchase_price ?? 0)), 0);
-    const realRetailValue = rows.reduce((n, p) => n + Number(p.quantity ?? 0) * Number(p.sale_price ?? 0), 0);
+    // Stored quantity authoritative; layers only weighted-average cost.
+    // Negative stock display value 0, matching report (qty unchanged).
+    const realCostValue = inventoryValue(rows as any[]);
+    const realRetailValue = inventoryRetailValue(rows as any[]);
     return {
       costValue: fakeFinanceDisplay ? fakeDisplayAmount(realCostValue) : realCostValue,
       retailValue: fakeFinanceDisplay ? fakeDisplayAmount(realRetailValue) : realRetailValue,
@@ -280,10 +301,10 @@ export default function Products() {
             <View>
                     <Card style={styles.usageCard}>
                       <View style={styles.financeHead}>
-                        <View style={{ flex: 1 }}>
+                        <Pressable testID="stock-categories-dropdown" style={{ flex: 1 }} onPress={() => setCategoriesExpanded((v) => !v)}>
                           <Text style={styles.financeTitle}>Product categories</Text>
-                          <Text style={styles.financeSub}>Create your own groups and filter stock by category</Text>
-                        </View>
+                          <Text style={styles.financeSub}>{categoriesExpanded ? "Create your own groups and filter stock by category" : `Selected: ${selectedCategory}`}</Text>
+                        </Pressable>
                         <View style={styles.categoryHeaderActions}>
                           {isAdmin ? (
                             <Pressable testID="manage-product-categories" style={styles.manageCategoriesButton} onPress={() => setCategoryManagerOpen(true)}>
@@ -291,8 +312,12 @@ export default function Products() {
                               <Text style={styles.manageCategoriesText}>Manage</Text>
                             </Pressable>
                           ) : !staff ? <MaterialDesignIcons name="shape-outline" size={22} color={colors.brandPrimary} /> : null}
+                          <Pressable testID="stock-categories-chevron" hitSlop={8} onPress={() => setCategoriesExpanded((v) => !v)}>
+                            <MaterialDesignIcons name={categoriesExpanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                          </Pressable>
                         </View>
                       </View>
+                      {categoriesExpanded ? (
                       <View style={styles.categoryChips}>
                         {categoryOptions.map((category) => {
                           const count = category === "All" ? (products ?? []).length : (products ?? []).filter((p) => String(p.category || "General Surgical Supplies") === category).length;
@@ -304,13 +329,19 @@ export default function Products() {
                           );
                         })}
                       </View>
+                      ) : null}
                     </Card>
                     <Card style={styles.usageCard}>
-                      <View style={{ gap: 10, marginBottom: 10 }}>
-                        <View>
+                      <Pressable testID="stock-replenishment-dropdown" style={styles.financeHead} onPress={() => setReplenishmentExpanded((v) => !v)}>
+                        <View style={{ flex: 1 }}>
                           <Text style={styles.financeTitle}>Replenishment suggestions</Text>
-                          <Text style={styles.financeSub}>Based on the selected sales period · target is 30 days of stock plus your low-stock buffer</Text>
+                          <Text style={styles.financeSub}>{replenishmentExpanded ? "Based on the selected sales period · target is 30 days of stock plus your low-stock buffer" : `${replenishmentSuggestions.length} suggestions · ${replenishmentRangeLabel}`}</Text>
                         </View>
+                        <MaterialDesignIcons name={replenishmentExpanded ? "chevron-up" : "chevron-down"} size={22} color={colors.muted} />
+                      </Pressable>
+                      {replenishmentExpanded ? (
+                      <>
+                      <View style={{ gap: 10, marginBottom: 10 }}>
                         <Pressable testID="replenishment-period-dropdown" onPress={() => setReplenishmentDropdownOpen(true)} style={styles.periodDropdownWide}>
                           <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                             <MaterialDesignIcons name="calendar-range" size={18} color={colors.brandPrimary} />
@@ -347,6 +378,8 @@ export default function Products() {
                           </Pressable>
                         </>
                       )}
+                      </>
+                      ) : null}
                     </Card>
 
                     <Card style={styles.usageCard}>
@@ -405,11 +438,9 @@ export default function Products() {
           }
           renderItem={({ item }) => {
             const low = item.quantity <= item.low_stock_threshold;
-            const realStockCost = item.cost_layers?.length
-              ? item.cost_layers.reduce((sum, layer) => sum + Number(layer.quantity ?? 0) * Number(layer.unit_cost ?? 0), 0)
-              : Number(item.quantity ?? 0) * Number(item.purchase_price ?? 0);
+            const realStockCost = inventoryValue([item] as any[]);
             const displayStockCost = fakeFinanceDisplay ? fakeDisplayAmount(realStockCost) : realStockCost;
-            const realMargin = Number(item.quantity ?? 0) * Number(item.sale_price ?? 0) - realStockCost;
+            const realMargin = inventoryRetailValue([item] as any[]) - realStockCost;
             const displayMargin = fakeFinanceDisplay ? fakeDisplayAmount(realMargin) : realMargin;
             return (
               <Pressable
@@ -622,12 +653,36 @@ export default function Products() {
               if (!p) return null;
               const productPurchases = purchases.flatMap((purchase) => purchase.items.filter((line) => line.product_id === p.id).map((line) => ({ purchase, line })));
               const productSales = sales.flatMap((sale) => sale.items.filter((line) => line.product_id === p.id).map((line, index) => ({ sale, line, index })));
+              // Manual history count from ALL recorded movements:
+              // bought - sold + customer returns - supplier returns
+              // + adjustments (signed; lost -, added +) + transfers net.
+              // Previously adjustments/transfers/lost were left out, so an
+              // adjusted product showed a false red difference (N/S:
+              // 127 - 108 = 19 vs stock 35, Difference +16).
+              const boughtQty = productPurchases.reduce((sum, { line }) => sum + Number(line.quantity ?? 0), 0);
+              const soldQty = productSales.reduce((sum, { line }) => sum + Number(line.quantity ?? 0), 0);
+              const customerReturnQty = returns.flatMap((row: any) => (row.items ?? []).filter((line: any) => line.product_id === p.id)).reduce((sum: number, line: any) => sum + Number(line.quantity ?? 0), 0);
+              const supplierReturnQty = purchaseReturns.flatMap((row: any) => (row.items ?? []).filter((line: any) => line.product_id === p.id)).reduce((sum: number, line: any) => sum + Number(line.quantity ?? 0), 0);
+              const productAdjustments = adjustmentHistory.filter((row) => row.product_id === p.id);
+              const adjustmentQty = adjustmentTotalFor(adjustmentHistory, p.id);
+              const productTransfers = transferHistory.filter((row) => row.from_product_id === p.id || row.to_product_id === p.id);
+              const transferQty = transferNetFor(transferHistory, p.id);
+              const historyQty = historyCount({ bought: boughtQty, sold: soldQty, customerReturns: customerReturnQty, supplierReturns: supplierReturnQty, adjustments: adjustmentQty, transfersNet: transferQty });
+              const salesProfit = productSalesProfit(sales as any[], returns as any[], p.id);
+              const lostQty = productAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Math.abs(Number(row.delta ?? 0)), 0);
+              const lostValue = productAdjustments.filter((row) => row.adjustment_type === "lost_product").reduce((sum, row) => sum + Number(row.loss_cost ?? 0), 0);
+              const addedQty = productAdjustments.filter((row) => Number(row.delta ?? 0) > 0).reduce((sum, row) => sum + Number(row.delta ?? 0), 0);
+              const stockDifference = Number(p.quantity ?? 0) - historyQty;
               return (
                 <View style={{ gap: 12 }}>
                   <Card>
                     <Text style={styles.detailTitle}>Current stock</Text>
                     <Text style={styles.detailBig}>{Number(p.quantity ?? 0)} units</Text>
                     <Text style={styles.meta}>Sale price {money(p.sale_price)} · Latest buy {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(p.cost_layers?.[p.cost_layers.length - 1]?.unit_cost ?? p.purchase_price ?? 0)) : Number(p.cost_layers?.[p.cost_layers.length - 1]?.unit_cost ?? p.purchase_price ?? 0))}</Text>
+                    <Text style={styles.meta}>History count: bought {boughtQty} − sold {soldQty} + customer returns {customerReturnQty} − supplier returns {supplierReturnQty} + adjustments {adjustmentQty} + transfers {transferQty} = {historyQty} units</Text>
+                    {Math.abs(stockDifference) > 1e-9 && (
+                      <Text style={[styles.meta, { color: colors.error }]}>Difference {stockDifference > 0 ? "+" : ""}{stockDifference} vs history count. Adjustments, lost/added and transfers below are already counted; if nothing explains it, stock has drifted — do not edit history, report this product.</Text>
+                    )}
                   </Card>
                   <Card>
                     <Text style={styles.detailTitle}>Purchase lots ({productPurchases.length})</Text>
@@ -637,7 +692,7 @@ export default function Products() {
                       return <View key={purchase.id + ":" + line.product_id + ":" + String(line.quantity)} style={styles.detailRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.detailName}>{purchase.ref_no} · {line.quantity} units</Text>
-                          <Text style={styles.meta}>{purchase.supplier_name} · {formatDetailDate(purchase.created_at)}</Text>
+                          <Text style={styles.meta}>{purchase.supplier_name} · {businessDay(purchase as any, "transaction_date") || ""}</Text>
                           {(line.batch_number || line.expiry_date) && (
                             <Text style={styles.meta}>
                               {line.batch_number ? `Batch ${line.batch_number}` : "Batch not recorded"}
@@ -658,11 +713,12 @@ export default function Products() {
                     {productSales.map(({ sale, line, index }) => {
                       const qty = Number(line.quantity ?? 0);
                       const sell = Number(line.unit_price ?? 0);
-                      const profit = fakeFinanceDisplay ? fakeDisplayAmount((sell - Number(line.purchase_price ?? 0)) * qty) : (sell - Number(line.purchase_price ?? 0)) * qty;
+                      const lineProfit = saleLineProfit(sale as any, line as any);
+                      const profit = fakeFinanceDisplay ? fakeDisplayAmount(lineProfit) : lineProfit;
                       return <View key={sale.id + ":" + line.product_id + ":" + String(index)} style={styles.detailRow}>
                         <View style={{ flex: 1 }}>
                           <Text style={styles.detailName}>{sale.invoice_no} · {qty} units</Text>
-                          <Text style={styles.meta}>{sale.customer_name || "Walk-in customer"} · {formatDetailDate(sale.created_at)}</Text>
+                          <Text style={styles.meta}>{sale.customer_name || "Walk-in customer"} · {businessDay(sale as any, "transaction_date") || ""}</Text>
                         </View>
                         <View style={{ alignItems: "flex-end" }}>
                           <Text style={styles.detailValue}>Sell {money(sell * qty)}</Text>
@@ -671,6 +727,51 @@ export default function Products() {
                       </View>;
                     })}
                   </Card>
+                  <Card>
+                    <Text style={styles.detailTitle}>Adjustment, lost &amp; added history ({productAdjustments.length})</Text>
+                    {productAdjustments.length === 0 && <Text style={styles.meta}>No adjustment, lost or added-product entries recorded for this product.</Text>}
+                    {productAdjustments.map((row) => (
+                      <View key={String(row.client_id || row.id)} style={styles.detailRow}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.detailName}>{adjustmentLabel(row)}{row.pending ? " · pending sync" : ""}</Text>
+                          <Text style={styles.meta}>{row.date || (row.created_at ? formatDetailDate(row.created_at) : "")}{row.reason ? ` · ${row.reason}` : ""}</Text>
+                          {row.adjustment_type === "lost_product" && <Text style={styles.meta}>Loss value {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(row.loss_cost ?? 0)) : Number(row.loss_cost ?? 0))}</Text>}
+                          {row.adjustment_type === "profit_product" && <Text style={styles.meta}>Added stock value {money(fakeFinanceDisplay ? fakeDisplayAmount(Number(row.profit_value ?? row.loss_cost ?? 0)) : Number(row.profit_value ?? row.loss_cost ?? 0))}</Text>}
+                        </View>
+                        <Text style={[styles.detailValue, { color: Number(row.delta ?? 0) >= 0 ? colors.success : colors.error }]}>
+                          {Number(row.delta ?? 0) > 0 ? "+" : ""}{Number(row.delta ?? 0)}
+                        </Text>
+                      </View>
+                    ))}
+                  </Card>
+                  <Card>
+                    <Text style={styles.detailTitle}>Transfer history ({productTransfers.length})</Text>
+                    {productTransfers.length === 0 && <Text style={styles.meta}>No stock transfers recorded for this product.</Text>}
+                    {productTransfers.map((row) => {
+                      const incoming = row.to_product_id === p.id;
+                      const otherId = incoming ? row.from_product_id : row.to_product_id;
+                      const otherName = (products ?? []).find((x) => x.id === otherId)?.name || "another product";
+                      return (
+                        <View key={String(row.client_id || row.id)} style={styles.detailRow}>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.detailName}>{incoming ? `Transfer in from ${otherName}` : `Transfer out to ${otherName}`}{row.pending ? " · pending sync" : ""}</Text>
+                            <Text style={styles.meta}>{row.created_at ? formatDetailDate(row.created_at) : ""}{row.reason ? ` · ${row.reason}` : ""}</Text>
+                          </View>
+                          <Text style={[styles.detailValue, { color: incoming ? colors.success : colors.error }]}>
+                            {incoming ? "+" : "-"}{Number(row.quantity ?? 0)}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </Card>
+                  {!grossHidden && (
+                    <Card>
+                      <Text style={styles.detailTitle}>Product profit history</Text>
+                      <Text style={styles.meta}>Profit from sales of this product (net of bill discount and customer returns): {money(fakeFinanceDisplay ? fakeDisplayAmount(salesProfit) : salesProfit)}</Text>
+                      <Text style={styles.meta}>Lost/damaged: {lostQty} units · loss value {money(fakeFinanceDisplay ? fakeDisplayAmount(lostValue) : lostValue)}</Text>
+                      <Text style={styles.meta}>Added by adjustment/added-product: {addedQty} units</Text>
+                    </Card>
+                  )}
                   <Card>
                     <Text style={styles.detailTitle}>Stock movement history</Text>
                     {stockMovements.filter((movement) => movement.product_id === p.id).length === 0 && (

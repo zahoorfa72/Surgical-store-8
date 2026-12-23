@@ -7,15 +7,16 @@ import { MaterialDesignIcons } from "@react-native-vector-icons/material-design-
 
 import { apiRequest } from "@/src/api";
 import { storage } from "@/src/utils/storage";
-import { useSales, useReturns, qk } from "@/src/data";
+import { useSales, useReturns, useParties, qk } from "@/src/data";
 import { isAdmin, useAuth } from "@/src/auth";
 import { Sale } from "@/src/models";
 import { ConfirmModal, EmptyState, Loader, ScreenHeader, formatTransactionDateTime, money, transactionDateIso, useToast } from "@/src/ui";
 import { makeStyles, useTheme } from "@/src/theme";
-import { useFakeFinanceDisplay, fakeDisplayAmount } from "@/src/utils/finance-display";
+import { useFakeFinanceDisplay, fakeDisplayAmount, fakeReportProfit } from "@/src/utils/finance-display";
 import { useProfitVisibility } from "@/src/security/finance-security";
-import { ProfitVisibilityToggle } from "@/src/components/profit-visibility-toggle";
-import { fuzzyFilter } from "@/src/utils/fuzzy-search";
+import { nameSearchFilter } from "@/src/utils/fuzzy-search";
+import { activeUniqueRows, effectiveSaleDiscount, returnProfit, saleProfit } from "@/src/utils/report-math";
+import { partyNameMap, resolvePartyName, sortNewestFirst } from "@/src/utils/ledger-groups";
 
 // Shared sales/receipt list used by the Receipts tab (cashier) and the
 // Sales history modal (staff). Admins get inline edit/delete.
@@ -32,8 +33,14 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
   const admin = isAdmin(user?.role);
   const cashier = user?.role === "cashier";
 
-  const { data: sales, isLoading } = useSales();
-  const { data: returns } = useReturns();
+  const { data: rawSales, isLoading } = useSales(); const sales = activeUniqueRows(rawSales ?? []);
+  const { data: rawReturns } = useReturns(); const returns = activeUniqueRows(rawReturns ?? []);
+  const { data: customerParties } = useParties("customer");
+  const customerNamesById = useMemo(() => partyNameMap(customerParties ?? []), [customerParties]);
+  const customerDisplayName = (sale: Sale) => resolvePartyName({
+    id: (sale as any).customer_id, partiesById: customerNamesById,
+    snapshots: [sale.customer_name], fallback: "Walk-in customer",
+  });
   const [showSellProfitDiscount, setShowSellProfitDiscount] = useState(true);
   useFocusEffect(useCallback(() => {
     let active = true;
@@ -63,7 +70,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
     const m: Record<string, number> = {};
     for (const r of returns ?? []) {
       if (!r.sale_id) continue;
-      m[r.sale_id] = (m[r.sale_id] ?? 0) + Number(r.refund_profit ?? 0);
+      m[r.sale_id] = (m[r.sale_id] ?? 0) + returnProfit(r as any);
     }
     return m;
   }, [returns]);
@@ -72,16 +79,17 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
     const q = search.trim().toLowerCase();
     const d = date.trim();
     const validDate = /^\d{4}-\d{2}-\d{2}$/.test(d);
-    const searchFiltered = fuzzyFilter(
+    const searchFiltered = nameSearchFilter(
       sales ?? [],
       q,
-      [(s) => s.invoice_no, (s) => s.customer_name],
+      [(s) => s.invoice_no, (s) => customerDisplayName(s), (s) => s.customer_name],
     );
-    return searchFiltered.filter((s) => {
+    // Newest sale on top, old below, search/date filters keep that order.
+    return sortNewestFirst(searchFiltered.filter((s) => {
       const matchesDate = !validDate || transactionDateIso(s.transaction_date, s.created_at) === d;
       return matchesDate;
-    });
-  }, [sales, search, date]);
+    }));
+  }, [sales, search, date, customerNamesById]);
 
   const doDelete = async () => {
     if (!toDelete) return;
@@ -138,13 +146,6 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
         />
         {!!date && <Pressable onPress={() => setDate("")}><Text style={styles.clearDate}>Clear</Text></Pressable>}
       </View>
-      <View style={styles.profitVisibilityRow} testID="receipt-profit-visibility">
-        <Text style={styles.profitVisibilityLabel}>
-          {grossHidden ? "Sale profit is hidden" : "Sale profit is visible"}
-        </Text>
-        <ProfitVisibilityToggle kind="gross" />
-      </View>
-
       {isLoading ? (
         <Loader />
       ) : (
@@ -165,19 +166,12 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
             const refunded = refundBySale[item.id] ?? 0;
             const refundedProfit = refundProfitBySale[item.id] ?? 0;
             const net = Math.max(0, Number(item.total ?? 0) - refunded);
-            const storedProfit = Number(item.profit);
-            const itemCost = (item.items ?? []).reduce((sum: number, line: any) => {
-              const quantity = Math.max(0, Number(line.quantity ?? 0));
-              const unitCost = Math.max(0, Number(line.purchase_price ?? 0));
-              const lineCost = Number.isFinite(Number(line.line_cogs))
-                ? Math.max(0, Number(line.line_cogs))
-                : quantity * unitCost;
-              return sum + lineCost;
-            }, 0);
-            const originalProfit = item.profit !== null && item.profit !== undefined && Number.isFinite(storedProfit)
-              ? storedProfit
-              : Number(item.total ?? 0) - Number(item.cogs ?? itemCost);
-            const saleProfit = originalProfit - refundedProfit;
+            // Use the shared accounting helper so discounted net sales and
+            // recorded COGS take precedence over any stale stored profit.
+            // The helper retains stored profit only for legacy rows without COGS.
+            const originalProfit = saleProfit(item as any);
+            const netSaleProfit = originalProfit - refundedProfit;
+            const displayedSaleProfit = fakeFinanceDisplay ? fakeReportProfit({ revenue: net }) : netSaleProfit;
             return (
               <Pressable
                 testID={`receipt-row-${item.id}`}
@@ -204,7 +198,7 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                     )}
                   </View>
                   <Text style={styles.meta}>
-                    {item.customer_name} · {formatTransactionDateTime(item.transaction_date, item.created_at)}
+                    {customerDisplayName(item)} · {formatTransactionDateTime(item.transaction_date, item.created_at)}
                   </Text>
                   <Text style={styles.sub}>
                     {item.items.length} item(s) · by {item.cashier_name}
@@ -213,12 +207,12 @@ export function SalesListView({ onBack }: { onBack?: () => void }) {
                     <View style={styles.financeDetails} testID={`sale-profit-discount-${item.id}`}>
                       {showSellProfitDiscount && (
                         <Text style={styles.finance}>
-                          Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(item.discount ?? 0) : item.discount ?? 0)}
+                          Discount {money(fakeFinanceDisplay ? fakeDisplayAmount(effectiveSaleDiscount(item as any)) : effectiveSaleDiscount(item as any))}
                         </Text>
                       )}
                       {!grossHidden && (
                         <Text style={styles.saleProfit} testID={`sale-profit-${item.id}`}>
-                          Profit {money(fakeFinanceDisplay ? fakeDisplayAmount(saleProfit) : saleProfit)}
+                          Profit {money(displayedSaleProfit)}
                         </Text>
                       )}
                     </View>
@@ -299,8 +293,6 @@ const useStyles = makeStyles((colors) => ({
   searchInput: { flex: 1, fontSize: 15, color: colors.onSurface },
   dateWrap: { flexDirection: "row", alignItems: "center", gap: 8, marginHorizontal: 16, marginTop: 8, paddingHorizontal: 14, height: 44, borderRadius: 12, backgroundColor: colors.surfaceTertiary, borderWidth: 1, borderColor: colors.border },
   clearDate: { color: colors.brandPrimary, fontWeight: "800", fontSize: 13 },
-  profitVisibilityRow: { marginHorizontal: 16, marginTop: 8, minHeight: 34, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8 },
-  profitVisibilityLabel: { fontSize: 11, fontWeight: "700", color: colors.muted },
   row: {
     flexDirection: "row",
     alignItems: "center",

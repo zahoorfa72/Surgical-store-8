@@ -193,7 +193,7 @@ export async function enhanceOrderLinesWithAI(
               properties: {
                 lineIndex: { type: "integer" },
                 productName: { type: "string" },
-                quantity: { type: "integer" },
+                quantity: { type: "number" },
               },
               required: ["lineIndex", "productName", "quantity"],
             },
@@ -214,7 +214,7 @@ export async function enhanceOrderLinesWithAI(
       if (!validNames.has(item.productName)) continue;
       const index = Math.floor(Number(item.lineIndex));
       if (index < 0 || index >= lines.length) continue;
-      const qty = Math.max(1, Math.floor(Number(item.quantity) || quantityFromLine(lines[index]) || 1));
+      const qty = Number(item.quantity) > 0 ? Number(item.quantity) : (quantityFromLine(lines[index]) || 1);
       corrections.set(index, `${qty} x ${item.productName}`);
     }
 
