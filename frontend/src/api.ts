@@ -288,6 +288,7 @@ function consumeCostLayers(
   quantity: number,
   fallbackUnitCost = 0,
   stockBefore?: number,
+  allowNegativeStock = false,
 ): { layers: any[]; totalCost: number; usedLayers: any[] } {
   let remaining = Math.max(0, Number(quantity) || 0);
   let totalCost = 0;
@@ -318,7 +319,7 @@ function consumeCostLayers(
     usedLayers.push({ quantity: remaining, unit_cost: unitCost, purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false, cost_unverified: true, cost_issue: "stock_exceeds_known_cost_layers" });
     totalCost += remaining * unitCost;
   }
-  const marked = stockBefore === undefined ? usedLayers : markNegativePending(usedLayers, stockBefore, Number(quantity || 0));
+  const marked = stockBefore === undefined ? usedLayers : markNegativePending(usedLayers, stockBefore, Number(quantity || 0), allowNegativeStock);
   return { layers: next, totalCost, usedLayers: marked };
 }
 
@@ -1226,7 +1227,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         const unitPrice = Number(it.unit_price ?? 0);
         const layers = workingLayers.get(pid) ?? ensureCostLayers(product);
         const stockBefore = workingStock.get(pid) ?? Number(product?.quantity ?? 0);
-        const consumed = consumeCostLayers(layers, qty, Number(product?.purchase_price ?? 0), stockBefore);
+        const consumed = consumeCostLayers(layers, qty, Number(product?.purchase_price ?? 0), stockBefore, !!body.allow_negative_stock);
         workingStock.set(pid, stockBefore - qty);
         workingLayers.set(pid, consumed.layers);
         soldByProduct.set(pid, (soldByProduct.get(pid) ?? 0) + qty);
@@ -1378,7 +1379,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
               const qty = Number(newItem.quantity ?? 0);
               const price = Number(newItem.unit_price ?? 0);
               const stockBefore = Number(product.quantity ?? 0) + oldQty - newQty;
-              const consumed = consumeCostLayers(layers, qty, Number(product.purchase_price ?? 0), stockBefore);
+              const consumed = consumeCostLayers(layers, qty, Number(product.purchase_price ?? 0), stockBefore, !!body.allow_negative_stock);
               layers = consumed.layers;
               newQty += qty;
               newCogsExact += consumed.totalCost;

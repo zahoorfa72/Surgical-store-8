@@ -3014,7 +3014,7 @@ async def create_sale(body: SaleIn, user: AnyUser):
         next_layers, line_cogs, cost_layers_used = _consume_cost_layers_with_breakdown(
             layers, float(it.quantity), float(p.get("purchase_price", 0) or 0)
         )
-        cost_layers_used = mark_negative_pending(cost_layers_used, stock_before, float(it.quantity))
+        cost_layers_used = mark_negative_pending(cost_layers_used, stock_before, float(it.quantity), allow_negative_stock=bool(body.allow_negative_stock))
         working_stock_qty[it.product_id] = stock_before - float(it.quantity)
         if any(layer.get("cost_unverified") for layer in cost_layers_used):
             raise HTTPException(
@@ -3375,7 +3375,7 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             float(it.quantity),
             float(product.get("purchase_price", 0) or 0),
         )
-        cost_layers_used = mark_negative_pending(cost_layers_used, available, float(it.quantity))
+        cost_layers_used = mark_negative_pending(cost_layers_used, available, float(it.quantity), allow_negative_stock=bool(body.allow_negative_stock))
         # Never commit an edited invoice using a guessed or otherwise
         # unverified purchase cost for positive stock. The below-zero
         # portion is pending and repriced by the completing purchase.

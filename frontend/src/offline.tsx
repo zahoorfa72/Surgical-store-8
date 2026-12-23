@@ -220,8 +220,8 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
       const take = Math.min(left, Math.max(0, Number(layer.quantity) || 0));
       if (take > 1e-9) {
         const unitCost = Math.max(0, Number(layer.unit_cost) || 0);
-        if (layer.cost_unverified === true) {
-          throw new Error(`Cannot complete this offline sale for ${p.name}: the FIFO purchase cost is unverified. Reconnect and reconcile its purchase lots first.`);
+        if (layer.cost_unverified === true && !body.allow_negative_stock) {
+          throw new Error(`Cannot complete this offline sale for ${p.name}: the FIFO purchase cost is unverified. Enable "Allow out-of-stock / negative stock sale" or restock direct from sale.`);
         }
         costLayersUsed.push({ ...layer, quantity: take, unit_cost: unitCost });
         cogs += take * unitCost;
@@ -239,7 +239,7 @@ async function buildLocalSale(body: any, cashierName: string): Promise<Sale> {
     }
     workingStock.set(it.product_id, stockBefore - Number(it.quantity || 0));
     workingLayers.set(it.product_id, layers);
-    const markedLayers = markNegativePending(costLayersUsed, stockBefore, Number(it.quantity || 0));
+    const markedLayers = markNegativePending(costLayersUsed, stockBefore, Number(it.quantity || 0), !!body.allow_negative_stock);
     return { product_id: it.product_id, name: p?.name ?? "Item", quantity: it.quantity, unit_price: it.unit_price, purchase_price: Number(it.quantity) > 0 ? cogs / Number(it.quantity) : 0, line_cogs: roundMoneyHalfUp(cogs), line_total: roundMoneyHalfUp(it.quantity * it.unit_price), cost_layers_used: markedLayers };
   });
   const subtotal = items.reduce((s: number, i: any) => s + i.line_total, 0);

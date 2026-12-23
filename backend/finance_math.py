@@ -769,7 +769,7 @@ def is_allocated_segment(seg) -> bool:
     return bool(seg.get("allocated_negative_stock"))
 
 
-def mark_negative_pending(used_layers, stock_before: float, quantity: float) -> list[dict[str, Any]]:
+def mark_negative_pending(used_layers, stock_before: float, quantity: float, allow_negative_stock: bool = False) -> list[dict[str, Any]]:
     """Split the fallback (unverified) tail of a sale's used layers into
     genuinely unverified positive stock vs pending negative stock.
 
@@ -778,7 +778,11 @@ def mark_negative_pending(used_layers, stock_before: float, quantity: float) -> 
     stock -6, sell 2 more -> 2 pending. Missing layers for positive
     stock stay cost_unverified so the caller still blocks guessing.
     """
-    pending_qty = max(0.0, _finite(quantity) - max(0.0, _finite(stock_before)))
+    # Checkbox ON: every unknown-cost unit is pending (0 stock, and low
+    # stock whose lots are missing/unverified) so sale is not blocked;
+    # direct restock reprices it. Checkbox OFF: only below-zero units.
+    unverified_qty = sum(_seg_qty(seg) for seg in used_layers if seg.get("cost_unverified"))
+    pending_qty = unverified_qty if allow_negative_stock else max(0.0, _finite(quantity) - max(0.0, _finite(stock_before)))
     if pending_qty <= 1e-9:
         return [dict(seg) for seg in used_layers]
     result: list[dict[str, Any]] = []
