@@ -67,6 +67,11 @@ try:
         return_profit,
         opening_budget_movement,
         zero_cost_audit,
+        mark_negative_pending,
+        allocate_purchase_to_pending,
+        deallocate_purchase_from_sales,
+        allocated_quantity,
+        is_pending_segment,
     )
 except ImportError:
     from finance_math import (
@@ -92,6 +97,11 @@ except ImportError:
         return_profit,
         opening_budget_movement,
         zero_cost_audit,
+        mark_negative_pending,
+        allocate_purchase_to_pending,
+        deallocate_purchase_from_sales,
+        allocated_quantity,
+        is_pending_segment,
     )
 
 ROOT_DIR = Path(__file__).parent
@@ -831,6 +841,8 @@ def _remove_cost_layer_composition(layers: list, used_layers: list) -> list:
     """Remove exact returned lots; never substitute another purchase lot at a similar cost."""
     result = [{**layer, "quantity": max(0.0, float(layer.get("quantity", 0) or 0))} for layer in layers]
     for used in used_layers or []:
+        if is_pending_segment(used):
+            continue  # pending units were never in stock layers
         remaining = max(0.0, float(used.get("quantity", 0) or 0))
         unit_cost = max(0.0, float(used.get("unit_cost", 0) or 0))
         purchase_id = str(used.get("purchase_id") or "")
@@ -863,7 +875,9 @@ def _remove_cost_layer_composition(layers: list, used_layers: list) -> list:
 async def _save_cost_layers(product_id: str, layers: list):
     clean = [
         {"quantity": round(float(x.get("quantity", 0)), 8), "unit_cost": round(float(x.get("unit_cost", 0)), 8), "purchase_id": x.get("purchase_id"), "batch_number": x.get("batch_number", ""), "expiry_date": x.get("expiry_date"), "non_expiring": bool(x.get("non_expiring", False)),
-         **({"cost_unverified": True, "cost_issue": x.get("cost_issue") or "unverified_cost"} if x.get("cost_unverified") else {})}
+         **({"cost_unverified": True, "cost_issue": x.get("cost_issue") or "unverified_cost"} if x.get("cost_unverified") else {}),
+         **({"pending_negative_stock": True, "provisional_unit_cost": x.get("provisional_unit_cost")} if x.get("pending_negative_stock") else {}),
+         **({"allocated_negative_stock": True, "provisional_unit_cost": x.get("provisional_unit_cost")} if x.get("allocated_negative_stock") else {})}
         for x in layers if float(x.get("quantity", 0) or 0) > 1e-9
     ]
     await db.products.update_one(
@@ -963,6 +977,65 @@ def _remove_purchase_lot(layers: list, quantity: float, purchase_id: str) -> lis
     return [layer for layer in result if float(layer.get("quantity", 0) or 0) > 1e-9]
 
 
+
+async def _load_sales_returns():
+    sales = await db.sales.find({"deleted": {"$ne": True}}).to_list(None)
+    returns = await db.returns.find({"deleted": {"$ne": True}}).to_list(None)
+    return sales, returns
+
+
+async def _persist_reallocated(sales, returns) -> None:
+    for sale in sales:
+        if sale.pop("_pending_reallocated", None):
+            await db.sales.update_one(
+                {"_id": sale["_id"]},
+                {"$set": {"items": sale.get("items", []), "cogs": sale.get("cogs", 0),
+                          "profit": sale.get("profit", 0), "edited_at": now_iso()}},
+            )
+    for ret in returns:
+        if ret.pop("_pending_reallocated", None):
+            await db.returns.update_one(
+                {"_id": ret["_id"]},
+                {"$set": {"items": ret.get("items", []), "refund_cogs": ret.get("refund_cogs", 0),
+                          "refund_profit": ret.get("refund_profit", 0), "edited_at": now_iso()}},
+            )
+
+
+async def _allocate_stock_in(product_id: str, quantity: float, unit_cost: float, purchase_id,
+                             batch_number: str = "", expiry_date=None, non_expiring: bool = False,
+                             legacy_unverified: bool = False) -> float:
+    """Allocate stock-in units to pending negative sales; return residual
+    quantity that should become a stock layer. Cotton: buy 6 @250 against
+    -6 pending allocates 6, residual 0, profit +300 -> -300."""
+    sales, returns = await _load_sales_returns()
+    allocated = allocate_purchase_to_pending(
+        sales, returns, product_id=str(product_id), quantity=float(quantity),
+        unit_cost=float(unit_cost), purchase_id=purchase_id,
+        batch_number=batch_number or "", expiry_date=expiry_date,
+        non_expiring=bool(non_expiring), legacy_unverified=legacy_unverified,
+    )
+    if allocated > 1e-9:
+        await _persist_reallocated(sales, returns)
+    return max(0.0, float(quantity) - allocated)
+
+
+async def _deallocate_stock_in(purchase_id, product_id: str = "", quantity=None, unit_cost=None) -> float:
+    sales, returns = await _load_sales_returns()
+    deallocated = deallocate_purchase_from_sales(
+        sales, returns, purchase_id=purchase_id, product_id=product_id,
+        quantity=quantity, unit_cost=unit_cost,
+    )
+    if deallocated > 1e-9:
+        await _persist_reallocated(sales, returns)
+    return deallocated
+
+
+async def _allocated_qty(purchase_id, product_id: str = "", unit_cost=None) -> float:
+    sales, returns = await _load_sales_returns()
+    return allocated_quantity(sales, returns, purchase_id=purchase_id,
+                              product_id=product_id, unit_cost=unit_cost)
+
+
 async def _migrate_legacy_cost_layers() -> dict:
     """Reconstruct cost lots for existing products from historical transactions."""
     products = await db.products.find({"deleted": {"$ne": True}}).to_list(None)
@@ -985,6 +1058,38 @@ async def _migrate_legacy_cost_layers() -> dict:
     for ret in purchase_returns:
         for it in ret.get("items", []) or []:
             events.setdefault(str(it.get("product_id")), []).append((ret.get("created_at", ""), "purchase_return", float(it.get("quantity", 0) or 0), float(it.get("unit_cost", 0) or 0)))
+    # Historical negative-stock repair: a purchase that filled negative
+    # stock before pending markers existed left a phantom layer while
+    # the sale kept old-price profit (cotton +300 instead of -300).
+    # Allocate excess layers to legacy unverified/pending sale segments
+    # oldest-first, once; allocated segments are never repriced again.
+    for product in products:
+        pid = str(product["_id"])
+        target_qty = float(product.get("quantity", 0) or 0)
+        layers = product.get("cost_layers") or []
+        layered = sum(float(x.get("quantity", 0) or 0) for x in layers)
+        excess = layered - max(0.0, target_qty)
+        if excess <= 1e-9:
+            continue
+        remaining_excess = excess
+        kept = []
+        for layer in layers:
+            layer_qty = float(layer.get("quantity", 0) or 0)
+            if remaining_excess > 1e-9:
+                take = min(layer_qty, remaining_excess)
+                if take > 1e-9:
+                    await _allocate_stock_in(
+                        pid, take, float(layer.get("unit_cost", 0) or 0),
+                        layer.get("purchase_id"), layer.get("batch_number", ""),
+                        layer.get("expiry_date"), layer.get("non_expiring", False),
+                        legacy_unverified=True,
+                    )
+                    remaining_excess -= take
+                    layer_qty -= take
+            if layer_qty > 1e-9:
+                kept.append({**layer, "quantity": layer_qty})
+        product["cost_layers"] = kept
+        await _save_cost_layers(pid, kept)
     migrated = 0
     reconciled = 0
     for product in products:
@@ -1794,7 +1899,10 @@ async def create_inventory_adjustment(body: InventoryAdjustmentIn, user: Staff):
         )
     else:
         unit_cost = max(0.0, float(body.loss_cost or 0) / delta) if body.loss_cost > 0 else max(0.0, float(product.get("purchase_price", 0) or 0))
-        layers = _append_cost_layer(layers, delta, unit_cost, None)
+        # Added stock covering negative stock settles pending cost first.
+        allocation_key = f"adjustment:{body.client_id}" if body.client_id else None
+        residual = await _allocate_stock_in(body.product_id, delta, unit_cost, allocation_key)
+        layers = _append_cost_layer(layers, residual, unit_cost, None)
         loss_cost = money_round(delta * unit_cost)
     next_qty = current + delta
     ts = now_iso()
@@ -2149,8 +2257,18 @@ async def create_stock_transfer(body: StockTransferIn, user: Staff):
     await db.products.update_one({"_id": ObjectId(source["_id"])}, {"$set": {
         "quantity": round(float(source.get("quantity", 0)) - qty, 8), "cost_layers": kept_layers, "updated_at": ts
     }})
+    # Transfer-in covering negative target stock settles pending cost.
+    residual_layers = []
+    for layer in moved_layers:
+        residual = await _allocate_stock_in(
+            body.to_product_id, float(layer.get("quantity", 0) or 0),
+            float(layer.get("unit_cost", 0) or 0), f"transfer:{body.client_id}" if body.client_id else None,
+            layer.get("batch_number", ""), layer.get("expiry_date"), layer.get("non_expiring", False),
+        )
+        if residual > 1e-9:
+            residual_layers.append({**layer, "quantity": residual})
     await db.products.update_one({"_id": ObjectId(target["_id"])}, {"$set": {
-        "quantity": round(float(target.get("quantity", 0)) + qty, 8), "cost_layers": [*target_layers, *moved_layers], "updated_at": ts
+        "quantity": round(float(target.get("quantity", 0)) + qty, 8), "cost_layers": [*target_layers, *residual_layers], "updated_at": ts
     }})
     await db.stock_transfers.insert_one({
         "from_product_id": body.from_product_id, "to_product_id": body.to_product_id, "quantity": qty, "client_id": body.client_id,
@@ -2715,21 +2833,13 @@ async def delete_opening_budget_transaction(transaction_id: str, _: AdminOnly):
 
 
 async def _enforce_opening_budget_cap(new_total: float, exclude_purchase_id: Optional[str] = None) -> None:
-    """The opening purchase budget cap that purchase EDIT already enforced,
-    applied identically on purchase CREATE. Before, creating a purchase
-    could spend past the cap and only a later edit was blocked."""
-    # Ledger total, but never below a legacy singleton value that predates
-    # the ledger (the old edit-time cap read the singleton).
-    opening_budget = await _opening_budget_total()
-    if opening_budget <= 0:
-        return
-    query: dict = {"deleted": {"$ne": True}}
-    if exclude_purchase_id:
-        query["_id"] = {"$ne": ObjectId(exclude_purchase_id)}
-    purchase_docs = await db.purchases.find(query).to_list(None)
-    already_spent = sum(float(doc.get("total", 0) or 0) for doc in purchase_docs)
-    if already_spent + float(new_total or 0) > opening_budget + 0.0001:
-        raise HTTPException(status_code=400, detail=f"Purchase exceeds remaining opening budget of {max(0.0, opening_budget - already_spent):.2f}")
+    """Opening budget must NEVER block a purchase (user screenshot
+    2026-12-23: "Purchase exceeds remaining opening budget of 0.00"
+    blocked Cotton 6 @ Rs250 = Rs1,500 completing negative stock).
+    Opening budget is the Remaining Balance opening fund counted once
+    (Rs178,100); purchases are funded by sales/supplier credit too.
+    Kept as a no-op so create/edit/offline paths can never re-block."""
+    return None
 
 
 @api.get("/budget")
@@ -2877,6 +2987,7 @@ async def create_sale(body: SaleIn, user: AnyUser):
     subtotal = 0.0
     cogs = 0.0
     working_cost_layers = {}
+    working_stock_qty = {}
     for it in body.items:
         if not ObjectId.is_valid(it.product_id):
             raise HTTPException(status_code=400, detail="Invalid product in cart")
@@ -2894,11 +3005,17 @@ async def create_sale(body: SaleIn, user: AnyUser):
         layers = working_cost_layers.get(it.product_id)
         if layers is None:
             layers = await _ensure_cost_layers(p)
+            working_stock_qty[it.product_id] = available
+        stock_before = working_stock_qty[it.product_id]
         # Value every sold unit, including the portion that takes stock below zero,
         # at FIFO cost where available and the product purchase price as fallback.
+        # The below-zero portion is pending: its provisional old-price cost
+        # is repriced when the completing purchase arrives (cotton +300 -> -300).
         next_layers, line_cogs, cost_layers_used = _consume_cost_layers_with_breakdown(
             layers, float(it.quantity), float(p.get("purchase_price", 0) or 0)
         )
+        cost_layers_used = mark_negative_pending(cost_layers_used, stock_before, float(it.quantity))
+        working_stock_qty[it.product_id] = stock_before - float(it.quantity)
         if any(layer.get("cost_unverified") for layer in cost_layers_used):
             raise HTTPException(
                 status_code=409,
@@ -3027,6 +3144,8 @@ async def delete_sale(sale_id: str, _: AdminOnly):
             original_layers = _sale_item_cost_layers(it)
             restore_layers = _cost_layer_slice(original_layers, skip_returned, restore)
             for lot in restore_layers:
+                if is_pending_segment(lot):
+                    continue
                 layers = _append_cost_layer(
                     layers,
                     float(lot.get("quantity", 0) or 0),
@@ -3220,6 +3339,8 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             restore_qty += old_item_qty
             original_layers = _sale_item_cost_layers(old_item)
             for lot in original_layers:
+                if is_pending_segment(lot):
+                    continue
                 layers = _append_cost_layer(
                     layers,
                     float(lot.get("quantity", 0) or 0),
@@ -3254,8 +3375,10 @@ async def edit_sale(sale_id: str, body: SaleIn, user: AnyUser):
             float(it.quantity),
             float(product.get("purchase_price", 0) or 0),
         )
+        cost_layers_used = mark_negative_pending(cost_layers_used, available, float(it.quantity))
         # Never commit an edited invoice using a guessed or otherwise
-        # unverified purchase cost. This also catches negative-stock fallback.
+        # unverified purchase cost for positive stock. The below-zero
+        # portion is pending and repriced by the completing purchase.
         if any(bool(layer.get("cost_unverified", False)) for layer in cost_layers_used):
             raise HTTPException(
                 status_code=400,
@@ -3540,7 +3663,13 @@ async def create_purchase(body: PurchaseIn, user: Staff):
     for it in body.items:
         product = await db.products.find_one({"_id": ObjectId(it.product_id), "deleted": {"$ne": True}})
         layers = await _ensure_cost_layers(product or {})
-        layers = _append_cost_layer(layers, it.quantity, it.unit_cost, oid(doc["_id"]), it.batch_number, it.expiry_date, it.non_expiring)
+        # Completing negative stock reprices the pending sale first;
+        # only the residual becomes a stock layer (no phantom lot).
+        residual = await _allocate_stock_in(
+            it.product_id, float(it.quantity), float(it.unit_cost), oid(doc["_id"]),
+            it.batch_number, it.expiry_date, it.non_expiring,
+        )
+        layers = _append_cost_layer(layers, residual, it.unit_cost, oid(doc["_id"]), it.batch_number, it.expiry_date, it.non_expiring)
         await db.products.update_one(
             {"_id": ObjectId(it.product_id)},
             {"$inc": {"quantity": it.quantity},
@@ -3586,10 +3715,13 @@ async def delete_purchase(purchase_id: str, _: AdminOnly):
         if required <= 0:
             continue
         prod = await db.products.find_one({"_id": ObjectId(product_id)})
-        if not prod or float(prod.get("quantity", 0) or 0) + 1e-9 < required:
+        # Units allocated to pending negative sales are this purchase's
+        # units too, even though they are not in stock layers.
+        allocated = await _allocated_qty(purchase_id, product_id)
+        if not prod or float(prod.get("quantity", 0) or 0) + allocated + 1e-9 < required:
             raise HTTPException(status_code=400, detail="Cannot delete purchase: stock has already been used")
         layers = await _ensure_cost_layers(prod)
-        if _purchase_lot_quantity(layers, purchase_id) + 1e-9 < required:
+        if _purchase_lot_quantity(layers, purchase_id) + allocated + 1e-9 < required:
             raise HTTPException(status_code=400, detail="Cannot delete purchase safely: its original stock lot has been used or cannot be reconciled. Other lots were left untouched.")
     # Reverse each product's purchase lot once. Aggregate duplicate lines first:
     # supplier returns are tracked by product, not by individual duplicate line.
@@ -3598,7 +3730,10 @@ async def delete_purchase(purchase_id: str, _: AdminOnly):
             continue
         prod = await db.products.find_one({"_id": ObjectId(product_id)})
         layers = await _ensure_cost_layers(prod or {})
-        layers = _remove_purchase_lot(layers, net_in, purchase_id)
+        lot_qty = _purchase_lot_quantity(layers, purchase_id)
+        # Deallocate first: sale profit returns to provisional pending.
+        await _deallocate_stock_in(purchase_id, product_id, quantity=max(0.0, net_in - lot_qty))
+        layers = _remove_purchase_lot(layers, min(net_in, lot_qty), purchase_id)
         await db.products.update_one(
             {"_id": ObjectId(product_id)},
             {"$inc": {"quantity": -net_in}, "$set": {"cost_layers": layers, "updated_at": now_iso()}},
@@ -3636,11 +3771,12 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
     full_lot_available = True
     for product_id, required in required_by_product.items():
         prod = await db.products.find_one({"_id": ObjectId(product_id), "deleted": {"$ne": True}})
-        if not prod or float(prod.get("quantity", 0) or 0) + 1e-9 < required:
+        allocated = await _allocated_qty(purchase_id, product_id)
+        if not prod or float(prod.get("quantity", 0) or 0) + allocated + 1e-9 < required:
             full_lot_available = False
             break
         layers = await _ensure_cost_layers(prod)
-        if _purchase_lot_quantity(layers, purchase_id) + 1e-9 < required:
+        if _purchase_lot_quantity(layers, purchase_id) + allocated + 1e-9 < required:
             full_lot_available = False
             break
 
@@ -3719,7 +3855,8 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
             if not prod:
                 continue
             layers = await _ensure_cost_layers(prod)
-            layers = _append_cost_layer(layers, it["quantity"], it["unit_cost"], purchase_id, it.get("batch_number", ""), it.get("expiry_date"), it.get("non_expiring", False))
+            residual = await _allocate_stock_in(it["product_id"], float(it["quantity"]), float(it["unit_cost"]), purchase_id, it.get("batch_number", ""), it.get("expiry_date"), it.get("non_expiring", False))
+            layers = _append_cost_layer(layers, residual, it["unit_cost"], purchase_id, it.get("batch_number", ""), it.get("expiry_date"), it.get("non_expiring", False))
             await db.products.update_one(
                 {"_id": ObjectId(it["product_id"])},
                 {"$inc": {"quantity": it["quantity"]},
@@ -3736,7 +3873,9 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
         if not prod:
             continue
         layers = await _ensure_cost_layers(prod)
-        layers = _remove_purchase_lot(layers, old_qty, purchase_id)
+        lot_qty = _purchase_lot_quantity(layers, purchase_id)
+        await _deallocate_stock_in(purchase_id, product_id, quantity=max(0.0, old_qty - lot_qty))
+        layers = _remove_purchase_lot(layers, min(old_qty, lot_qty), purchase_id)
         next_qty = float(prod.get("quantity", 0) or 0) - old_qty
         layers = await _ensure_cost_layers({**prod, "quantity": next_qty, "cost_layers": layers})
         await db.products.update_one(
@@ -3764,7 +3903,8 @@ async def edit_purchase(purchase_id: str, body: PurchaseIn, _: AdminOnly):
         if not prod:
             continue
         layers = await _ensure_cost_layers(prod)
-        layers = _append_cost_layer(layers, it.quantity, it.unit_cost, purchase_id, it.batch_number, it.expiry_date, it.non_expiring)
+        residual = await _allocate_stock_in(product_id, float(it.quantity), float(it.unit_cost), purchase_id, it.batch_number, it.expiry_date, it.non_expiring)
+        layers = _append_cost_layer(layers, residual, it.unit_cost, purchase_id, it.batch_number, it.expiry_date, it.non_expiring)
         await db.products.update_one(
             {"_id": ObjectId(product_id)},
             {"$inc": {"quantity": it.quantity},
@@ -4011,6 +4151,8 @@ async def create_return(body: ReturnIn, user: Staff):
         layers = await _ensure_cost_layers(prod or {})
         original_layers = _sale_item_cost_layers(it)
         for lot in original_layers:
+            if is_pending_segment(lot):
+                continue  # pending units cancel exposure, never a stock layer
             layers = _append_cost_layer(layers, float(lot.get("quantity", 0) or 0), float(lot.get("unit_cost", 0) or 0), lot.get("purchase_id"), lot.get("batch_number", ""), lot.get("expiry_date"), lot.get("non_expiring", False), lot.get("cost_unverified", False), lot.get("cost_issue"))
         await db.products.update_one(
             {"_id": ObjectId(it["product_id"])},
@@ -4101,8 +4243,9 @@ async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
             raise HTTPException(status_code=400, detail="Item was not part of this purchase")
         prod = await db.products.find_one({"_id": ObjectId(product_id), "deleted": {"$ne": True}})
         in_stock = float(prod.get("quantity", 0)) if prod else 0
-        if requested_qty > in_stock:
-            raise HTTPException(status_code=400, detail=f"Only {in_stock} of {lines[0].get('name', 'Item')} in stock to return")
+        allocated_total = await _allocated_qty(body.purchase_id, str(product_id))
+        if requested_qty > in_stock + allocated_total + 1e-9:
+            raise HTTPException(status_code=400, detail=f"Only {in_stock + allocated_total:g} of {lines[0].get('name', 'Item')} in stock to return")
         layers = await _ensure_cost_layers(prod or {})
         needed_by_cost: dict = {}
         for pid, segment in allocations:
@@ -4111,8 +4254,9 @@ async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
                 needed_by_cost[cost] = needed_by_cost.get(cost, 0.0) + float(segment["quantity"])
         for cost, needed in needed_by_cost.items():
             lot_available = _purchase_lot_quantity_at_cost(layers, body.purchase_id, cost)
-            if needed > lot_available + 1e-9:
-                raise HTTPException(status_code=400, detail=f"Only {lot_available:g} units from this purchase lot remain available to return")
+            allocated_at_cost = await _allocated_qty(body.purchase_id, str(product_id), cost)
+            if needed > lot_available + allocated_at_cost + 1e-9:
+                raise HTTPException(status_code=400, detail=f"Only {lot_available + allocated_at_cost:g} units from this purchase lot remain available to return")
 
     items = []
     refund_total = 0.0
@@ -4162,17 +4306,26 @@ async def create_purchase_return(body: PurchaseReturnIn, user: Staff):
     res = await db.purchase_returns.insert_one(doc)
     doc["_id"] = res.inserted_id
 
-    # Remove only the exact purchase's matching-cost lot.
+    # Remove the exact purchase lot; units allocated to negative sales
+    # deallocate back to pending instead (profit provisional again).
     for it in items:
         prod = await db.products.find_one({"_id": ObjectId(it["product_id"])})
         layers = await _ensure_cost_layers(prod or {})
+        lot_qty = _purchase_lot_quantity_at_cost(layers, body.purchase_id, float(it["unit_cost"]))
+        deallocated = await _deallocate_stock_in(
+            body.purchase_id, str(it["product_id"]),
+            quantity=max(0.0, float(it["quantity"]) - lot_qty), unit_cost=float(it["unit_cost"]),
+        )
+        it["deallocated_negative_qty"] = deallocated
         layers = _remove_purchase_cost_lot(
-            layers, float(it["quantity"]), body.purchase_id, float(it["unit_cost"])
+            layers, min(float(it["quantity"]), lot_qty), body.purchase_id, float(it["unit_cost"])
         )
         await db.products.update_one(
             {"_id": ObjectId(it["product_id"])},
             {"$inc": {"quantity": -it["quantity"]}, "$set": {"cost_layers": layers, "updated_at": now_iso()}},
         )
+    await db.purchase_returns.update_one({"_id": doc["_id"]}, {"$set": {"items": items}})
+    doc["items"] = items
     return purchase_return_public(doc)
 
 
@@ -4286,6 +4439,8 @@ async def edit_return(return_id: str, body: ReturnIn, _: AdminOnly):
             gross_total += float(segment["gross_line_total"])
             refund_cogs += line_cogs
             for lot in return_layers:
+                if is_pending_segment(lot):
+                    continue
                 state["layers"] = _append_cost_layer(
                     state["layers"],
                     float(lot.get("quantity", 0) or 0),
@@ -4521,14 +4676,22 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
             remaining = purchased_qty[product_id] - already_all.get(product_id, 0.0) - returned_in_this_edit.get(product_id, 0.0)
             raise HTTPException(status_code=400, detail=f"Only {remaining:g} of {lines[0].get('name', 'Item')} can be returned")
         state = product_states[product_id]
-        if qty > float(state["quantity"]) + 1e-9:
-            raise HTTPException(status_code=400, detail=f"Only {float(state['quantity']):g} of {lines[0].get('name', 'Item')} in stock to return")
+        allocated_now = await _allocated_qty(body.purchase_id, product_id)
+        old_dealloc_total = sum(float(x.get("deallocated_negative_qty", 0) or 0) for x in row.get("items", []) if str(x.get("product_id")) == product_id)
+        if qty > float(state["quantity"]) + allocated_now + old_dealloc_total + 1e-9:
+            raise HTTPException(status_code=400, detail=f"Only {float(state['quantity']) + allocated_now + old_dealloc_total:g} of {lines[0].get('name', 'Item')} in stock to return")
         for segment in segments:
             segment_qty = float(segment["quantity"])
             unit_cost = float(segment["unit_cost"])
             lot_available = _purchase_lot_quantity_at_cost(state["layers"], body.purchase_id, unit_cost)
-            if segment_qty > lot_available + 1e-9:
-                raise HTTPException(status_code=400, detail=f"Only {lot_available:g} units from this purchase lot remain available to return")
+            allocated_at_cost = await _allocated_qty(body.purchase_id, product_id, unit_cost)
+            old_dealloc_at_cost = sum(float(x.get("deallocated_negative_qty", 0) or 0) for x in row.get("items", []) if str(x.get("product_id")) == product_id and abs(float(x.get("unit_cost", 0) or 0) - unit_cost) <= 1e-6)
+            if segment_qty > lot_available + allocated_at_cost + 1e-9:
+                raise HTTPException(status_code=400, detail=f"Only {lot_available + allocated_at_cost:g} units from this purchase lot remain available to return")
+            # Phantom layer in state includes old deallocated units;
+            # segment portion beyond real lot+old-dealloc is deallocated.
+            segment_dealloc = max(0.0, segment_qty - max(0.0, lot_available - old_dealloc_at_cost))
+            segment_dealloc = min(segment_qty, segment_dealloc)
             state["layers"] = _remove_purchase_cost_lot(state["layers"], segment_qty, body.purchase_id, unit_cost)
             state["quantity"] = float(state["quantity"]) - segment_qty
             line_total = float(segment["gross_line_total"])
@@ -4551,11 +4714,27 @@ async def edit_purchase_return(return_id: str, body: PurchaseReturnIn, _: AdminO
                     "non_expiring": bool(segment.get("non_expiring", False)),
                 }],
                 "line_total": line_total,
+                "deallocated_negative_qty": segment_dealloc,
             })
         returned_in_this_edit[product_id] = returned_in_this_edit.get(product_id, 0.0) + qty
 
     if not items:
         raise HTTPException(status_code=400, detail="Select at least one item to return")
+
+    # Reconcile allocation delta and phantom layers before writing.
+    for product_id, state in product_states.items():
+        old_dealloc = sum(float(x.get("deallocated_negative_qty", 0) or 0) for x in row.get("items", []) if str(x.get("product_id")) == product_id)
+        new_dealloc = sum(float(x.get("deallocated_negative_qty", 0) or 0) for x in items if str(x.get("product_id")) == product_id)
+        delta = new_dealloc - old_dealloc
+        if delta > 1e-9:
+            # More units deallocated: remove phantom layer portion.
+            try:
+                state["layers"] = _remove_purchase_lot(state["layers"], delta, body.purchase_id)
+            except HTTPException:
+                pass
+            await _deallocate_stock_in(body.purchase_id, product_id, quantity=delta)
+        elif delta < -1e-9:
+            await _allocate_stock_in(product_id, -delta, float(next((x.get("unit_cost", 0) for x in row.get("items", []) if str(x.get("product_id")) == product_id), 0) or 0), body.purchase_id)
 
     await db.purchase_returns.update_one(
         {"_id": ObjectId(return_id)},
@@ -4616,10 +4795,16 @@ async def delete_purchase_return(return_id: str, _: AdminOnly):
             "unit_cost": float(it.get("unit_cost", 0) or 0),
             "purchase_id": purchase_id,
         }]
+        dealloc_qty = float(it.get("deallocated_negative_qty", 0) or 0)
+        residual_qty = max(0.0, qty - dealloc_qty)
         for lot in lots:
+            lot_qty = min(float(lot.get("quantity", 0) or 0), residual_qty)
+            residual_qty -= lot_qty
+            if lot_qty <= 1e-9:
+                continue
             state["layers"] = _append_cost_layer(
                 state["layers"],
-                float(lot.get("quantity", 0) or 0),
+                lot_qty,
                 float(lot.get("unit_cost", 0) or 0),
                 lot.get("purchase_id") or purchase_id,
                 lot.get("batch_number", ""),
@@ -4627,11 +4812,16 @@ async def delete_purchase_return(return_id: str, _: AdminOnly):
                 lot.get("non_expiring", False),
             )
         state["quantity"] += qty
+        state.setdefault("reallocate", []).append((dealloc_qty, float(it.get("unit_cost", 0) or 0), purchase_id))
 
     await db.purchase_returns.update_one(
         {"_id": ObjectId(return_id)},
         {"$set": {"deleted": True, "deleted_at": now_iso()}},
     )
+    for product_id, state in product_states.items():
+        for dealloc_qty, unit_cost, purchase_id in state.get("reallocate", []):
+            if dealloc_qty > 1e-9:
+                await _allocate_stock_in(product_id, dealloc_qty, unit_cost, purchase_id)
     for product_id, state in product_states.items():
         clean_layers = [
             {"quantity": round(float(layer.get("quantity", 0) or 0), 8),

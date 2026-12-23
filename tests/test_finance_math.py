@@ -20,6 +20,10 @@ from finance_math import (
     return_profit,
     expense_bucket,
     zero_cost_audit,
+    mark_negative_pending,
+    allocate_purchase_to_pending,
+    deallocate_purchase_from_sales,
+    pending_exposure,
 )
 
 
@@ -727,3 +731,57 @@ class LegacyItemCostFallbackTests(unittest.TestCase):
     def test_legacy_profit_is_used_only_when_no_cost_snapshot_exists(self):
         self.assertEqual(sale_profit({"total": 100, "profit": 35}), 35)
         self.assertEqual(return_profit({"refund_total": 40, "refund_profit": 12}), 12)
+
+
+class NegativeStockProfitTests(unittest.TestCase):
+    def cotton_sale(self, stock_before=0, qty=6):
+        # Cotton rolta: old buy 150, sell 200. Fallback segment is
+        # unverified tail; verified lot for positive stock first.
+        layers=[]
+        if stock_before>0:
+            layers.append({"quantity":stock_before,"unit_cost":150,"purchase_id":"old"})
+        if qty>stock_before:
+            layers.append({"quantity":qty-stock_before,"unit_cost":150,"purchase_id":None,"cost_unverified":True})
+        layers=mark_negative_pending(layers, stock_before, qty)
+        sale={"id":"s1","created_at":"2026-12-23T10:00:00+05:00","total":200*qty,
+              "items":[{"product_id":"cotton","quantity":qty,"line_cogs":150*qty,"cost_layers_used":layers}]}
+        sale["cogs"]=150*qty; sale["profit"]=sale["total"]-sale["cogs"]
+        return sale
+
+    def test_cotton_plus300_to_minus300_and_back(self):
+        sale=self.cotton_sale()
+        self.assertEqual(sale["profit"],300)
+        self.assertEqual(pending_exposure([sale],[],"cotton"),6)
+        alloc=allocate_purchase_to_pending([sale],[],product_id="cotton",quantity=6,unit_cost=250,purchase_id="p1")
+        self.assertEqual(alloc,6); self.assertEqual(sale["cogs"],1500); self.assertEqual(sale["profit"],-300)
+        # Replay same purchase: no pending left, no double correction.
+        self.assertEqual(allocate_purchase_to_pending([sale],[],product_id="cotton",quantity=6,unit_cost=250,purchase_id="p1"),0)
+        self.assertEqual(sale["profit"],-300)
+        # Purchase edit 250->260: deallocate then allocate.
+        self.assertEqual(deallocate_purchase_from_sales([sale],[],purchase_id="p1"),6)
+        self.assertEqual(sale["profit"],300)
+        allocate_purchase_to_pending([sale],[],product_id="cotton",quantity=6,unit_cost=260,purchase_id="p1")
+        self.assertEqual(sale["profit"],-360)
+        # Purchase delete: back to provisional.
+        deallocate_purchase_from_sales([sale],[],purchase_id="p1")
+        self.assertEqual(sale["profit"],300)
+
+    def test_partial_stock_and_partial_fill(self):
+        sale=self.cotton_sale(stock_before=2)  # sell 6, 4 pending
+        alloc=allocate_purchase_to_pending([sale],[],product_id="cotton",quantity=4,unit_cost=250,purchase_id="p1")
+        self.assertEqual(alloc,4); self.assertEqual(sale["cogs"],1300); self.assertEqual(sale["profit"],-100)
+        sale2=self.cotton_sale()
+        allocate_purchase_to_pending([sale2],[],product_id="cotton",quantity=4,unit_cost=250,purchase_id="p2")
+        self.assertEqual(sale2["cogs"],1300); self.assertEqual(sale2["profit"],-100)
+        self.assertEqual(pending_exposure([sale2],[],"cotton"),2)
+        allocate_purchase_to_pending([sale2],[],product_id="cotton",quantity=2,unit_cost=300,purchase_id="p3")
+        self.assertEqual(sale2["cogs"],1600); self.assertEqual(sale2["profit"],-400)
+
+    def test_return_before_purchase_cancels_exposure(self):
+        sale=self.cotton_sale()
+        ret={"id":"r1","sale_id":"s1","refund_total":400,
+             "items":[{"product_id":"cotton","quantity":2,"line_cogs":300,
+                       "cost_layers_used":[{"quantity":2,"unit_cost":150,"pending_negative_stock":True}]}]}
+        self.assertEqual(pending_exposure([sale],[ret],"cotton"),4)
+        alloc=allocate_purchase_to_pending([sale],[ret],product_id="cotton",quantity=6,unit_cost=250,purchase_id="p1")
+        self.assertEqual(alloc,4)

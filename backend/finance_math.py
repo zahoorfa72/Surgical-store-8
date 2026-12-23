@@ -741,3 +741,311 @@ def allocate_net_refund(gross_amounts: Iterable[float], net_total: float) -> lis
     parts = [money_round(net * amount / gross_total) for amount in gross[:-1]]
     parts.append(money_round(net - sum(parts)))
     return parts
+
+
+# ---------------------------------------------------------------------------
+# Negative-stock pending cost (Option A, user cotton example 2026-12-23)
+#
+# Stock 0, sell 6 cotton @ Rs200 with old buy price Rs150: provisional
+# profit +Rs300, stock -6. Buying 6 @ Rs250 to complete the negative
+# stock makes real COGS Rs1,500 and profit -Rs300. The negative portion
+# of a sale is therefore saved as a pending segment (provisional cost);
+# a later purchase allocates to the oldest pending segments first and
+# reprices sale COGS/profit. Only purchase quantity above the pending
+# deficit becomes a stock layer. Deallocating (purchase edit/delete/
+# supplier return) turns allocated segments back to pending at their
+# provisional cost, so profit always matches the actual purchase.
+# ---------------------------------------------------------------------------
+
+def _seg_qty(seg) -> float:
+    return max(0.0, _finite(seg.get("quantity")))
+
+
+def is_pending_segment(seg) -> bool:
+    return bool(seg.get("pending_negative_stock"))
+
+
+def is_allocated_segment(seg) -> bool:
+    return bool(seg.get("allocated_negative_stock"))
+
+
+def mark_negative_pending(used_layers, stock_before: float, quantity: float) -> list[dict[str, Any]]:
+    """Split the fallback (unverified) tail of a sale's used layers into
+    genuinely unverified positive stock vs pending negative stock.
+
+    Only units beyond the stock that existed before this line are
+    pending: stock 2, sell 6 -> 4 pending; stock 0, sell 6 -> 6 pending;
+    stock -6, sell 2 more -> 2 pending. Missing layers for positive
+    stock stay cost_unverified so the caller still blocks guessing.
+    """
+    pending_qty = max(0.0, _finite(quantity) - max(0.0, _finite(stock_before)))
+    if pending_qty <= 1e-9:
+        return [dict(seg) for seg in used_layers]
+    result: list[dict[str, Any]] = []
+    # Pending units are the LAST units sold, so walk from the tail.
+    remaining_pending = pending_qty
+    tail: list[dict[str, Any]] = []
+    for seg in reversed([dict(s) for s in used_layers]):
+        qty = _seg_qty(seg)
+        if remaining_pending > 1e-9 and seg.get("cost_unverified"):
+            take = min(qty, remaining_pending)
+            if qty - take > 1e-9:
+                tail.append({**seg, "quantity": qty - take})
+            tail.append({
+                "quantity": take,
+                "unit_cost": max(0.0, _finite(seg.get("unit_cost"))),
+                "provisional_unit_cost": max(0.0, _finite(seg.get("unit_cost"))),
+                "purchase_id": None,
+                "batch_number": "",
+                "expiry_date": None,
+                "non_expiring": False,
+                "pending_negative_stock": True,
+            })
+            remaining_pending -= take
+        else:
+            tail.append(seg)
+    result = list(reversed(tail))
+    return result
+
+
+def _recompute_sale_totals(sale: dict) -> None:
+    cogs = 0.0
+    for item in sale.get("items", []) or []:
+        segments = item.get("cost_layers_used") or []
+        if segments:
+            line_cogs = money_round(sum(_seg_qty(s) * max(0.0, _finite(s.get("unit_cost"))) for s in segments))
+            item["line_cogs"] = line_cogs
+            qty = _finite(item.get("quantity"))
+            if qty > 1e-9:
+                item["purchase_price"] = round(line_cogs / qty, 8)
+        cogs += _finite(item.get("line_cogs"))
+    sale["cogs"] = money_round(cogs)
+    sale["profit"] = money_round(_finite(sale.get("total")) - sale["cogs"])
+
+
+def _recompute_return_totals(ret: dict) -> None:
+    cogs = 0.0
+    for item in ret.get("items", []) or []:
+        segments = item.get("cost_layers_used") or []
+        if segments:
+            line_cogs = money_round(sum(_seg_qty(s) * max(0.0, _finite(s.get("unit_cost"))) for s in segments))
+            item["line_cogs"] = line_cogs
+            qty = _finite(item.get("quantity"))
+            if qty > 1e-9:
+                item["purchase_price"] = round(line_cogs / qty, 8)
+        cogs += _finite(item.get("line_cogs"))
+    ret["refund_cogs"] = money_round(cogs)
+    ret["refund_profit"] = money_round(_finite(ret.get("refund_total")) - ret["refund_cogs"])
+
+
+def _pending_qty_in_items(items, product_id: str) -> float:
+    total = 0.0
+    for item in items or []:
+        if str(item.get("product_id") or "") != str(product_id):
+            continue
+        for seg in item.get("cost_layers_used") or []:
+            if is_pending_segment(seg):
+                total += _seg_qty(seg)
+    return total
+
+
+def pending_exposure(sales, returns, product_id: str) -> float:
+    """Net pending units: sale pending minus customer-return pending."""
+    sale_pending = sum(_pending_qty_in_items(s.get("items"), product_id) for s in sales if s.get("deleted") is not True)
+    return_pending = sum(_pending_qty_in_items(r.get("items"), product_id) for r in returns if r.get("deleted") is not True)
+    return max(0.0, sale_pending - return_pending)
+
+
+def allocate_purchase_to_pending(sales, returns, *, product_id: str, quantity: float,
+                                 unit_cost: float, purchase_id, batch_number: str = "",
+                                 expiry_date=None, non_expiring: bool = False,
+                                 legacy_unverified: bool = False) -> float:
+    """Allocate purchase units to oldest pending negative sales first.
+
+    Mutates the given sale dicts (callers persist changed rows) and
+    returns the allocated quantity; the caller adds only the residual
+    quantity as a stock layer. Net exposure subtracts pending units
+    already returned by customers, so a returned unit is never priced
+    twice. With legacy_unverified, old unverified fallback segments
+    (pre-pending-marker sales) are treated as pending candidates; used
+    only by historical reconciliation against leftover stock layers.
+    """
+    remaining = max(0.0, _finite(quantity))
+    if remaining <= 1e-9:
+        return 0.0
+    cost = max(0.0, _finite(unit_cost))
+
+    def candidate(seg) -> bool:
+        if is_pending_segment(seg):
+            return True
+        return bool(legacy_unverified and seg.get("cost_unverified")
+                    and not seg.get("purchase_id"))
+
+    # Pending returned units cancel exposure sale-by-sale.
+    returned_pending: dict[str, float] = {}
+    for ret in returns:
+        if ret.get("deleted") is True:
+            continue
+        qty = _pending_qty_in_items(ret.get("items"), product_id)
+        if qty > 1e-9:
+            key = str(ret.get("sale_id") or "")
+            returned_pending[key] = returned_pending.get(key, 0.0) + qty
+
+    allocated = 0.0
+    for sale in sorted((s for s in sales if s.get("deleted") is not True), key=_row_order_key):
+        if remaining <= 1e-9:
+            break
+        sale_key = str(sale.get("_id") or sale.get("id") or "")
+        # Legacy sales may carry no id in pure tests; exposure then uses
+        # the aggregate returned-pending pool under the empty key.
+        cancel = returned_pending.get(sale_key, 0.0)
+        changed = False
+        for item in sale.get("items", []) or []:
+            if remaining <= 1e-9:
+                break
+            if str(item.get("product_id") or "") != str(product_id):
+                continue
+            new_segments = []
+            for seg in item.get("cost_layers_used") or []:
+                qty = _seg_qty(seg)
+                if remaining > 1e-9 and candidate(seg):
+                    exposure = max(0.0, qty - cancel)
+                    cancel = max(0.0, cancel - qty)
+                    take = min(exposure, remaining)
+                    if take > 1e-9:
+                        provisional = max(0.0, _finite(seg.get("provisional_unit_cost", seg.get("unit_cost"))))
+                        new_segments.append({
+                            "quantity": take,
+                            "unit_cost": cost,
+                            "provisional_unit_cost": provisional,
+                            "purchase_id": purchase_id,
+                            "batch_number": str(batch_number or ""),
+                            "expiry_date": expiry_date or None,
+                            "non_expiring": bool(non_expiring),
+                            "allocated_negative_stock": True,
+                        })
+                        allocated += take
+                        remaining -= take
+                        changed = True
+                        qty -= take
+                    if qty > 1e-9:
+                        new_segments.append({**seg, "quantity": qty,
+                                             "pending_negative_stock": True,
+                                             "provisional_unit_cost": max(0.0, _finite(seg.get("provisional_unit_cost", seg.get("unit_cost"))))})
+                        if seg.get("cost_unverified"):
+                            new_segments[-1].pop("cost_unverified", None)
+                            new_segments[-1].pop("cost_issue", None)
+                            changed = True
+                    continue
+                new_segments.append(seg)
+            item["cost_layers_used"] = new_segments
+        if changed:
+            _recompute_sale_totals(sale)
+            sale["_pending_reallocated"] = True
+    return allocated
+
+
+def deallocate_purchase_from_sales(sales, returns, *, purchase_id, product_id: str = "",
+                                   quantity: float | None = None, unit_cost: float | None = None) -> float:
+    """Reverse allocated segments from one purchase back to pending.
+
+    Used by purchase edit/delete and supplier return. Newest sales are
+    deallocated first (the allocation being undone is the latest one).
+    Matching customer-return allocated segments become pending too, so
+    net exposure stays exact. Returns deallocated net quantity.
+    """
+    remaining = None if quantity is None else max(0.0, _finite(quantity))
+    if remaining is not None and remaining <= 1e-9:
+        return 0.0
+    deallocated = 0.0
+
+    def matches(seg, item) -> bool:
+        if not is_allocated_segment(seg):
+            return False
+        if str(seg.get("purchase_id") or "") != str(purchase_id or ""):
+            return False
+        if product_id and str(item.get("product_id") or "") != str(product_id):
+            return False
+        if unit_cost is not None and abs(_finite(seg.get("unit_cost")) - _finite(unit_cost)) > 1e-6:
+            return False
+        return True
+
+    # Net allocated per sale = sale allocated - return allocated.
+    return_allocated: dict[str, float] = {}
+    for ret in returns:
+        if ret.get("deleted") is True:
+            continue
+        for item in ret.get("items", []) or []:
+            for seg in item.get("cost_layers_used") or []:
+                if matches(seg, item):
+                    key = str(ret.get("sale_id") or "")
+                    return_allocated[key] = return_allocated.get(key, 0.0) + _seg_qty(seg)
+
+    ordered = sorted((s for s in sales if s.get("deleted") is not True), key=_row_order_key, reverse=True)
+    for sale in ordered:
+        if remaining is not None and remaining <= 1e-9:
+            break
+        sale_key = str(sale.get("_id") or sale.get("id") or "")
+        cancel = return_allocated.get(sale_key, 0.0)
+        changed = False
+        for item in sale.get("items", []) or []:
+            new_segments = []
+            for seg in item.get("cost_layers_used") or []:
+                qty = _seg_qty(seg)
+                if matches(seg, item) and (remaining is None or remaining > 1e-9):
+                    exposure = max(0.0, qty - cancel)
+                    cancel = max(0.0, cancel - qty)
+                    take = exposure if remaining is None else min(exposure, remaining)
+                    if take > 1e-9:
+                        provisional = max(0.0, _finite(seg.get("provisional_unit_cost", seg.get("unit_cost"))))
+                        new_segments.append({
+                            "quantity": take,
+                            "unit_cost": provisional,
+                            "provisional_unit_cost": provisional,
+                            "purchase_id": None,
+                            "batch_number": "",
+                            "expiry_date": None,
+                            "non_expiring": False,
+                            "pending_negative_stock": True,
+                        })
+                        deallocated += take
+                        if remaining is not None:
+                            remaining -= take
+                        changed = True
+                        qty -= take
+                    if qty > 1e-9:
+                        new_segments.append({**seg, "quantity": qty})
+                    continue
+                new_segments.append(seg)
+            item["cost_layers_used"] = new_segments
+        if changed:
+            _recompute_sale_totals(sale)
+            sale["_pending_reallocated"] = True
+
+    # Customer-return allocated segments stay allocated: they cancel
+    # the matching sale allocated units, so net allocated falls by
+    # exactly the deallocated quantity.
+    return deallocated
+
+
+def allocated_quantity(sales, returns, *, purchase_id, product_id: str = "",
+                       unit_cost: float | None = None) -> float:
+    """Net units of one purchase allocated to negative sales."""
+    def total(rows, is_return):
+        qty = 0.0
+        for row in rows:
+            if row.get("deleted") is True:
+                continue
+            for item in row.get("items", []) or []:
+                if product_id and str(item.get("product_id") or "") != str(product_id):
+                    continue
+                for seg in item.get("cost_layers_used") or []:
+                    if not is_allocated_segment(seg):
+                        continue
+                    if str(seg.get("purchase_id") or "") != str(purchase_id or ""):
+                        continue
+                    if unit_cost is not None and abs(_finite(seg.get("unit_cost")) - _finite(unit_cost)) > 1e-6:
+                        continue
+                    qty += _seg_qty(seg)
+        return qty
+    return max(0.0, total(sales, False) - total(returns, True))

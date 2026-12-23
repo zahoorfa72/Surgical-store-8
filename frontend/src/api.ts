@@ -12,6 +12,7 @@ import { Platform } from "react-native";
 import { storage } from "@/src/utils/storage";
 import { activeUniqueRows, cappedDiscount, expenseBucket, partnerAllocationTotals, returnProfit, roundMoneyHalfUp, saleProfit, uniqueAdjustmentRows } from "@/src/utils/report-math";
 import { queryClient } from "@/src/query-client";
+import { allocatePurchaseToPending, allocatedQuantity, deallocatePurchaseFromSales, isPendingSegment, markNegativePending } from "@/src/utils/negative-stock";
 import { addToTrash, removeTrashEntry } from "@/src/trash";
 import { todayIsoDate } from "@/src/format";
 import { persistLiveQueryCacheSafely, scheduleAutomaticGoogleDriveBackup } from "@/src/auto-backup";
@@ -286,6 +287,7 @@ function consumeCostLayers(
   layers: any[],
   quantity: number,
   fallbackUnitCost = 0,
+  stockBefore?: number,
 ): { layers: any[]; totalCost: number; usedLayers: any[] } {
   let remaining = Math.max(0, Number(quantity) || 0);
   let totalCost = 0;
@@ -313,10 +315,11 @@ function consumeCostLayers(
   // beyond available FIFO lots at the product's current purchase-price fallback.
   if (remaining > 1e-9) {
     const unitCost = Math.max(0, Number(fallbackUnitCost) || 0);
-    usedLayers.push({ quantity: remaining, unit_cost: unitCost, purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false });
+    usedLayers.push({ quantity: remaining, unit_cost: unitCost, purchase_id: null, batch_number: "", expiry_date: null, non_expiring: false, cost_unverified: true, cost_issue: "stock_exceeds_known_cost_layers" });
     totalCost += remaining * unitCost;
   }
-  return { layers: next, totalCost, usedLayers };
+  const marked = stockBefore === undefined ? usedLayers : markNegativePending(usedLayers, stockBefore, Number(quantity || 0));
+  return { layers: next, totalCost, usedLayers: marked };
 }
 
 function sliceCostLayers(layers: any[], skipQuantity: number, quantity: number): any[] {
@@ -331,6 +334,7 @@ function sliceCostLayers(layers: any[], skipQuantity: number, quantity: number):
     const take = Math.min(available, remaining);
     if (take > 1e-9) {
       result.push({
+        ...layer,
         quantity: take,
         unit_cost: Math.max(0, Number(layer?.unit_cost ?? 0)),
         purchase_id: layer?.purchase_id ?? null,
@@ -362,6 +366,7 @@ function removePurchaseLot(layers: any[], quantity: number, purchaseId: string):
 function removeCostLayerComposition(layers: any[], usedLayers: any[]): any[] {
   const work = (layers ?? []).map((layer: any) => ({ ...layer, quantity: Math.max(0, Number(layer?.quantity ?? 0)) }));
   for (const used of usedLayers ?? []) {
+    if (isPendingSegment(used)) continue;
     let remaining = Math.max(0, Number(used?.quantity ?? 0));
     const cost = Math.max(0, Number(used?.unit_cost ?? 0));
     const purchaseId = String(used?.purchase_id ?? "");
@@ -432,6 +437,46 @@ function applyOptimistic(method: string, path: string, body: any, tempId: string
     restoreQueryCache(snapshot);
     throw error;
   }
+}
+
+
+// Negative-stock pending allocation against cached sales/returns.
+// Cotton: buy 6 @250 against -6 pending allocates 6 (profit +300 ->
+// -300), residual 0 becomes no stock layer.
+function cloneRows(rows: any[] | undefined): any[] {
+  return JSON.parse(JSON.stringify(rows ?? []));
+}
+function allocateCachedStockIn(productId: string, quantity: number, unitCost: number, purchaseId: any, batchNumber = "", expiryDate: any = null, nonExpiring = false): number {
+  const sales = cloneRows(queryClient.getQueryData<any[]>(["sales"]));
+  const returns = cloneRows(queryClient.getQueryData<any[]>(["returns"]));
+  const allocated = allocatePurchaseToPending(sales, returns, {
+    productId: String(productId), quantity, unitCost, purchaseId,
+    batchNumber, expiryDate, nonExpiring,
+  });
+  if (allocated > 1e-9) {
+    for (const sale of sales) delete sale._pending_reallocated;
+    queryClient.setQueryData<any[]>(["sales"], sales);
+    for (const sale of sales) queryClient.setQueryData<any>(["sale", sale.id], sale);
+  }
+  return Math.max(0, Number(quantity || 0) - allocated);
+}
+function deallocateCachedStockIn(purchaseId: any, productId = "", quantity: number | null = null, unitCost: number | null = null): number {
+  const sales = cloneRows(queryClient.getQueryData<any[]>(["sales"]));
+  const returns = cloneRows(queryClient.getQueryData<any[]>(["returns"]));
+  const deallocated = deallocatePurchaseFromSales(sales, returns, { purchaseId, productId, quantity, unitCost });
+  if (deallocated > 1e-9) {
+    for (const sale of sales) delete sale._pending_reallocated;
+    queryClient.setQueryData<any[]>(["sales"], sales);
+    for (const sale of sales) queryClient.setQueryData<any>(["sale", sale.id], sale);
+  }
+  return deallocated;
+}
+function cachedAllocatedQty(purchaseId: any, productId = "", unitCost: number | null = null): number {
+  return allocatedQuantity(
+    queryClient.getQueryData<any[]>(["sales"]) ?? [],
+    queryClient.getQueryData<any[]>(["returns"]) ?? [],
+    { purchaseId, productId, unitCost },
+  );
 }
 
 // Optimistically patch the cache so offline changes appear right away.
@@ -734,6 +779,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
             ? newItem.cost_layers_used
             : [{ quantity: Number(newItem.quantity ?? 0), unit_cost: Number(newItem.purchase_price ?? 0), purchase_id: null }];
           for (const lot of newLayers) {
+            if (isPendingSegment(lot)) continue;
             layers = appendCostLayer(layers, Number(lot.quantity ?? 0), Number(lot.unit_cost ?? 0), lot.purchase_id ?? null, lot.batch_number ?? "", lot.expiry_date ?? null, !!lot.non_expiring);
           }
         }
@@ -790,6 +836,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         for (const it of matching) {
           qty += Number(it.quantity ?? 0);
           for (const lot of it.cost_layers_used ?? []) {
+            if (isPendingSegment(lot)) continue;
             layers = appendCostLayer(layers, Number(lot.quantity ?? 0), Number(lot.unit_cost ?? 0), lot.purchase_id ?? null, lot.batch_number ?? "", lot.expiry_date ?? null, !!lot.non_expiring);
           }
         }
@@ -983,6 +1030,12 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           }
         }
         for (const nextItem of items.filter((item: any) => String(item.product_id) === pid)) {
+          const oldDealloc = previousItems.filter((item: any) => String(item.product_id) === pid)
+            .reduce((a: number, item: any) => a + Number(item.deallocated_negative_qty ?? 0), 0);
+          const lotQty = layers.filter((l: any) => String(l.purchase_id ?? "") === String(purchaseId) && Math.abs(Number(l.unit_cost ?? 0) - Number(nextItem.unit_cost ?? 0)) <= 1e-6)
+            .reduce((a: number, l: any) => a + Number(l.quantity ?? 0), 0);
+          const segmentDealloc = Math.min(Number(nextItem.quantity ?? 0), Math.max(0, Number(nextItem.quantity ?? 0) - Math.max(0, lotQty - oldDealloc)));
+          nextItem.deallocated_negative_qty = segmentDealloc;
           const layersToRemove = nextItem.cost_layers_used?.length
             ? nextItem.cost_layers_used
             : [{
@@ -990,7 +1043,14 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
                 unit_cost: Number(nextItem.unit_cost ?? 0),
                 purchase_id: purchaseId,
               }];
-          layers = removeCostLayerComposition(layers, layersToRemove);
+          layers = removeCostLayerComposition(layers, layersToRemove.map((l: any) => ({ ...l, quantity: Math.min(Number(l.quantity ?? 0), lotQty) })));
+          // Reconcile allocation delta vs the old return.
+          const deltaDealloc = segmentDealloc - oldDealloc;
+          if (deltaDealloc > 1e-9) deallocateCachedStockIn(purchaseId, pid, deltaDealloc, Number(nextItem.unit_cost ?? 0));
+          else if (deltaDealloc < -1e-9) allocateCachedStockIn(pid, -deltaDealloc, Number(nextItem.unit_cost ?? 0), purchaseId);
+          if (deltaDealloc > 1e-9) {
+            try { layers = removeCostLayerComposition(layers, [{ quantity: deltaDealloc, unit_cost: Number(nextItem.unit_cost ?? 0), purchase_id: purchaseId }]); } catch { /* phantom already gone */ }
+          }
         }
         const oldQty = Number(oldTotals[pid] ?? 0);
         const newQty = Number(newTotals[pid] ?? 0);
@@ -1051,7 +1111,13 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         if (!qty) return product;
         let layers = ensureCostLayers(product);
         for (const item of items.filter((entry: any) => String(entry.product_id) === pid)) {
-          layers = removeCostLayerComposition(layers, item.cost_layers_used);
+          const lotQty = layers.filter((l: any) => String(l.purchase_id ?? "") === String(purchaseId) && Math.abs(Number(l.unit_cost ?? 0) - Number(item.unit_cost ?? 0)) <= 1e-6)
+            .reduce((a: number, l: any) => a + Number(l.quantity ?? 0), 0);
+          const deallocQty = Math.max(0, Number(item.quantity ?? 0) - lotQty);
+          if (deallocQty > 1e-9) {
+            item.deallocated_negative_qty = deallocateCachedStockIn(purchaseId, pid, deallocQty, Number(item.unit_cost ?? 0));
+          }
+          layers = removeCostLayerComposition(layers, (item.cost_layers_used ?? []).map((l: any) => ({ ...l, quantity: Math.min(Number(l.quantity ?? 0), lotQty) })));
         }
         const nextQty = Number(product.quantity ?? 0) - qty;
         return {
@@ -1079,6 +1145,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           if (!qty) return product;
           let layers = ensureCostLayers(product);
           for (const item of items.filter((entry: any) => String(entry.product_id) === pid)) {
+            const deallocQty = Number(item.deallocated_negative_qty ?? 0);
+            if (deallocQty > 1e-9) allocateCachedStockIn(pid, deallocQty, Number(item.unit_cost ?? 0), item.purchase_id ?? row.purchase_id ?? null);
             const restoreLayers = Array.isArray(item.cost_layers_used) && item.cost_layers_used.length
               ? item.cost_layers_used
               : [{
@@ -1086,10 +1154,14 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
                   unit_cost: Number(item.unit_cost ?? 0),
                   purchase_id: item.purchase_id ?? row.purchase_id ?? null,
                 }];
+            let residualRestore = Math.max(0, Number(item.quantity ?? 0) - deallocQty);
             for (const lot of restoreLayers) {
+              const lotQty = Math.min(Number(lot.quantity ?? 0), residualRestore);
+              residualRestore -= lotQty;
+              if (lotQty <= 1e-9) continue;
               layers = appendCostLayer(
                 layers,
-                Number(lot.quantity ?? 0),
+                lotQty,
                 Number(lot.unit_cost ?? 0),
                 lot.purchase_id ?? row.purchase_id ?? null,
                 lot.batch_number ?? "", lot.expiry_date ?? null, !!lot.non_expiring,
@@ -1144,6 +1216,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
     if (method === "POST") {
       const products = queryClient.getQueryData<any[]>(["products"]) ?? [];
       const workingLayers = new Map<string, any[]>();
+      const workingStock = new Map<string, number>();
       const soldByProduct = new Map<string, number>();
       let exactCogs = 0;
       const items = (body.items ?? []).map((it: any) => {
@@ -1152,7 +1225,9 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         const qty = Number(it.quantity ?? 0);
         const unitPrice = Number(it.unit_price ?? 0);
         const layers = workingLayers.get(pid) ?? ensureCostLayers(product);
-        const consumed = consumeCostLayers(layers, qty, Number(product?.purchase_price ?? 0));
+        const stockBefore = workingStock.get(pid) ?? Number(product?.quantity ?? 0);
+        const consumed = consumeCostLayers(layers, qty, Number(product?.purchase_price ?? 0), stockBefore);
+        workingStock.set(pid, stockBefore - qty);
         workingLayers.set(pid, consumed.layers);
         soldByProduct.set(pid, (soldByProduct.get(pid) ?? 0) + qty);
         exactCogs += consumed.totalCost;
@@ -1293,6 +1368,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
                 ? oldItem.cost_layers_used
                 : [{ quantity: Number(oldItem.quantity ?? 0), unit_cost: Number(oldItem.purchase_price ?? 0), purchase_id: null }];
               for (const lot of restored) {
+                if (isPendingSegment(lot)) continue;
                 layers = appendCostLayer(layers, Number(lot.quantity ?? 0), Number(lot.unit_cost ?? 0), lot.purchase_id ?? null, lot.batch_number ?? "", lot.expiry_date ?? null, !!lot.non_expiring);
               }
               oldQty += Number(oldItem.quantity ?? 0);
@@ -1301,7 +1377,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
             for (const newItem of newForProduct) {
               const qty = Number(newItem.quantity ?? 0);
               const price = Number(newItem.unit_price ?? 0);
-              const consumed = consumeCostLayers(layers, qty, Number(product.purchase_price ?? 0));
+              const stockBefore = Number(product.quantity ?? 0) + oldQty - newQty;
+              const consumed = consumeCostLayers(layers, qty, Number(product.purchase_price ?? 0), stockBefore);
               layers = consumed.layers;
               newQty += qty;
               newCogsExact += consumed.totalCost;
@@ -1433,6 +1510,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
             : [{ quantity: restoreQty, unit_cost: Number(saleItems[0]?.purchase_price ?? 0), purchase_id: null }];
           let layers = ensureCostLayers(product);
           for (const lot of remainingLots) {
+            if (isPendingSegment(lot)) continue;
             layers = appendCostLayer(
               layers,
               Number(lot.quantity ?? 0),
@@ -1476,16 +1554,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         return { ...it, name: product?.name ?? "Item", line_total: roundMoneyHalfUp(qty * unitCost) };
       });
       const total = items.reduce((s: number, it: any) => s + Number(it.line_total ?? 0), 0);
-      const budgetCache = queryClient.getQueryData<any>(["budget"]);
-      const openingBudget = Number(budgetCache?.opening_amount ?? 0);
-      if (openingBudget > 0) {
-        const alreadySpent = (queryClient.getQueryData<any[]>(["purchases"]) ?? [])
-          .filter((row: any) => !row.deleted)
-          .reduce((sum: number, row: any) => sum + Number(row.total ?? 0), 0);
-        if (alreadySpent + total > openingBudget + 0.0001) {
-          throw new Error(`Purchase exceeds remaining opening budget of ${roundMoneyHalfUp(Math.max(0, openingBudget - alreadySpent)).toFixed(2)}`);
-        }
-      }
+      // Opening budget never blocks a purchase (screenshot 2026-12-23:
+      // Cotton 6 @250 = Rs1,500 blocked at remaining budget 0.00).
       const supplier = supplierId ? (queryClient.getQueryData<any[]>(["parties", "supplier"]) ?? []).find((p: any) => p.id === supplierId) : null;
       const rec = { id: tempId, ref_no: `OFFLINE-PO-${tempId.split("-").pop()}`,
         items, supplier_id: supplierId, supplier_name: supplier?.name ?? "—",
@@ -1499,7 +1569,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         let addedQty = 0;
         for (const it of matching) {
           const qty = Number(it.quantity ?? 0);
-          layers = appendCostLayer(layers, qty, Number(it.unit_cost ?? 0), tempId, it.batch_number ?? "", it.expiry_date ?? null, !!it.non_expiring);
+          const residual = allocateCachedStockIn(String(p.id), qty, Number(it.unit_cost ?? 0), tempId, it.batch_number ?? "", it.expiry_date ?? null, !!it.non_expiring);
+          layers = appendCostLayer(layers, residual, Number(it.unit_cost ?? 0), tempId, it.batch_number ?? "", it.expiry_date ?? null, !!it.non_expiring);
           addedQty += qty;
         }
         return { ...p, quantity: Number(p.quantity ?? 0) + addedQty,
@@ -1525,17 +1596,7 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
         if (linkedPayments.length && String(body.supplier_id ?? "") !== String(oldPurchase.supplier_id ?? "")) {
           throw new Error("Cannot change the supplier on a purchase with linked payments. Delete/reverse those payments first.");
         }
-        const budgetCache = queryClient.getQueryData<any>(["budget"]);
-        const openingBudget = Number(budgetCache?.opening_amount ?? 0);
-        if (openingBudget > 0) {
-          const newTotal = (body.items ?? []).reduce((sum: number, it: any) => sum + Number(it.quantity ?? 0) * Number(it.unit_cost ?? 0), 0);
-          const alreadySpent = (queryClient.getQueryData<any[]>(["purchases"]) ?? [])
-            .filter((row: any) => !row.deleted && String(row.id) !== String(id))
-            .reduce((sum: number, row: any) => sum + Number(row.total ?? 0), 0);
-          if (alreadySpent + newTotal > openingBudget + 0.0001) {
-            throw new Error(`Purchase exceeds remaining opening budget of ${roundMoneyHalfUp(Math.max(0, openingBudget - alreadySpent)).toFixed(2)}`);
-          }
-        }
+        // Opening budget never blocks a purchase edit either.
         const oldItems=oldPurchase.items??[];
         const newItems=(body.items??[]).map((it:any)=>{const p=products.find((x:any)=>x.id===it.product_id); const qty=Number(it.quantity??0),cost=Number(it.unit_cost??0); return {...it,name:p?.name??"Item",line_total:qty*cost};});
         // If part of the original lot was already sold, reversing it would
@@ -1562,7 +1623,8 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           const oldQty = oldItems.filter((x:any)=>x.product_id===p.id).reduce((a:number,x:any)=>a+Number(x.quantity||0),0);
           if (!oldQty) return true;
           const lotQty = ensureCostLayers(p).filter((l:any)=>String(l.purchase_id??"")===String(id)).reduce((a:number,l:any)=>a+Number(l.quantity||0),0);
-          return lotQty + 1e-9 >= oldQty && Number(p.quantity ?? 0) + 1e-9 >= oldQty;
+          const allocated = cachedAllocatedQty(id, String(p.id));
+          return lotQty + allocated + 1e-9 >= oldQty && Number(p.quantity ?? 0) + allocated + 1e-9 >= oldQty;
         });
         if (!fullLotAvailable && !additionsOnly) {
           throw new Error("Cannot edit purchase: stock from this purchase has already been used, so its original items cannot be reduced or changed. Adding other products is allowed.");
@@ -1578,15 +1640,21 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
             // Delta only: untouched original lot stays exactly as it is.
             let addedQty = 0;
             for(const ni of additionItems.filter((x:any)=>x.product_id===p.id)) {
-              layers = appendCostLayer(layers, Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+              const residual = allocateCachedStockIn(String(p.id), Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+              layers = appendCostLayer(layers, residual, Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
               addedQty += Number(ni.quantity || 0);
             }
             if (!addedQty) return p;
             const nextQty = Number(p.quantity ?? 0) + addedQty;
             return {...p,quantity:nextQty,cost_layers:ensureCostLayers({ ...p, quantity: nextQty, cost_layers: layers }),purchase_price:Number(newForProduct[newForProduct.length-1]?.unit_cost ?? p.purchase_price)};
           }
-          layers = removePurchaseLot(layers, oldQty, id);
-          for(const ni of newForProduct) layers = appendCostLayer(layers, Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+          const lotQty = layers.filter((l:any)=>String(l.purchase_id??"")===String(id)).reduce((a:number,l:any)=>a+Number(l.quantity||0),0);
+          deallocateCachedStockIn(id, String(p.id), Math.max(0, oldQty - lotQty));
+          layers = removePurchaseLot(layers, Math.min(oldQty, lotQty), id);
+          for(const ni of newForProduct) {
+            const residual = allocateCachedStockIn(String(p.id), Number(ni.quantity || 0), Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+            layers = appendCostLayer(layers, residual, Number(ni.unit_cost || 0), id, ni.batch_number ?? "", ni.expiry_date ?? null, !!ni.non_expiring);
+          }
           const nextQty = Number(p.quantity ?? 0) + newQty - oldQty; // no clamp: negative stock must not be erased
           layers = ensureCostLayers({ ...p, quantity: nextQty, cost_layers: layers });
           return {...p,quantity:nextQty,cost_layers:layers,purchase_price:newForProduct.length?Number(newForProduct[newForProduct.length-1].unit_cost):p.purchase_price};
@@ -1623,12 +1691,13 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           const required = Math.max(0, bought - Number(returnedQty[productId] ?? 0));
           if (required <= 0) continue;
           const prod = productsNow.find((x: any) => String(x.id) === String(productId));
-          if (!prod || Number(prod.quantity ?? 0) + 1e-9 < required) {
+          const allocated = cachedAllocatedQty(id, String(productId));
+          if (!prod || Number(prod.quantity ?? 0) + allocated + 1e-9 < required) {
             throw new Error("Cannot delete purchase: stock has already been used");
           }
           const lotQty = ensureCostLayers(prod).filter((l: any) => String(l.purchase_id ?? "") === String(id))
             .reduce((a: number, l: any) => a + Number(l.quantity ?? 0), 0);
-          if (lotQty + 1e-9 < required) {
+          if (lotQty + allocated + 1e-9 < required) {
             throw new Error("Cannot delete purchase safely: its original stock lot has been used or cannot be reconciled. Other lots were left untouched.");
           }
         }
@@ -1643,8 +1712,11 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
           const net = Math.max(0, bought - back);
           if (!net) return p;
           let layers: any[];
+          const lotQtyNow = ensureCostLayers(p).filter((l: any) => String(l.purchase_id ?? "") === String(id))
+            .reduce((a: number, l: any) => a + Number(l.quantity ?? 0), 0);
+          deallocateCachedStockIn(id, String(p.id), Math.max(0, net - lotQtyNow));
           try {
-            layers = removePurchaseLot(ensureCostLayers(p), net, id);
+            layers = removePurchaseLot(ensureCostLayers(p), Math.min(net, lotQtyNow), id);
           } catch {
             // Lot identity drifted: consume FIFO instead so the exact net
             // quantity still leaves stock and history stays consistent.
@@ -1784,7 +1856,9 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
               );
             }
           } else {
-            layers = appendCostLayer(layers, delta, Math.max(0, Number(unitCost ?? p.purchase_price ?? 0)), null);
+            const cost = Math.max(0, Number(unitCost ?? p.purchase_price ?? 0));
+            const residual = allocateCachedStockIn(String(p.id), delta, cost, body?.client_id ? `adjustment:${body.client_id}` : null);
+            layers = appendCostLayer(layers, residual, cost, null);
           }
           quantity += delta;
         }
@@ -1852,7 +1926,11 @@ function applyOptimisticInner(method: string, path: string, body: any, tempId: s
       }
       queryClient.setQueryData<any[]>(["products"], rows.map((p: any) => {
         if (p.id === fromId) return { ...p, quantity: Number(p.quantity ?? 0) - qty, cost_layers: consumed.layers, updated_at: now(), pending: true };
-        if (p.id === toId) return { ...p, quantity: Number(p.quantity ?? 0) + qty, cost_layers: [...ensureCostLayers(p), ...moved], updated_at: now(), pending: true };
+        if (p.id === toId) {
+          const residualMoved = moved.map((layer: any) => ({ ...layer, quantity: allocateCachedStockIn(toId, Number(layer.quantity ?? 0), Number(layer.unit_cost ?? 0), body.client_id ? `transfer:${body.client_id}` : null, layer.batch_number ?? "", layer.expiry_date ?? null, !!layer.non_expiring) }))
+            .filter((layer: any) => Number(layer.quantity ?? 0) > 1e-9);
+          return { ...p, quantity: Number(p.quantity ?? 0) + qty, cost_layers: [...ensureCostLayers(p), ...residualMoved], updated_at: now(), pending: true };
+        }
         return p;
       }));
     }
