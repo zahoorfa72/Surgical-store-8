@@ -22,6 +22,7 @@
         "backgroundColor": "#FFFFFF"
       },
       "package": "com.emergent.offlinesync.vbbelt",
+      "allowBackup": true,
       "permissions": [
         "android.permission.CAMERA"
       ]

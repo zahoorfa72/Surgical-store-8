@@ -2,7 +2,7 @@ import { QueryClientProvider, hydrate } from "@tanstack/react-query";
 import { readPersistedQueryCache } from "@/src/cache-persistence";
 import { Stack } from "expo-router";
 import React from "react";
-import { LogBox } from "react-native";
+import { Alert, LogBox } from "react-native";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
@@ -19,17 +19,31 @@ LogBox.ignoreAllLogs(true);
 
 export default function RootLayout() {
   const [cacheReady, setCacheReady] = React.useState(false);
+  const [cacheRecoveryError, setCacheRecoveryError] = React.useState<string | null>(null);
   React.useEffect(() => {
     let mounted = true;
     (async () => {
       try {
         const raw = await readPersistedQueryCache();
         if (raw) hydrate(queryClient, JSON.parse(raw));
-      } catch {}
+      } catch (error) {
+        console.error("[startup] Local cache recovery needs attention", error);
+        if (mounted) {
+          setCacheRecoveryError(error instanceof Error ? error.message : "The previous local cache could not be read.");
+        }
+      }
       if (mounted) setCacheReady(true);
     })();
     return () => { mounted = false; };
   }, []);
+
+  React.useEffect(() => {
+    if (!cacheRecoveryError) return;
+    Alert.alert(
+      "Local data needs recovery",
+      cacheRecoveryError + "\n\nKeep this app installed. Do not clear app storage or uninstall it. Connect to the internet and make a verified backup before updating or reinstalling.",
+    );
+  }, [cacheRecoveryError]);
 
   React.useEffect(() => {
     if (!cacheReady) return;
