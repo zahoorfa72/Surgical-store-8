@@ -785,3 +785,20 @@ class NegativeStockProfitTests(unittest.TestCase):
         self.assertEqual(pending_exposure([sale],[ret],"cotton"),4)
         alloc=allocate_purchase_to_pending([sale],[ret],product_id="cotton",quantity=6,unit_cost=250,purchase_id="p1")
         self.assertEqual(alloc,4)
+
+    def test_low_stock_unverified_layers_sell_when_allow_on(self):
+        # User 2026-12-24: low/0 stock not selling even with checkbox.
+        # Stock 2 with missing lots + sell 6: allow-on marks every
+        # unknown-cost unit pending (no 409 blocker), restock 6@250
+        # reprices profit +300 -> -300. Allow-off keeps blocker.
+        used=[{"quantity":2,"unit_cost":150,"purchase_id":None,"cost_unverified":True},
+              {"quantity":4,"unit_cost":150,"purchase_id":None,"cost_unverified":True}]
+        marked=mark_negative_pending(used,2,6,allow_negative_stock=True)
+        self.assertFalse(any(s.get("cost_unverified") for s in marked))
+        sale={"id":"s1","created_at":"2026-12-24T04:00:00+05:00","total":1200,"cogs":900,"profit":300,
+              "items":[{"product_id":"cotton","quantity":6,"line_cogs":900,"cost_layers_used":marked}]}
+        self.assertEqual(pending_exposure([sale],[],"cotton"),6)
+        self.assertEqual(allocate_purchase_to_pending([sale],[],product_id="cotton",quantity=6,unit_cost=250,purchase_id="p1"),6)
+        self.assertEqual(sale["profit"],-300)
+        marked_off=mark_negative_pending(used[:1],2,2,allow_negative_stock=False)
+        self.assertTrue(any(s.get("cost_unverified") for s in marked_off))

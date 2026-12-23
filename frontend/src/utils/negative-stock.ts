@@ -23,8 +23,12 @@ const costOf = (seg: any) => Math.max(0, Number(seg?.unit_cost ?? 0) || 0);
 export const isPendingSegment = (seg: any) => !!seg?.pending_negative_stock;
 export const isAllocatedSegment = (seg: any) => !!seg?.allocated_negative_stock;
 
-export function markNegativePending(usedLayers: any[], stockBefore: number, quantity: number): any[] {
-  const pendingQty = Math.max(0, Number(quantity || 0) - Math.max(0, Number(stockBefore || 0)));
+export function markNegativePending(usedLayers: any[], stockBefore: number, quantity: number, allowNegativeStock = false): any[] {
+  // Checkbox ON: every unknown-cost unit is pending (0 stock, and low
+  // stock whose lots are missing/unverified) so sale is not blocked;
+  // direct restock reprices it. Checkbox OFF: only below-zero units.
+  const unverifiedQty = (usedLayers ?? []).reduce((n, seg) => n + (seg?.cost_unverified ? qtyOf(seg) : 0), 0);
+  const pendingQty = allowNegativeStock ? unverifiedQty : Math.max(0, Number(quantity || 0) - Math.max(0, Number(stockBefore || 0)));
   if (pendingQty <= 1e-9) return (usedLayers ?? []).map((s) => ({ ...s }));
   let remainingPending = pendingQty;
   const tail: any[] = [];

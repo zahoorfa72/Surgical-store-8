@@ -86,10 +86,11 @@ export default function Sell() {
   const toast = useToast();
   const { user } = useAuth();
   const admin = isAdmin(user?.role);
-  const { createSale } = useOffline();
+  const { createSale, createPurchase } = useOffline();
 
   const { data: products, isLoading } = useProducts();
   const { data: customers } = useParties("customer");
+  const { data: suppliers } = useParties("supplier");
   const { data: storeSettings } = useSettings();
   const searchToAddEnabled = storeSettings?.search_to_add_enabled !== false;
 
@@ -156,6 +157,15 @@ export default function Sell() {
   const [newSellProductName, setNewSellProductName] = useState("");
   const [newSellProductBarcode, setNewSellProductBarcode] = useState("");
   const [newSellProductSalePrice, setNewSellProductSalePrice] = useState("");
+  const [restockProduct, setRestockProduct] = useState<Product | null>(null);
+  const [restockQty, setRestockQty] = useState("1");
+  const [restockCost, setRestockCost] = useState("0");
+  const [restockSupplierId, setRestockSupplierId] = useState<string | null>(null);
+  const [restockNewSupplier, setRestockNewSupplier] = useState("");
+  const [restockDate, setRestockDate] = useState(todayIsoDate());
+  const [restockPaid, setRestockPaid] = useState("");
+  const [restockBusy, setRestockBusy] = useState(false);
+  const [restockClientId, setRestockClientId] = useState("");
 
   // Keep the active, unfinished sale safe when this screen unmounts or the
   // app is backgrounded/reopened. This is a local draft only; stock changes
@@ -1071,6 +1081,68 @@ export default function Sell() {
     }
   };
 
+  const openRestock = (product: Product) => {
+    const line = cart.find((c) => c.id === product.id);
+    const stock = Number(product.quantity ?? line?.stock ?? 0);
+    const shortage = line ? Math.max(0, line.quantity - stock) : 0;
+    const suggested = Math.max(1, Math.ceil(shortage || (Number(product.low_stock_threshold ?? 0) - stock + 1)));
+    setRestockProduct(product);
+    setRestockQty(String(suggested));
+    setRestockCost(String(Number(product.purchase_price ?? line?.unit_cost ?? 0)));
+    setRestockSupplierId((suppliers ?? [])[0]?.id ?? null);
+    setRestockNewSupplier("");
+    setRestockDate(todayIsoDate());
+    setRestockPaid("");
+    setRestockClientId(`restock-from-sale-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+  };
+
+  const saveRestockFromSale = async () => {
+    if (!restockProduct || restockBusy) return;
+    const quantity = parseFloat(restockQty) || 0;
+    const unitCost = parseFloat(restockCost) || 0;
+    const paidNow = Math.max(0, parseFloat(restockPaid) || 0);
+    if (!(quantity > 0)) { toast("Enter restock quantity greater than zero", "error"); return; }
+    if (!(unitCost >= 0)) { toast("Enter valid unit cost", "error"); return; }
+    if (paidNow > quantity * unitCost + 0.004) { toast("Paid amount cannot exceed restock total", "error"); return; }
+    setRestockBusy(true);
+    try {
+      let supplierId = restockSupplierId;
+      const newName = restockNewSupplier.trim();
+      if (newName) {
+        const existing = (suppliers ?? []).find((x: any) => String(x.name ?? "").trim().toLowerCase() === newName.toLowerCase());
+        if (existing) supplierId = existing.id;
+        else {
+          const created = await apiRequest<any>("/parties", { method: "POST", body: { name: newName, type: "supplier", phone: "", address: "" } });
+          supplierId = created.id;
+        }
+      }
+      if (!supplierId) { toast("Select supplier or type new supplier name", "error"); return; }
+      const { queued } = await createPurchase({
+        supplier_id: supplierId,
+        paid_amount: paidNow,
+        transaction_date: restockDate,
+        client_id: restockClientId,
+        items: [{ product_id: restockProduct.id, quantity, unit_cost: unitCost, batch_number: "", expiry_date: null, non_expiring: false }],
+      } as any, user?.name || user?.email || "Staff");
+      // Cart preserved exactly; only stock snapshot moves. If product was
+      // not in cart yet, add 1 so it can be sold immediately.
+      setCart((prev) => {
+        const found = prev.find((c) => c.id === restockProduct.id);
+        if (found) return prev.map((c) => c.id === restockProduct.id ? { ...c, stock: Number(c.stock ?? 0) + quantity, unit_cost: unitCost } : c);
+        return [...prev, { id: restockProduct.id, name: restockProduct.name, stock: Number(restockProduct.quantity ?? 0) + quantity, quantity: 1, unit_price: Number(restockProduct.sale_price ?? 0), unit_cost: unitCost, threshold: restockProduct.low_stock_threshold }];
+      });
+      await queryClient.invalidateQueries({ queryKey: qk.products });
+      await queryClient.invalidateQueries({ queryKey: qk.purchases });
+      await queryClient.invalidateQueries({ queryKey: qk.payments() });
+      await queryClient.invalidateQueries({ queryKey: qk.parties("supplier") });
+      await queryClient.invalidateQueries({ queryKey: qk.sales });
+      setRestockProduct(null);
+      toast(queued ? "Restock saved offline — cart kept, sell now" : "Restocked — cart kept, sell now", queued ? "info" : "success");
+    } catch (e: any) {
+      toast(e?.message || "Restock failed — cart kept", "error");
+    } finally { setRestockBusy(false); }
+  };
+
   const checkout = async () => {
     if (!cart.length) return;
     const lines = cart.filter((c) => c.quantity > 0);
@@ -1083,9 +1155,22 @@ export default function Sell() {
       toast("Please enter a valid quantity and unit price", "error");
       return;
     }
-    const overStock = lines.find((c) => c.quantity > c.stock);
+    const freshLines = lines.map((c) => {
+      const p = (products ?? []).find((x) => x.id === c.id);
+      return p ? { ...c, stock: Number(p.quantity ?? 0) } : c;
+    });
+    const overStock = freshLines.find((c) => c.quantity > c.stock);
     if (overStock && !allowNegativeStock) {
-      toast(`${overStock.name} has only ${overStock.stock} in stock`, "error");
+      const product = (products ?? []).find((x) => x.id === overStock.id);
+      Alert.alert(
+        "Out of stock",
+        `${overStock.name} has only ${overStock.stock} in stock. Enable "Allow out-of-stock / negative stock sale", or restock direct from sale.`,
+        [
+          { text: "Cancel", style: "cancel" },
+          ...(product ? [{ text: "Restock", onPress: () => openRestock(product) }] : []),
+          { text: "Allow & sell", onPress: () => setAllowNegativeStock(true) },
+        ],
+      );
       return;
     }
     setBusy(true);
@@ -1290,6 +1375,14 @@ export default function Sell() {
         </ScrollView>
       )}
 
+      <Pressable testID="allow-out-of-stock-toggle-main" style={styles.forceStockRow} onPress={() => setAllowNegativeStock((v) => !v)}>
+        <MaterialDesignIcons name={allowNegativeStock ? "checkbox-marked" : "checkbox-blank-outline"} size={22} color={allowNegativeStock ? colors.warning : colors.muted} />
+        <View style={{ flex: 1 }}>
+          <Text style={styles.forceStockText}>Allow out-of-stock / negative stock sale</Text>
+          <Text style={styles.forceStockHint}>Check this, then add and sell 0-stock product. Or tap Restock on the product.</Text>
+        </View>
+      </Pressable>
+
       <FlatList
         data={search.trim() ? filtered : (products ?? [])}
         keyExtractor={(p) => p.id}
@@ -1323,11 +1416,17 @@ export default function Sell() {
                 <Text style={styles.prodMeta}>
                   {money(item.sale_price)} · Stock {item.quantity} · Add {requestedQuantity}
                 </Text>
-                {low && (
+                {(low || out) && (
                   <View style={styles.lowTagRow} testID={`low-stock-tag-${item.id}`}>
                     <MaterialDesignIcons name="alert-outline" size={13} color={colors.warning} />
-                    <Text style={styles.lowTagText}>Low stock · reorder soon</Text>
+                    <Text style={styles.lowTagText}>{out ? "Out of stock · check allow box or restock" : "Low stock · reorder soon"}</Text>
                   </View>
+                )}
+                {(low || out) && (
+                  <Pressable testID={`restock-from-sale-${item.id}`} style={styles.restockBtn} onPress={() => openRestock(item)}>
+                    <MaterialDesignIcons name="truck-plus-outline" size={16} color={colors.onBrandPrimary} />
+                    <Text style={styles.restockBtnText}>Restock</Text>
+                  </Pressable>
                 )}
               </View>
               {line ? (
@@ -1441,7 +1540,7 @@ export default function Sell() {
                 </View>
                 <View style={styles.cartLineInputs}>
                   <View style={styles.miniField}>
-                    <Text style={styles.miniLabel}>Qty (max {c.stock})</Text>
+                    <Text style={styles.miniLabel}>Qty (stock {c.stock})</Text>
                     <TextInput
                       testID={`qty-input-${c.id}`}
                       style={styles.miniInput}
@@ -1472,10 +1571,15 @@ export default function Sell() {
                   <View style={styles.lowWarn} testID={`low-stock-warn-${c.id}`}>
                     <MaterialDesignIcons name="alert-outline" size={15} color={colors.warning} />
                     <Text style={styles.lowWarnText}>
-                      {c.stock - c.quantity <= 0
-                        ? "This sale uses the last of your stock"
-                        : `Only ${c.stock - c.quantity} will remain — consider reordering`}
+                      {c.stock - c.quantity < 0
+                        ? `Stock will go to ${c.stock - c.quantity} — allow box or restock`
+                        : c.stock - c.quantity === 0
+                          ? "This sale uses the last of your stock"
+                          : `Only ${c.stock - c.quantity} will remain — consider reordering`}
                     </Text>
+                    <Pressable testID={`cart-restock-${c.id}`} style={styles.restockBtn} onPress={() => { const p = (products ?? []).find((x) => x.id === c.id); if (p) openRestock({ ...p, quantity: c.stock }); }}>
+                      <Text style={styles.restockBtnText}>Restock</Text>
+                    </Pressable>
                   </View>
                 )}
               </View>
@@ -1717,6 +1821,36 @@ export default function Sell() {
         </View>
       </Modal>
 
+      <Modal visible={!!restockProduct} animationType="slide" onRequestClose={() => setRestockProduct(null)}>
+        <View style={styles.root}>
+          <ScreenHeader title="Restock direct from sale" subtitle={restockProduct ? `${restockProduct.name} · stock ${restockProduct.quantity}` : ""} topInset={insets.top} onBack={() => setRestockProduct(null)} />
+          <KeyboardAwareScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 24, gap: 12 }}>
+            <Text style={styles.hint}>Cart is kept exactly. Save restock, return to this sale, sell immediately. If sale already went negative, this purchase corrects its profit at actual cost.</Text>
+            <Text style={styles.formLabel}>Quantity</Text>
+            <TextInput testID="restock-qty-input" style={styles.formInput} keyboardType="decimal-pad" value={restockQty} onChangeText={setRestockQty} />
+            <Text style={styles.formLabel}>Unit cost</Text>
+            <TextInput testID="restock-cost-input" style={styles.formInput} keyboardType="decimal-pad" value={restockCost} onChangeText={setRestockCost} />
+            <Text style={styles.formLabel}>Supplier</Text>
+            {(suppliers ?? []).map((sup: any) => (
+              <Pressable key={sup.id} testID={`restock-supplier-${sup.id}`} style={styles.custOption} onPress={() => { setRestockSupplierId(sup.id); setRestockNewSupplier(""); }}>
+                <Text style={styles.custOptionText}>{sup.name}</Text>
+                {restockSupplierId === sup.id && !restockNewSupplier.trim() && <MaterialDesignIcons name="check" size={20} color={colors.brandPrimary} />}
+              </Pressable>
+            ))}
+            <Text style={styles.formLabel}>Or new supplier name</Text>
+            <TextInput testID="restock-new-supplier-input" style={styles.formInput} placeholder="New supplier" placeholderTextColor={colors.muted} value={restockNewSupplier} onChangeText={setRestockNewSupplier} />
+            <TransactionDateField label="Purchase date" value={restockDate} onChange={setRestockDate} testID="restock-date-input" />
+            <Text style={styles.formLabel}>Paid to supplier now (cash) — optional</Text>
+            <TextInput testID="restock-paid-input" style={styles.formInput} keyboardType="decimal-pad" placeholder="0" placeholderTextColor={colors.muted} value={restockPaid} onChangeText={setRestockPaid} />
+            <Text style={styles.hint}>Total {money((parseFloat(restockQty) || 0) * (parseFloat(restockCost) || 0))}</Text>
+            <Pressable testID="save-restock-from-sale" disabled={restockBusy} style={[styles.createPartySaveBtn, restockBusy && { opacity: 0.6 }]} onPress={saveRestockFromSale}>
+              <MaterialDesignIcons name="truck-check-outline" size={20} color={colors.onBrandPrimary} />
+              <Text style={styles.resumeText}>{restockBusy ? "Saving…" : "Save restock & return to sale"}</Text>
+            </Pressable>
+          </KeyboardAwareScrollView>
+        </View>
+      </Modal>
+
       {/* Customer picker */}
       <Modal visible={custPickerOpen} animationType="slide" onRequestClose={() => setCustPickerOpen(false)}>
         <View style={styles.root}>
@@ -1911,6 +2045,8 @@ const useStyles = makeStyles((colors) => ({
   prodMeta: { fontSize: 13, color: colors.muted, marginTop: 2 },
   lowTagRow: { flexDirection: "row", alignItems: "center", gap: 4, marginTop: 4 },
   lowTagText: { fontSize: 12, color: colors.warning, fontWeight: "700" },
+  restockBtn: { alignSelf: "flex-start", minHeight: 34, marginTop: 6, paddingHorizontal: 10, borderRadius: 9, backgroundColor: colors.brandPrimary, flexDirection: "row", alignItems: "center", gap: 4 },
+  restockBtnText: { color: colors.onBrandPrimary, fontSize: 12, fontWeight: "900" },
   lowWarn: {
     flexDirection: "row",
     alignItems: "center",
